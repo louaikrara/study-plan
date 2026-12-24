@@ -959,7 +959,7 @@
     {
       "id": "DEF_MOCK_ANSWER_REF",
       "validator": "mock_isolation.validate_answer_refs",
-      "expected_code": "mock_answer_ref_forbidden"
+      "expected_code": "answer_refs_forbidden_on_mock"
     },
     {
       "id": "DEF_MATH_ERROR_NO_EVIDENCE",
@@ -969,7 +969,7 @@
     {
       "id": "DEF_NO_EXAM_READER_DISPATCH",
       "validator": "curriculum.validate_no_exam_invariants",
-      "expected_code": "no_exam_reader_dispatch"
+      "expected_code": "exam_reader_dispatch"
     }
   ]
 }

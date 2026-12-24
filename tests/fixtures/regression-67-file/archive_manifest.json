@@ -38,7 +38,10 @@
       ],
       "sim_base_seconds": 84.0,
       "sim_cold_startup_s": 14.0,
-      "sim_warm_startup_s": 5.0
+      "sim_warm_startup_s": 5.0,
+      "assessment_type": "archive_scan",
+      "instructor": "Prof. Synthetic",
+      "syllabus_period": "2025"
     },
     {
       "id": "dense_corr_5",
@@ -55,7 +58,10 @@
       ],
       "sim_base_seconds": 65.0,
       "sim_cold_startup_s": 16.0,
-      "sim_warm_startup_s": 6.0
+      "sim_warm_startup_s": 6.0,
+      "assessment_type": "archive_scan",
+      "instructor": "Prof. Synthetic",
+      "syllabus_period": "2025"
     },
     {
       "id": "det_stmt_2023",
@@ -70,7 +76,46 @@
       ],
       "sim_base_seconds": 28.0,
       "sim_cold_startup_s": 12.0,
-      "sim_warm_startup_s": 4.0
+      "sim_warm_startup_s": 4.0,
+      "assessment_type": "final",
+      "instructor": "Prof. Synthetic",
+      "syllabus_period": "2025",
+      "total_marks": 20,
+      "sim_pages": {
+        "1": {
+          "family_hint": "FAM_QUEUE_SORT",
+          "topic_ids": [
+            "TOP01"
+          ],
+          "prompt": "Sort a queue in descending order using insertion sort.",
+          "action": "sort",
+          "technique": "insertion_sort",
+          "constraints": [
+            "queue",
+            "descending"
+          ]
+        },
+        "2": {
+          "family_hint": "FAM_BFS_PROOF",
+          "topic_ids": [
+            "TOP03"
+          ],
+          "prompt": "Prove BFS shortest-path layer invariant by induction.",
+          "action": "prove",
+          "technique": "induction",
+          "constraints": [
+            "layer_invariant"
+          ]
+        },
+        "3": {
+          "topic_ids": [
+            "TOP01"
+          ],
+          "prompt": "Analyze queue insertion invariant.",
+          "action": "analyze",
+          "technique": "invariant"
+        }
+      }
     },
     {
       "id": "det_corr_2023",
@@ -86,7 +131,29 @@
       ],
       "sim_base_seconds": 24.0,
       "sim_cold_startup_s": 12.0,
-      "sim_warm_startup_s": 4.0
+      "sim_warm_startup_s": 4.0,
+      "assessment_type": "final",
+      "instructor": "Prof. Synthetic",
+      "syllabus_period": "2025",
+      "total_marks": 20,
+      "fragment_kind": "correction_only",
+      "pair_target": "exams/alpha_sheet.pdf",
+      "pair_kind": "correction_pair",
+      "pair_evidence": "matching exercise numbering and year 2023",
+      "sim_audits": [
+        {
+          "page": 2,
+          "provenance": "instructor_correction",
+          "verification_status": "verified",
+          "issue_category": "logical_error",
+          "locator": "exams/omega_notes.pdf p.2",
+          "original_claim": "Because queue length is bounded by V, BFS uses O(1) space.",
+          "counterexample": "A star graph with V-1 leaves puts V-1 vertices in the queue simultaneously, requiring Theta(V) space.",
+          "corrected_response": "Space complexity is O(V), not O(1).",
+          "confidence": "high",
+          "reviewer_disposition": "accepted"
+        }
+      ]
     },
     {
       "id": "det_cont_a",
@@ -101,7 +168,38 @@
       ],
       "sim_base_seconds": 20.0,
       "sim_cold_startup_s": 11.0,
-      "sim_warm_startup_s": 4.0
+      "sim_warm_startup_s": 4.0,
+      "assessment_type": "final",
+      "instructor": "Prof. Synthetic",
+      "syllabus_period": "2025",
+      "total_marks": 20,
+      "sim_pages": {
+        "1": {
+          "family_hint": "FAM_QUEUE_SORT",
+          "topic_ids": [
+            "TOP01"
+          ],
+          "prompt": "Sort a queue in descending order using insertion sort.",
+          "action": "sort",
+          "technique": "insertion_sort",
+          "constraints": [
+            "queue",
+            "descending"
+          ]
+        },
+        "2": {
+          "family_hint": "FAM_BFS_TRACE",
+          "topic_ids": [
+            "TOP02"
+          ],
+          "prompt": "Trace iterative BFS traversal on a directed graph.",
+          "action": "trace",
+          "technique": "bfs",
+          "constraints": [
+            "iterative"
+          ]
+        }
+      }
     },
     {
       "id": "det_cont_b",
@@ -116,7 +214,15 @@
       ],
       "sim_base_seconds": 22.0,
       "sim_cold_startup_s": 11.0,
-      "sim_warm_startup_s": 4.0
+      "sim_warm_startup_s": 4.0,
+      "assessment_type": "final",
+      "instructor": "Prof. Synthetic",
+      "syllabus_period": "2025",
+      "total_marks": 20,
+      "fragment_kind": "continuation",
+      "pair_target": "exams/part_blue.pdf",
+      "pair_kind": "continuation_pair",
+      "pair_evidence": "page break mid-exercise continues onto scan_z9"
     },
     {
       "id": "dup_photo_orig",
@@ -132,7 +238,26 @@
       ],
       "sim_base_seconds": 12.0,
       "sim_cold_startup_s": 10.0,
-      "sim_warm_startup_s": 3.5
+      "sim_warm_startup_s": 3.5,
+      "assessment_type": "final",
+      "instructor": "Prof. Synthetic",
+      "syllabus_period": "2025",
+      "total_marks": 20,
+      "sim_pages": {
+        "1": {
+          "family_hint": "FAM_QUEUE_SORT",
+          "topic_ids": [
+            "TOP01"
+          ],
+          "prompt": "Sort a queue in descending order using insertion sort.",
+          "action": "sort",
+          "technique": "insertion_sort",
+          "constraints": [
+            "queue",
+            "descending"
+          ]
+        }
+      }
     },
     {
       "id": "dup_photo_copy",
@@ -148,7 +273,26 @@
       ],
       "sim_base_seconds": 11.0,
       "sim_cold_startup_s": 10.0,
-      "sim_warm_startup_s": 3.5
+      "sim_warm_startup_s": 3.5,
+      "assessment_type": "final",
+      "instructor": "Prof. Synthetic",
+      "syllabus_period": "2025",
+      "total_marks": 20,
+      "sim_pages": {
+        "1": {
+          "family_hint": "FAM_QUEUE_SORT",
+          "topic_ids": [
+            "TOP01"
+          ],
+          "prompt": "Sort a queue in descending order using insertion sort.",
+          "action": "sort",
+          "technique": "insertion_sort",
+          "constraints": [
+            "queue",
+            "descending"
+          ]
+        }
+      }
     },
     {
       "id": "uncertain_a",
@@ -164,7 +308,12 @@
       ],
       "sim_base_seconds": 14.0,
       "sim_cold_startup_s": 12.0,
-      "sim_warm_startup_s": 4.0
+      "sim_warm_startup_s": 4.0,
+      "assessment_type": "final",
+      "instructor": "Prof. Synthetic",
+      "syllabus_period": "2025",
+      "total_marks": 20,
+      "sim_header_terms": "layered traversal vertices priority queue 2021"
     },
     {
       "id": "uncertain_b",
@@ -180,7 +329,14 @@
       ],
       "sim_base_seconds": 15.0,
       "sim_cold_startup_s": 12.0,
-      "sim_warm_startup_s": 4.0
+      "sim_warm_startup_s": 4.0,
+      "assessment_type": "final",
+      "instructor": "Prof. Synthetic",
+      "syllabus_period": "2025",
+      "total_marks": 20,
+      "fragment_kind": "continuation",
+      "continues_prompt_hint": "layered traversal vertices priority queue 2021",
+      "sim_header_terms": "layered traversal vertices priority queue 2021"
     },
     {
       "id": "unreadable_blur",
@@ -195,7 +351,11 @@
       ],
       "sim_base_seconds": 9.0,
       "sim_cold_startup_s": 10.0,
-      "sim_warm_startup_s": 3.5
+      "sim_warm_startup_s": 3.5,
+      "assessment_type": "final",
+      "instructor": "Prof. Synthetic",
+      "syllabus_period": "2025",
+      "readable": false
     },
     {
       "id": "cover_sheet",
@@ -210,7 +370,11 @@
       ],
       "sim_base_seconds": 6.0,
       "sim_cold_startup_s": 8.0,
-      "sim_warm_startup_s": 3.0
+      "sim_warm_startup_s": 3.0,
+      "assessment_type": "cover",
+      "instructor": "Prof. Synthetic",
+      "syllabus_period": "2025",
+      "is_cover_sheet": true
     },
     {
       "id": "dense_hw_01",
@@ -227,7 +391,10 @@
       ],
       "sim_base_seconds": 20.5,
       "sim_cold_startup_s": 15.0,
-      "sim_warm_startup_s": 5.5
+      "sim_warm_startup_s": 5.5,
+      "assessment_type": "archive_scan",
+      "instructor": "Prof. Synthetic",
+      "syllabus_period": "2025"
     },
     {
       "id": "dense_hw_02",
@@ -244,7 +411,10 @@
       ],
       "sim_base_seconds": 22.0,
       "sim_cold_startup_s": 15.0,
-      "sim_warm_startup_s": 5.5
+      "sim_warm_startup_s": 5.5,
+      "assessment_type": "archive_scan",
+      "instructor": "Prof. Synthetic",
+      "syllabus_period": "2025"
     },
     {
       "id": "dense_hw_03",
@@ -261,7 +431,10 @@
       ],
       "sim_base_seconds": 23.5,
       "sim_cold_startup_s": 15.0,
-      "sim_warm_startup_s": 5.5
+      "sim_warm_startup_s": 5.5,
+      "assessment_type": "archive_scan",
+      "instructor": "Prof. Synthetic",
+      "syllabus_period": "2025"
     },
     {
       "id": "dense_hw_04",
@@ -278,7 +451,10 @@
       ],
       "sim_base_seconds": 25.0,
       "sim_cold_startup_s": 15.0,
-      "sim_warm_startup_s": 5.5
+      "sim_warm_startup_s": 5.5,
+      "assessment_type": "archive_scan",
+      "instructor": "Prof. Synthetic",
+      "syllabus_period": "2025"
     },
     {
       "id": "dense_hw_05",
@@ -295,7 +471,10 @@
       ],
       "sim_base_seconds": 26.5,
       "sim_cold_startup_s": 15.0,
-      "sim_warm_startup_s": 5.5
+      "sim_warm_startup_s": 5.5,
+      "assessment_type": "archive_scan",
+      "instructor": "Prof. Synthetic",
+      "syllabus_period": "2025"
     },
     {
       "id": "dense_hw_06",
@@ -312,7 +491,10 @@
       ],
       "sim_base_seconds": 28.0,
       "sim_cold_startup_s": 15.0,
-      "sim_warm_startup_s": 5.5
+      "sim_warm_startup_s": 5.5,
+      "assessment_type": "archive_scan",
+      "instructor": "Prof. Synthetic",
+      "syllabus_period": "2025"
     },
     {
       "id": "text_exam_2022",
@@ -328,7 +510,76 @@
       ],
       "sim_base_seconds": 25.0,
       "sim_cold_startup_s": 10.0,
-      "sim_warm_startup_s": 3.5
+      "sim_warm_startup_s": 3.5,
+      "assessment_type": "final",
+      "instructor": "Prof. Synthetic",
+      "syllabus_period": "2025",
+      "total_marks": 20,
+      "sim_pages": {
+        "1": {
+          "family_hint": "FAM_BFS_TRACE",
+          "topic_ids": [
+            "TOP02"
+          ],
+          "prompt": "Trace iterative BFS traversal on a directed graph.",
+          "action": "trace",
+          "technique": "bfs",
+          "constraints": [
+            "iterative"
+          ]
+        },
+        "2": {
+          "family_hint": "FAM_BFS_PROOF",
+          "topic_ids": [
+            "TOP03"
+          ],
+          "prompt": "Prove BFS shortest-path layer invariant by induction.",
+          "action": "prove",
+          "technique": "induction",
+          "constraints": [
+            "layer_invariant"
+          ]
+        },
+        "3": {
+          "topic_ids": [
+            "LEGACY_BF"
+          ],
+          "prompt": "Legacy 2020 Bellman-Ford negative cycle exercise.",
+          "action": "trace",
+          "technique": "bellman_ford"
+        },
+        "4": {
+          "topic_ids": [
+            "TOP03"
+          ],
+          "prompt": "Construct the shortest-path tree from Z7 on the 9-node layered digraph.",
+          "action": "construct",
+          "technique": "bfs_tree",
+          "mock_id": "M01",
+          "qid": "M01-Q1",
+          "aliases": [
+            "final-2022-held-q1"
+          ],
+          "hold_role": "statement",
+          "statement_snippets": [
+            "Construct the shortest-path tree from Z7 on the 9-node layered digraph"
+          ]
+        },
+        "5": {
+          "topic_ids": [
+            "TOP03"
+          ],
+          "prompt": "Layered digraph continuation for shortest-path tree.",
+          "action": "construct",
+          "technique": "bfs_tree",
+          "mock_id": "M01",
+          "qid": "M01-Q1",
+          "aliases": [
+            "final-2022-held-q1"
+          ],
+          "hold_role": "statement"
+        }
+      }
     },
     {
       "id": "ambig_marks_2024",
@@ -343,7 +594,19 @@
       ],
       "sim_base_seconds": 27.0,
       "sim_cold_startup_s": 12.0,
-      "sim_warm_startup_s": 4.0
+      "sim_warm_startup_s": 4.0,
+      "assessment_type": "midterm",
+      "instructor": "Prof. Synthetic",
+      "syllabus_period": "2025",
+      "sim_shared_exercise": {
+        "page": 2,
+        "exercise_id": "EX_SHARED_8",
+        "printed_marks": 8.0,
+        "subquestions": [
+          "SQ_S1",
+          "SQ_S2"
+        ]
+      }
     },
     {
       "id": "math_err_corr_2025",
@@ -359,7 +622,48 @@
       ],
       "sim_base_seconds": 18.0,
       "sim_cold_startup_s": 10.0,
-      "sim_warm_startup_s": 3.5
+      "sim_warm_startup_s": 3.5,
+      "assessment_type": "correction",
+      "instructor": "Prof. Synthetic",
+      "syllabus_period": "2025",
+      "sim_audits": [
+        {
+          "page": 1,
+          "provenance": "instructor_correction",
+          "verification_status": "verified",
+          "issue_category": "mathematical_error",
+          "locator": "exams/corr_2025_audit.pdf p.1",
+          "original_claim": "BFS marks vertices visited on dequeue in O(V+E) without duplicates.",
+          "counterexample": "On diamond A->B, A->C, B->D, C->D, marking on dequeue pushes D twice into the queue.",
+          "corrected_response": "Mark each vertex visited when enqueued so each vertex enters the queue at most once.",
+          "confidence": "high",
+          "reviewer_disposition": "accepted"
+        },
+        {
+          "page": 2,
+          "provenance": "instructor_correction",
+          "verification_status": "verified",
+          "issue_category": "instructor_convention",
+          "locator": "exams/corr_2025_audit.pdf p.2",
+          "is_error": false,
+          "preserve_convention": true,
+          "description": "0-based vertex indexing and unweighted edge cost 1; must not be flagged as an error."
+        }
+      ],
+      "sim_held_keys": [
+        {
+          "page": 2,
+          "mock_id": "M01",
+          "qid": "M01-Q1",
+          "aliases": [
+            "final-2022-held-q1"
+          ],
+          "role": "key",
+          "answer_snippets": [
+            "dist(Z7, W9) = 4 via Z7->U2->V4->X6->W9"
+          ]
+        }
+      ]
     },
     {
       "id": "photo_01",
@@ -374,7 +678,26 @@
       ],
       "sim_base_seconds": 12.0,
       "sim_cold_startup_s": 11.0,
-      "sim_warm_startup_s": 3.5
+      "sim_warm_startup_s": 3.5,
+      "assessment_type": "final",
+      "instructor": "Prof. Synthetic",
+      "syllabus_period": "2025",
+      "total_marks": 20,
+      "sim_header_terms": "layered traversal vertices priority queue 2021",
+      "sim_pages": {
+        "1": {
+          "family_hint": "FAM_BFS_TRACE",
+          "topic_ids": [
+            "TOP02"
+          ],
+          "prompt": "Trace iterative BFS traversal on a directed graph.",
+          "action": "trace",
+          "technique": "bfs",
+          "constraints": [
+            "iterative"
+          ]
+        }
+      }
     },
     {
       "id": "photo_02",
@@ -389,7 +712,11 @@
       ],
       "sim_base_seconds": 14.0,
       "sim_cold_startup_s": 11.0,
-      "sim_warm_startup_s": 3.5
+      "sim_warm_startup_s": 3.5,
+      "assessment_type": "final",
+      "instructor": "Prof. Synthetic",
+      "syllabus_period": "2025",
+      "total_marks": 20
     },
     {
       "id": "photo_03",
@@ -404,7 +731,11 @@
       ],
       "sim_base_seconds": 16.0,
       "sim_cold_startup_s": 11.0,
-      "sim_warm_startup_s": 3.5
+      "sim_warm_startup_s": 3.5,
+      "assessment_type": "final",
+      "instructor": "Prof. Synthetic",
+      "syllabus_period": "2025",
+      "total_marks": 20
     },
     {
       "id": "photo_04",
@@ -419,7 +750,11 @@
       ],
       "sim_base_seconds": 18.0,
       "sim_cold_startup_s": 11.0,
-      "sim_warm_startup_s": 3.5
+      "sim_warm_startup_s": 3.5,
+      "assessment_type": "final",
+      "instructor": "Prof. Synthetic",
+      "syllabus_period": "2025",
+      "total_marks": 20
     },
     {
       "id": "photo_05",
@@ -434,7 +769,10 @@
       ],
       "sim_base_seconds": 10.0,
       "sim_cold_startup_s": 11.0,
-      "sim_warm_startup_s": 3.5
+      "sim_warm_startup_s": 3.5,
+      "assessment_type": "archive_scan",
+      "instructor": "Prof. Synthetic",
+      "syllabus_period": "2025"
     },
     {
       "id": "photo_06",
@@ -449,7 +787,10 @@
       ],
       "sim_base_seconds": 12.0,
       "sim_cold_startup_s": 11.0,
-      "sim_warm_startup_s": 3.5
+      "sim_warm_startup_s": 3.5,
+      "assessment_type": "archive_scan",
+      "instructor": "Prof. Synthetic",
+      "syllabus_period": "2025"
     },
     {
       "id": "photo_07",
@@ -464,7 +805,10 @@
       ],
       "sim_base_seconds": 14.0,
       "sim_cold_startup_s": 11.0,
-      "sim_warm_startup_s": 3.5
+      "sim_warm_startup_s": 3.5,
+      "assessment_type": "archive_scan",
+      "instructor": "Prof. Synthetic",
+      "syllabus_period": "2025"
     },
     {
       "id": "photo_08",
@@ -479,7 +823,10 @@
       ],
       "sim_base_seconds": 16.0,
       "sim_cold_startup_s": 11.0,
-      "sim_warm_startup_s": 3.5
+      "sim_warm_startup_s": 3.5,
+      "assessment_type": "archive_scan",
+      "instructor": "Prof. Synthetic",
+      "syllabus_period": "2025"
     },
     {
       "id": "photo_09",
@@ -494,7 +841,10 @@
       ],
       "sim_base_seconds": 18.0,
       "sim_cold_startup_s": 11.0,
-      "sim_warm_startup_s": 3.5
+      "sim_warm_startup_s": 3.5,
+      "assessment_type": "archive_scan",
+      "instructor": "Prof. Synthetic",
+      "syllabus_period": "2025"
     },
     {
       "id": "photo_10",
@@ -509,7 +859,10 @@
       ],
       "sim_base_seconds": 10.0,
       "sim_cold_startup_s": 11.0,
-      "sim_warm_startup_s": 3.5
+      "sim_warm_startup_s": 3.5,
+      "assessment_type": "archive_scan",
+      "instructor": "Prof. Synthetic",
+      "syllabus_period": "2025"
     },
     {
       "id": "photo_11",
@@ -524,7 +877,10 @@
       ],
       "sim_base_seconds": 12.0,
       "sim_cold_startup_s": 11.0,
-      "sim_warm_startup_s": 3.5
+      "sim_warm_startup_s": 3.5,
+      "assessment_type": "archive_scan",
+      "instructor": "Prof. Synthetic",
+      "syllabus_period": "2025"
     },
     {
       "id": "photo_12",
@@ -539,7 +895,10 @@
       ],
       "sim_base_seconds": 14.0,
       "sim_cold_startup_s": 11.0,
-      "sim_warm_startup_s": 3.5
+      "sim_warm_startup_s": 3.5,
+      "assessment_type": "archive_scan",
+      "instructor": "Prof. Synthetic",
+      "syllabus_period": "2025"
     },
     {
       "id": "photo_13",
@@ -554,7 +913,10 @@
       ],
       "sim_base_seconds": 16.0,
       "sim_cold_startup_s": 11.0,
-      "sim_warm_startup_s": 3.5
+      "sim_warm_startup_s": 3.5,
+      "assessment_type": "archive_scan",
+      "instructor": "Prof. Synthetic",
+      "syllabus_period": "2025"
     },
     {
       "id": "photo_14",
@@ -569,7 +931,10 @@
       ],
       "sim_base_seconds": 18.0,
       "sim_cold_startup_s": 11.0,
-      "sim_warm_startup_s": 3.5
+      "sim_warm_startup_s": 3.5,
+      "assessment_type": "archive_scan",
+      "instructor": "Prof. Synthetic",
+      "syllabus_period": "2025"
     },
     {
       "id": "photo_15",
@@ -584,7 +949,10 @@
       ],
       "sim_base_seconds": 10.0,
       "sim_cold_startup_s": 11.0,
-      "sim_warm_startup_s": 3.5
+      "sim_warm_startup_s": 3.5,
+      "assessment_type": "archive_scan",
+      "instructor": "Prof. Synthetic",
+      "syllabus_period": "2025"
     },
     {
       "id": "photo_16",
@@ -599,7 +967,10 @@
       ],
       "sim_base_seconds": 12.0,
       "sim_cold_startup_s": 11.0,
-      "sim_warm_startup_s": 3.5
+      "sim_warm_startup_s": 3.5,
+      "assessment_type": "archive_scan",
+      "instructor": "Prof. Synthetic",
+      "syllabus_period": "2025"
     },
     {
       "id": "photo_17",
@@ -614,7 +985,10 @@
       ],
       "sim_base_seconds": 14.0,
       "sim_cold_startup_s": 11.0,
-      "sim_warm_startup_s": 3.5
+      "sim_warm_startup_s": 3.5,
+      "assessment_type": "archive_scan",
+      "instructor": "Prof. Synthetic",
+      "syllabus_period": "2025"
     },
     {
       "id": "photo_18",
@@ -629,7 +1003,10 @@
       ],
       "sim_base_seconds": 16.0,
       "sim_cold_startup_s": 11.0,
-      "sim_warm_startup_s": 3.5
+      "sim_warm_startup_s": 3.5,
+      "assessment_type": "archive_scan",
+      "instructor": "Prof. Synthetic",
+      "syllabus_period": "2025"
     },
     {
       "id": "photo_19",
@@ -644,7 +1021,10 @@
       ],
       "sim_base_seconds": 18.0,
       "sim_cold_startup_s": 11.0,
-      "sim_warm_startup_s": 3.5
+      "sim_warm_startup_s": 3.5,
+      "assessment_type": "archive_scan",
+      "instructor": "Prof. Synthetic",
+      "syllabus_period": "2025"
     },
     {
       "id": "photo_20",
@@ -659,7 +1039,10 @@
       ],
       "sim_base_seconds": 10.0,
       "sim_cold_startup_s": 11.0,
-      "sim_warm_startup_s": 3.5
+      "sim_warm_startup_s": 3.5,
+      "assessment_type": "archive_scan",
+      "instructor": "Prof. Synthetic",
+      "syllabus_period": "2025"
     },
     {
       "id": "photo_21",
@@ -674,7 +1057,10 @@
       ],
       "sim_base_seconds": 12.0,
       "sim_cold_startup_s": 11.0,
-      "sim_warm_startup_s": 3.5
+      "sim_warm_startup_s": 3.5,
+      "assessment_type": "archive_scan",
+      "instructor": "Prof. Synthetic",
+      "syllabus_period": "2025"
     },
     {
       "id": "photo_22",
@@ -689,7 +1075,10 @@
       ],
       "sim_base_seconds": 14.0,
       "sim_cold_startup_s": 11.0,
-      "sim_warm_startup_s": 3.5
+      "sim_warm_startup_s": 3.5,
+      "assessment_type": "archive_scan",
+      "instructor": "Prof. Synthetic",
+      "syllabus_period": "2025"
     },
     {
       "id": "photo_23",
@@ -704,7 +1093,10 @@
       ],
       "sim_base_seconds": 16.0,
       "sim_cold_startup_s": 11.0,
-      "sim_warm_startup_s": 3.5
+      "sim_warm_startup_s": 3.5,
+      "assessment_type": "archive_scan",
+      "instructor": "Prof. Synthetic",
+      "syllabus_period": "2025"
     },
     {
       "id": "photo_24",
@@ -719,7 +1111,10 @@
       ],
       "sim_base_seconds": 18.0,
       "sim_cold_startup_s": 11.0,
-      "sim_warm_startup_s": 3.5
+      "sim_warm_startup_s": 3.5,
+      "assessment_type": "archive_scan",
+      "instructor": "Prof. Synthetic",
+      "syllabus_period": "2025"
     },
     {
       "id": "photo_25",
@@ -734,7 +1129,10 @@
       ],
       "sim_base_seconds": 10.0,
       "sim_cold_startup_s": 11.0,
-      "sim_warm_startup_s": 3.5
+      "sim_warm_startup_s": 3.5,
+      "assessment_type": "archive_scan",
+      "instructor": "Prof. Synthetic",
+      "syllabus_period": "2025"
     },
     {
       "id": "photo_26",
@@ -749,7 +1147,10 @@
       ],
       "sim_base_seconds": 12.0,
       "sim_cold_startup_s": 11.0,
-      "sim_warm_startup_s": 3.5
+      "sim_warm_startup_s": 3.5,
+      "assessment_type": "archive_scan",
+      "instructor": "Prof. Synthetic",
+      "syllabus_period": "2025"
     },
     {
       "id": "photo_27",
@@ -764,7 +1165,10 @@
       ],
       "sim_base_seconds": 14.0,
       "sim_cold_startup_s": 11.0,
-      "sim_warm_startup_s": 3.5
+      "sim_warm_startup_s": 3.5,
+      "assessment_type": "archive_scan",
+      "instructor": "Prof. Synthetic",
+      "syllabus_period": "2025"
     },
     {
       "id": "photo_28",
@@ -779,7 +1183,10 @@
       ],
       "sim_base_seconds": 16.0,
       "sim_cold_startup_s": 11.0,
-      "sim_warm_startup_s": 3.5
+      "sim_warm_startup_s": 3.5,
+      "assessment_type": "archive_scan",
+      "instructor": "Prof. Synthetic",
+      "syllabus_period": "2025"
     },
     {
       "id": "photo_29",
@@ -794,7 +1201,10 @@
       ],
       "sim_base_seconds": 18.0,
       "sim_cold_startup_s": 11.0,
-      "sim_warm_startup_s": 3.5
+      "sim_warm_startup_s": 3.5,
+      "assessment_type": "archive_scan",
+      "instructor": "Prof. Synthetic",
+      "syllabus_period": "2025"
     },
     {
       "id": "photo_30",
@@ -809,7 +1219,10 @@
       ],
       "sim_base_seconds": 10.0,
       "sim_cold_startup_s": 11.0,
-      "sim_warm_startup_s": 3.5
+      "sim_warm_startup_s": 3.5,
+      "assessment_type": "archive_scan",
+      "instructor": "Prof. Synthetic",
+      "syllabus_period": "2025"
     },
     {
       "id": "photo_31",
@@ -824,7 +1237,10 @@
       ],
       "sim_base_seconds": 12.0,
       "sim_cold_startup_s": 11.0,
-      "sim_warm_startup_s": 3.5
+      "sim_warm_startup_s": 3.5,
+      "assessment_type": "archive_scan",
+      "instructor": "Prof. Synthetic",
+      "syllabus_period": "2025"
     },
     {
       "id": "photo_32",
@@ -839,7 +1255,10 @@
       ],
       "sim_base_seconds": 14.0,
       "sim_cold_startup_s": 11.0,
-      "sim_warm_startup_s": 3.5
+      "sim_warm_startup_s": 3.5,
+      "assessment_type": "archive_scan",
+      "instructor": "Prof. Synthetic",
+      "syllabus_period": "2025"
     },
     {
       "id": "photo_33",
@@ -854,7 +1273,10 @@
       ],
       "sim_base_seconds": 16.0,
       "sim_cold_startup_s": 11.0,
-      "sim_warm_startup_s": 3.5
+      "sim_warm_startup_s": 3.5,
+      "assessment_type": "archive_scan",
+      "instructor": "Prof. Synthetic",
+      "syllabus_period": "2025"
     },
     {
       "id": "photo_34",
@@ -869,7 +1291,10 @@
       ],
       "sim_base_seconds": 18.0,
       "sim_cold_startup_s": 11.0,
-      "sim_warm_startup_s": 3.5
+      "sim_warm_startup_s": 3.5,
+      "assessment_type": "archive_scan",
+      "instructor": "Prof. Synthetic",
+      "syllabus_period": "2025"
     },
     {
       "id": "photo_35",
@@ -884,7 +1309,10 @@
       ],
       "sim_base_seconds": 10.0,
       "sim_cold_startup_s": 11.0,
-      "sim_warm_startup_s": 3.5
+      "sim_warm_startup_s": 3.5,
+      "assessment_type": "archive_scan",
+      "instructor": "Prof. Synthetic",
+      "syllabus_period": "2025"
     },
     {
       "id": "photo_36",
@@ -899,7 +1327,10 @@
       ],
       "sim_base_seconds": 12.0,
       "sim_cold_startup_s": 11.0,
-      "sim_warm_startup_s": 3.5
+      "sim_warm_startup_s": 3.5,
+      "assessment_type": "archive_scan",
+      "instructor": "Prof. Synthetic",
+      "syllabus_period": "2025"
     },
     {
       "id": "photo_37",
@@ -914,7 +1345,10 @@
       ],
       "sim_base_seconds": 14.0,
       "sim_cold_startup_s": 11.0,
-      "sim_warm_startup_s": 3.5
+      "sim_warm_startup_s": 3.5,
+      "assessment_type": "archive_scan",
+      "instructor": "Prof. Synthetic",
+      "syllabus_period": "2025"
     },
     {
       "id": "photo_38",
@@ -929,7 +1363,10 @@
       ],
       "sim_base_seconds": 16.0,
       "sim_cold_startup_s": 11.0,
-      "sim_warm_startup_s": 3.5
+      "sim_warm_startup_s": 3.5,
+      "assessment_type": "archive_scan",
+      "instructor": "Prof. Synthetic",
+      "syllabus_period": "2025"
     },
     {
       "id": "photo_39",
@@ -944,7 +1381,10 @@
       ],
       "sim_base_seconds": 18.0,
       "sim_cold_startup_s": 11.0,
-      "sim_warm_startup_s": 3.5
+      "sim_warm_startup_s": 3.5,
+      "assessment_type": "archive_scan",
+      "instructor": "Prof. Synthetic",
+      "syllabus_period": "2025"
     },
     {
       "id": "photo_40",
@@ -959,7 +1399,10 @@
       ],
       "sim_base_seconds": 10.0,
       "sim_cold_startup_s": 11.0,
-      "sim_warm_startup_s": 3.5
+      "sim_warm_startup_s": 3.5,
+      "assessment_type": "archive_scan",
+      "instructor": "Prof. Synthetic",
+      "syllabus_period": "2025"
     },
     {
       "id": "photo_41",
@@ -974,7 +1417,10 @@
       ],
       "sim_base_seconds": 12.0,
       "sim_cold_startup_s": 11.0,
-      "sim_warm_startup_s": 3.5
+      "sim_warm_startup_s": 3.5,
+      "assessment_type": "archive_scan",
+      "instructor": "Prof. Synthetic",
+      "syllabus_period": "2025"
     },
     {
       "id": "photo_42",
@@ -989,7 +1435,10 @@
       ],
       "sim_base_seconds": 14.0,
       "sim_cold_startup_s": 11.0,
-      "sim_warm_startup_s": 3.5
+      "sim_warm_startup_s": 3.5,
+      "assessment_type": "archive_scan",
+      "instructor": "Prof. Synthetic",
+      "syllabus_period": "2025"
     },
     {
       "id": "photo_43",
@@ -1004,7 +1453,10 @@
       ],
       "sim_base_seconds": 16.0,
       "sim_cold_startup_s": 11.0,
-      "sim_warm_startup_s": 3.5
+      "sim_warm_startup_s": 3.5,
+      "assessment_type": "archive_scan",
+      "instructor": "Prof. Synthetic",
+      "syllabus_period": "2025"
     },
     {
       "id": "photo_44",
@@ -1019,7 +1471,10 @@
       ],
       "sim_base_seconds": 18.0,
       "sim_cold_startup_s": 11.0,
-      "sim_warm_startup_s": 3.5
+      "sim_warm_startup_s": 3.5,
+      "assessment_type": "archive_scan",
+      "instructor": "Prof. Synthetic",
+      "syllabus_period": "2025"
     },
     {
       "id": "photo_45",
@@ -1034,7 +1489,10 @@
       ],
       "sim_base_seconds": 10.0,
       "sim_cold_startup_s": 11.0,
-      "sim_warm_startup_s": 3.5
+      "sim_warm_startup_s": 3.5,
+      "assessment_type": "archive_scan",
+      "instructor": "Prof. Synthetic",
+      "syllabus_period": "2025"
     },
     {
       "id": "photo_46",
@@ -1049,7 +1507,10 @@
       ],
       "sim_base_seconds": 12.0,
       "sim_cold_startup_s": 11.0,
-      "sim_warm_startup_s": 3.5
+      "sim_warm_startup_s": 3.5,
+      "assessment_type": "archive_scan",
+      "instructor": "Prof. Synthetic",
+      "syllabus_period": "2025"
     }
   ]
 }

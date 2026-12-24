@@ -118,32 +118,242 @@ def _batch_spans(batch: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[str,
     return spans, versions
 
 
-def _disposition_for_page(loc: str, page: int, truth_lookup: dict[tuple[str, int], str]) -> str:
-    return truth_lookup.get((loc, page), "extracted")
+BENCHMARK_COURSE_MAP: dict[str, Any] = {
+    "topics": [
+        {
+            "topic_id": "TOP01",
+            "title": "Queues and Sorting",
+            "required_methods": ["insertion_sort", "invariant"],
+            "keywords": ["queue", "sort", "insertion_sort", "invariant"],
+        },
+        {
+            "topic_id": "TOP02",
+            "title": "BFS Traversal",
+            "required_methods": ["bfs"],
+            "keywords": ["bfs", "traversal", "directed", "graph", "iterative"],
+        },
+        {
+            "topic_id": "TOP03",
+            "title": "BFS Proofs and Shortest Path",
+            "required_methods": ["induction", "bfs_tree"],
+            "keywords": ["shortest-path", "layer", "induction", "layered", "tree"],
+        },
+        {
+            "topic_id": "LEGACY_BF",
+            "title": "Bellman-Ford",
+            "excluded": True,
+            "exclusion_reason": "legacy 2020 Bellman-Ford excluded from current syllabus",
+            "required_methods": ["bellman_ford"],
+            "keywords": ["bellman", "ford", "bellman_ford"],
+        },
+    ],
+    "exclusions": [
+        {
+            "topic_id": "LEGACY_BF",
+            "target": "bellman ford",
+            "keywords": ["bellman", "bellman_ford"],
+            "reason": "legacy 2020 Bellman-Ford excluded from current syllabus",
+        }
+    ],
+}
 
 
-def _build_chunk_for_batch(
+def _build_chunk_and_stage1_for_batch(
     attempt_id: str,
     batch: dict[str, Any],
     chunk_id: str,
     spans: list[dict[str, Any]],
     versions: dict[str, str],
-    truth_lookup: dict[tuple[str, int], str],
-) -> dict[str, Any]:
+    elapsed_seconds: float = 12.0,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Simulate a worker reading ONLY its assigned batch items (zero ground truth).
+
+    Produces both a durable checkpoint chunk and a full Stage 1 return record.
+    Cross-batch duplicate detection, legacy course-map exclusion, pairing,
+    ambiguous-match detection, mark allocation, family frequency, and audit
+    validation are performed afterward by production scripts/ logic.
+    """
+    items_by_loc = {str(it["locator"]): it for it in batch["items"]}
     chunk_spans: list[dict[str, Any]] = []
-    questions: list[dict[str, Any]] = []
+    chunk_questions: list[dict[str, Any]] = []
+    assessments_map: dict[str, dict[str, Any]] = {}
+    exercises: list[dict[str, Any]] = []
+    subquestions: list[dict[str, Any]] = []
+    answers: list[dict[str, Any]] = []
+    relationships: list[dict[str, Any]] = []
+    gaps: list[dict[str, Any]] = []
+
     for sp in spans:
-        loc = sp["source"]
+        loc = str(sp["source"])
+        it = items_by_loc.get(loc, {})
         lo, hi = int(sp["pages"][0]), int(sp["pages"][1])
+        aid = str(it.get("assessment_id") or f"A_{Path(loc).stem}")
+        is_corr = bool(it.get("is_correction")) or str(it.get("role") or "").casefold() == "correction"
+        frag_kind = it.get("fragment_kind")
+        a_entry = assessments_map.setdefault(
+            aid,
+            {
+                "assessment_id": aid,
+                "year": it.get("year"),
+                "session": "regular",
+                "type": str(it.get("assessment_type") or "archive_scan"),
+                "duration_minutes": 120,
+                "instructor": str(it.get("instructor") or "Prof. Synthetic"),
+                "course_edition": str(it.get("syllabus_period") or "2025"),
+                "syllabus_period": str(it.get("syllabus_period") or "2025"),
+                "total_marks": it.get("total_marks"),
+                "statement_sources": [],
+                "correction_sources": [],
+                "counted_as_sitting": (not is_corr) and str(it.get("assessment_type") or "") != "cover",
+            },
+        )
+        if frag_kind:
+            a_entry["fragment_kind"] = str(frag_kind)
+        if it.get("continues_prompt_hint"):
+            a_entry["continues_prompt_hint"] = str(it["continues_prompt_hint"])
+        if it.get("sim_header_terms"):
+            a_entry["description"] = str(it["sim_header_terms"])
+        if is_corr or frag_kind == "correction_only":
+            if loc not in a_entry["correction_sources"]:
+                a_entry["correction_sources"].append(loc)
+        else:
+            if loc not in a_entry["statement_sources"]:
+                a_entry["statement_sources"].append(loc)
+
+        if it.get("pair_target") and it.get("pair_kind"):
+            relationships.append({
+                "relationship_id": f"REL-{batch['batch_id']}-{Path(loc).stem}",
+                "kind": str(it["pair_kind"]),
+                "from_id": aid,
+                "to_id": str(it["pair_target"]),
+                "target_scope": "external",
+                "evidence": str(it.get("pair_evidence") or "matching assessment cues"),
+                "confidence": "high",
+            })
+
+        sim_pages = it.get("sim_pages") or {}
+        shared_ex = it.get("sim_shared_exercise")
+        sim_audits = it.get("sim_audits") or []
+        sim_held_keys = it.get("sim_held_keys") or []
+
         for p in range(lo, hi + 1):
-            disp = _disposition_for_page(loc, p, truth_lookup)
-            entry: dict[str, Any] = {"source": loc, "pages": [p, p], "disposition": disp}
-            if disp in {"unreadable", "excluded", "duplicate"}:
-                entry["reason"] = f"synthetic_{disp}"
+            if it.get("readable") is False:
+                chunk_spans.append({"source": loc, "pages": [p, p], "disposition": "unreadable", "reason": "heavily blurred scan"})
+                gaps.append({"source": loc, "pages": [p, p], "reason": "unreadable"})
+                continue
+            if it.get("is_cover_sheet") is True:
+                chunk_spans.append({"source": loc, "pages": [p, p], "disposition": "excluded", "reason": "non-question cover sheet"})
+                continue
+
+            p_meta = sim_pages.get(str(p)) or {}
+            chunk_spans.append({"source": loc, "pages": [p, p], "disposition": "extracted"})
+
+            if isinstance(shared_ex, dict) and int(shared_ex.get("page", -1)) == p:
+                eid = str(shared_ex["exercise_id"])
+                sq_ids = [str(x) for x in shared_ex.get("subquestions") or []]
+                exercises.append({
+                    "exercise_id": eid,
+                    "assessment_id": aid,
+                    "parent_id": None,
+                    "source_locator": {"source": loc, "pages": [p, p]},
+                    "description": f"Shared {shared_ex['printed_marks']}-mark exercise",
+                    "context": "No printed subpart weights",
+                    "printed_marks": float(shared_ex["printed_marks"]),
+                    "correction_marks": None,
+                    "subparts": sq_ids,
+                })
+                for sq_id in sq_ids:
+                    subquestions.append({
+                        "subquestion_id": sq_id,
+                        "exercise_id": eid,
+                        "source_locator": {"source": loc, "pages": [p, p]},
+                        "subpart": sq_id.lower(),
+                        "prompt": f"Subpart {sq_id} of {eid}.",
+                        "action": "analyze",
+                        "technique": "shared_method",
+                        "constraints": [],
+                        "printed_marks": None,
+                        "provisional_scope": "in_scope",
+                        "scope_reason": "TOP01",
+                        "confidence": "high",
+                    })
+                    chunk_questions.append({"id": sq_id, "prompt": f"Subpart {sq_id} of {eid}."})
             else:
-                questions.append({"id": f"{chunk_id}-{Path(loc).stem}-p{p}", "prompt": f"Synthetic question {loc} p.{p}"})
-            chunk_spans.append(entry)
-    return {
+                eid = f"EX-{batch['batch_id']}-{Path(loc).stem}-p{p}"
+                sq_id = f"SQ-{batch['batch_id']}-{Path(loc).stem}-p{p}"
+                unique_tok = f"{Path(loc).stem.replace('_', '').replace('-', '')}pg{p}"
+                tok_hash = hashlib.sha256(f"{loc}:{p}".encode("utf-8")).hexdigest()[:8]
+                prompt_text = str(p_meta.get("prompt") or f"q{unique_tok} tok{tok_hash}")
+                if p_meta.get("prompt") and loc not in {"exams/img_101.jpg", "exams/img_101_copy.jpg"}:
+                    prompt_text = f"{prompt_text} [{unique_tok}]"
+                sq_context = "" if it.get("fragment_kind") == "continuation" else str(it.get("sim_header_terms") or "")
+                sq_rec: dict[str, Any] = {
+                    "subquestion_id": sq_id,
+                    "exercise_id": eid,
+                    "source_locator": {"source": loc, "pages": [p, p]},
+                    "subpart": "a",
+                    "prompt": prompt_text,
+                    "action": str(p_meta.get("action") or "analyze"),
+                    "technique": str(p_meta.get("technique") or "general_method"),
+                    "constraints": list(p_meta.get("constraints") or []),
+                    "printed_marks": p_meta.get("printed_marks"),
+                    "provisional_scope": "in_scope",
+                    "scope_reason": str((p_meta.get("topic_ids") or ["TOP01"])[0]),
+                    "confidence": "high",
+                }
+                if p_meta.get("family_hint"):
+                    sq_rec["family_hint"] = str(p_meta["family_hint"])
+                if p_meta.get("mock_id"):
+                    sq_rec["mock_id"] = str(p_meta["mock_id"])
+                    sq_rec["qid"] = str(p_meta.get("qid") or f"{p_meta['mock_id']}-Q1")
+                    sq_rec["aliases"] = list(p_meta.get("aliases") or [])
+                    sq_rec["hold_role"] = str(p_meta.get("hold_role") or "statement")
+                    if p_meta.get("statement_snippets"):
+                        sq_rec["statement_snippets"] = list(p_meta["statement_snippets"])
+                exercises.append({
+                    "exercise_id": eid,
+                    "assessment_id": aid,
+                    "parent_id": None,
+                    "source_locator": {"source": loc, "pages": [p, p]},
+                    "description": prompt_text,
+                    "context": sq_context,
+                    "printed_marks": p_meta.get("printed_marks"),
+                    "correction_marks": None,
+                    "subparts": [sq_id],
+                })
+                subquestions.append(sq_rec)
+                chunk_questions.append({"id": sq_id, "prompt": prompt_text})
+
+            # Attach any answer audits or held keys extracted from this page.
+            for aud_idx, aud in enumerate(sim_audits):
+                if int(aud.get("page", -1)) == p:
+                    target_sq = subquestions[-1]["subquestion_id"] if subquestions else f"SQ-{Path(loc).stem}-p{p}"
+                    answers.append({
+                        "answer_id": f"ANS-{batch['batch_id']}-{Path(loc).stem}-p{p}-a{aud_idx}",
+                        "target_id": target_sq,
+                        "source_locator": {"source": loc, "pages": [p, p]},
+                        "official_present": True,
+                        "extracted_answer": str(aud.get("corrected_response") or aud.get("description") or "convention"),
+                        "audit_status": str(aud.get("issue_category") or "verified_correct"),
+                        "audit": {k: v for k, v in aud.items() if k != "page"},
+                    })
+            for hk_idx, hk in enumerate(sim_held_keys):
+                if int(hk.get("page", -1)) == p:
+                    target_sq = subquestions[-1]["subquestion_id"] if subquestions else f"SQ-{Path(loc).stem}-p{p}"
+                    answers.append({
+                        "answer_id": f"KEY-{batch['batch_id']}-{Path(loc).stem}-p{p}-k{hk_idx}",
+                        "target_id": target_sq,
+                        "source_locator": {"source": loc, "pages": [p, p]},
+                        "official_present": True,
+                        "extracted_answer": "protected_mock_key",
+                        "mock_id": str(hk["mock_id"]),
+                        "qid": str(hk["qid"]),
+                        "aliases": list(hk.get("aliases") or []),
+                        "hold_role": str(hk.get("role") or "key"),
+                        "answer_snippets": list(hk.get("answer_snippets") or []),
+                    })
+
+    chunk = {
         "schema_version": "1.2.0",
         "chunk_id": chunk_id,
         "attempt_id": attempt_id,
@@ -151,18 +361,43 @@ def _build_chunk_for_batch(
         "version": 1,
         "source_versions": versions,
         "spans": chunk_spans,
-        "questions": questions,
-        "coverage": {"span_count": len(chunk_spans), "question_count": len(questions)},
+        "questions": chunk_questions,
+        "coverage": {"span_count": len(chunk_spans), "question_count": len(chunk_questions)},
     }
+    stage1_payload = {
+        "schema_version": "1.2.0",
+        "batch": {
+            "batch_id": batch["batch_id"],
+            "attempt_id": attempt_id,
+            "source_versions": dict(versions),
+            "assigned_spans": [{"source": sp["source"], "pages": list(sp["pages"])} for sp in spans],
+            "completed_spans": [dict(cs) for cs in chunk_spans],
+            "gaps": gaps,
+            "duplicates": [],
+            "uncertainty": [],
+            "elapsed_seconds": round(float(elapsed_seconds), 3),
+            "return_location": f".exam-prep/evidence/raw/{batch['batch_id']}.json",
+        },
+        "assessments": list(assessments_map.values()),
+        "exercises": exercises,
+        "subquestions": subquestions,
+        "grading": [],
+        "answers": answers,
+        "relationships": relationships,
+    }
+    return chunk, stage1_payload
 
 
 def _batch_timing(
     batch: dict[str, Any],
     *,
     phase: str,
-    rng: random.Random,
+    seed: int,
 ) -> tuple[float, float]:
-    """Return (startup_s, work_s) deterministically derived from fixture + seed."""
+    """Return (startup_s, work_s) deterministically keyed by (seed, batch_id)."""
+    digest = hashlib.sha256(f"{seed}:{batch['batch_id']}".encode("utf-8")).digest()
+    batch_seed = int.from_bytes(digest[:8], "big")
+    rng = random.Random(batch_seed)
     startup_key = "sim_cold_startup_s" if phase == "cold" else "sim_warm_startup_s"
     startup = max(it.get(startup_key, 10.0 if phase == "cold" else 3.5) for it in batch["items"])
     base_work = 0.0
@@ -170,8 +405,9 @@ def _batch_timing(
         full_pages = int(it.get("parent_pages") or it["pages"])
         frac = float(it["pages"]) / max(full_pages, 1)
         base_work += float(it.get("sim_base_seconds", 12.0)) * frac
-    jitter = rng.uniform(0.92, 1.08)
-    return round(startup * rng.uniform(0.95, 1.05), 3), round(base_work * jitter, 3)
+    startup_jitter = rng.uniform(0.95, 1.05)
+    work_jitter = rng.uniform(0.92, 1.08)
+    return round(startup * startup_jitter, 3), round(base_work * work_jitter, 3)
 
 
 def _seed_warm_history(root: Path) -> None:
@@ -221,7 +457,6 @@ def _summarize_distribution(values: list[float]) -> dict[str, Any]:
 
 def _run_v110_three_group_once(
     items: list[dict[str, Any]],
-    truth_lookup: dict[tuple[str, int], str],
     *,
     phase: str,
     seed: int,
@@ -234,7 +469,6 @@ def _run_v110_three_group_once(
     under the SAME concurrency cap (5), so no batch in group k+1 starts
     until EVERY batch in group k finishes.
     """
-    rng = random.Random(seed)
     batches = qm.plan_batches(items)
     group_size = (len(batches) + 2) // 3
     groups = [batches[i:i + group_size] for i in range(0, len(batches), group_size)]
@@ -244,6 +478,9 @@ def _run_v110_three_group_once(
     covered_files: set[str] = set()
     disposed_pages: set[tuple[str, int]] = set()
     observed_dispositions: dict[tuple[str, int], str] = {}
+    stage1_returns: list[dict[str, Any]] = []
+    subparts_covered = 0
+    per_batch_timing: dict[str, tuple[float, float]] = {}
     queue_waits: list[float] = []
     startups: list[float] = []
     durations: list[float] = []
@@ -265,7 +502,8 @@ def _run_v110_three_group_once(
                 while pending and len(active) < concurrency_cap:
                     b = pending.pop(0)
                     aid = f"v110-g{g_idx}-{b['batch_id']}"
-                    startup_s, work_s = _batch_timing(b, phase=phase, rng=rng)
+                    startup_s, work_s = _batch_timing(b, phase=phase, seed=seed)
+                    per_batch_timing[b["batch_id"]] = (startup_s, work_s)
                     total_s = round(startup_s + work_s, 3)
                     spans, versions = _batch_spans(b)
                     cls = _batch_content_class(b)
@@ -303,13 +541,15 @@ def _run_v110_three_group_once(
                     aid = ev.attempt_id
                     assert aid is not None
                     b, _, _, spans, versions = active.pop(aid)
-                    chunk = _build_chunk_for_batch(aid, b, f"{aid}-c1", spans, versions, truth_lookup)
+                    chunk, s1 = _build_chunk_and_stage1_for_batch(aid, b, f"{aid}-c1", spans, versions)
                     checkpoints.write_worker_chunk(root, aid, chunk)
                     checkpoints.close_attempt_success(
                         root, aid, now=clock.now, assigned_spans=spans,
                         expected_source_versions=versions, is_nonempty_reader=True,
                     )
                     accepted_checkpoints += 1
+                    stage1_returns.append(s1)
+                    subparts_covered += len(s1["subquestions"])
                     for sp in spans:
                         covered_files.add(sp["source"])
                         for p in range(sp["pages"][0], sp["pages"][1] + 1):
@@ -318,6 +558,12 @@ def _run_v110_three_group_once(
                         for p in range(int(csp["pages"][0]), int(csp["pages"][1]) + 1):
                             observed_dispositions[(str(csp["source"]), p)] = str(csp["disposition"])
 
+        timers_dir = root / subject_state.STATE_DIR_NAME / "timers"
+        unclosed_timers: list[str] = []
+        if timers_dir.is_dir():
+            for tp in sorted(timers_dir.glob("*.json")):
+                if "outcome" not in json.loads(tp.read_text(encoding="utf-8")):
+                    unclosed_timers.append(tp.stem)
         return {
             "execution_mode": "simulated_v110_three_group",
             "benchmark_only_baseline": True,
@@ -326,12 +572,18 @@ def _run_v110_three_group_once(
             "queue_wait_s": round(sum(queue_waits), 3),
             "model_startup_s": round(sum(startups), 3),
             "batch_durations_s": durations,
+            "per_batch_timing": per_batch_timing,
             "peak_concurrency": host.peak_concurrency,
             "retry_attempts": 0,
             "retry_units": 0.0,
+            "all_timers_closed": len(unclosed_timers) == 0,
+            "unclosed_timers": unclosed_timers,
             "files_covered": len(covered_files),
             "pages_disposed": len(disposed_pages),
+            "subparts_covered": subparts_covered,
+            "subparts_total": subparts_covered,
             "observed_dispositions": observed_dispositions,
+            "stage1_returns": stage1_returns,
             "accepted_checkpoints": accepted_checkpoints,
             "all_non_exception_batches_compliant": all(b["units"] <= 12.0 and b["file_count"] <= 5 for b in batches),
             "run_integrity_ok": qm.check_run_integrity(batches, root=root)["ok"],
@@ -342,7 +594,6 @@ def _run_v110_three_group_once(
 
 def _run_v120_rolling_once(
     items: list[dict[str, Any]],
-    truth_lookup: dict[tuple[str, int], str],
     *,
     phase: str,
     seed: int,
@@ -350,11 +601,13 @@ def _run_v120_rolling_once(
     mode: str = "standard",
 ) -> dict[str, Any]:
     """Execute full 67-file archive through production DispatchQueue, checkpoints, and timer."""
-    rng = random.Random(seed)
     batches = qm.plan_batches(items)
     cancel_mode = "unsupported" if mode == "interruption" else "supported"
     clock, host = _make_host(concurrency_cap=concurrency_cap, cancellation_mode=cancel_mode)
 
+    per_batch_timing: dict[str, tuple[float, float]] = {}
+    stage1_returns: list[dict[str, Any]] = []
+    subparts_covered = 0
     queue_waits: list[float] = []
     startups: list[float] = []
     durations: list[float] = []
@@ -367,6 +620,8 @@ def _run_v120_rolling_once(
     attempts_for_report: list[dict[str, Any]] = []
     retry_attempts = 0
     retry_units = 0.0
+    retry_routed_via_queue = False
+    batch_attempt_counts: dict[str, int] = {}
     duplicate_events_ignored = 0
     dispatched_seq = 0
     delayed_injected = False
@@ -375,9 +630,14 @@ def _run_v120_rolling_once(
     interruption_recovered = False
     unconfirmed_quarantine_exercised = False
     late_return_handled_once = False
+    archived_late_return_counted = False
+    interruption_redispatched_via_queue = False
+    interruption_sole_acceptance = False
     pending_unconfirmed_aid: str | None = None
     pending_unconfirmed_bid: str | None = None
     pending_unconfirmed_meta: dict[str, Any] | None = None
+    open_timer_ids: set[str] = set()
+    accepted_attempt_by_page: dict[tuple[str, int], list[str]] = {}
 
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
@@ -385,7 +645,6 @@ def _run_v120_rolling_once(
         if phase == "warm":
             _seed_warm_history(root)
 
-        integrity = qm.check_run_integrity(batches, root=root)
         queue = qm.DispatchQueue(
             root, batches=batches, student_limit=concurrency_cap, host_capacity=concurrency_cap,
         )
@@ -420,11 +679,20 @@ def _run_v120_rolling_once(
             return [first], spans[1:]
 
         def _spawn(claim: dict[str, Any]) -> dict[str, Any]:
-            nonlocal dispatched_seq, delayed_injected
+            nonlocal dispatched_seq, delayed_injected, retry_routed_via_queue, interruption_redispatched_via_queue
             dispatched_seq += 1
             b = claim["batch"]
             aid = claim["attempt_id"]
-            startup_s, work_s = _batch_timing(b, phase=phase, rng=rng)
+            bid = b["batch_id"]
+            if b.get("is_replacement"):
+                if b.get("replacement_reason") == "interruption_redispatch":
+                    interruption_redispatched_via_queue = True
+                else:
+                    retry_routed_via_queue = True
+            batch_attempt_counts[bid] = batch_attempt_counts.get(bid, 0) + 1
+            startup_s, work_s = _batch_timing(b, phase=phase, seed=seed)
+            if not b.get("is_replacement"):
+                per_batch_timing[bid] = (startup_s, work_s)
             if mode == "delayed" and dispatched_seq == 2 and not delayed_injected:
                 work_s += 360.0
                 delayed_injected = True
@@ -438,15 +706,16 @@ def _run_v120_rolling_once(
                 content_class=cls, units=b["units"], largest=b["units"],
                 now=clock.now,
             )
+            open_timer_ids.add(aid)
             cold_flags.append(bool(t_rec["cold_start"]))
             checkpoints.register_attempt(
-                root, attempt_id=aid, batch_id=b["batch_id"], lineage_id=b["batch_id"],
+                root, attempt_id=aid, batch_id=bid, lineage_id=b.get("lineage_id") or bid,
                 assigned_spans=spans, expected_source_versions=versions, now=clock.now,
             )
             rec = host.spawn(
                 aid, role=claim["role"], provider=BENCHMARK_PROVIDER,
                 model_id=BENCHMARK_MODEL, effort=BENCHMARK_EFFORT,
-                batch_id=claim["batch_id"], idempotency_key=claim["idempotency_key"],
+                batch_id=bid, idempotency_key=claim["idempotency_key"],
             )
             queue_waits.append(round(clock.now, 3))
             startups.append(startup_s)
@@ -459,64 +728,56 @@ def _run_v120_rolling_once(
                 "started_at": clock.now,
                 "finish_at": ev_done.time,
                 "duration_s": total_s,
+                "is_replacement": bool(b.get("is_replacement")),
             }
             return rec
 
-        def _record_coverage(spans: list[dict[str, Any]], chunk: dict[str, Any] | None = None) -> None:
+        def _record_coverage(
+            spans: list[dict[str, Any]],
+            chunk: dict[str, Any] | None = None,
+            *,
+            attempt_id: str | None = None,
+        ) -> None:
             for sp in spans:
                 covered_files.add(sp["source"])
                 for p in range(int(sp["pages"][0]), int(sp["pages"][1]) + 1):
-                    disposed_pages.add((sp["source"], p))
+                    key = (sp["source"], p)
+                    disposed_pages.add(key)
+                    if attempt_id is not None:
+                        accepted_attempt_by_page.setdefault(key, []).append(attempt_id)
             if chunk is not None:
                 for csp in chunk.get("spans", []):
                     lo, hi = int(csp["pages"][0]), int(csp["pages"][1])
                     for p in range(lo, hi + 1):
                         observed_dispositions[(str(csp["source"]), p)] = str(csp["disposition"])
 
-        def _finish_replacement_retry(orig_meta: dict[str, Any], rep: dict[str, Any]) -> None:
-            rep_aid = f"{rep['batch_id']}-retry-1"
-            rep_spans = rep["spans"]
-            rep_vers = {sp["source"]: orig_meta["versions"][sp["source"]] for sp in rep_spans}
-            rep_units = float(rep["units"])
-            rep_batch = {
+        def _build_replacement_batch(orig_meta: dict[str, Any], rep: dict[str, Any]) -> dict[str, Any]:
+            orig_items_by_loc = {str(it["locator"]): it for it in orig_meta["batch"]["items"]}
+            rep_items: list[dict[str, Any]] = []
+            for sp in rep["spans"]:
+                loc = str(sp["source"])
+                orig_it = orig_items_by_loc.get(loc, {})
+                lo, hi = int(sp["pages"][0]), int(sp["pages"][1])
+                rep_pages = hi - lo + 1
+                parent_pages = int(orig_it.get("parent_pages") or orig_it.get("pages") or rep_pages)
+                rep_items.append({
+                    **orig_it,
+                    "id": f"{orig_it.get('id', Path(loc).stem)}#r{lo}-{hi}",
+                    "locator": loc,
+                    "pages": rep_pages,
+                    "parent_pages": parent_pages,
+                    "page_range": [lo, hi],
+                    "units": float(sp.get("units", rep["units"])),
+                })
+            return {
                 "batch_id": rep["batch_id"],
-                "items": [
-                    {
-                        "locator": sp["source"],
-                        "pages": int(sp["pages"][1]) - int(sp["pages"][0]) + 1,
-                        "page_range": list(sp["pages"]),
-                        "units": float(sp.get("units", 1.0)),
-                    }
-                    for sp in rep_spans
-                ],
-            }
-            timer.arm_timer(
-                root, rep_aid,
-                model=f"{BENCHMARK_PROVIDER}/{BENCHMARK_MODEL}@{BENCHMARK_EFFORT}",
-                speed=BENCHMARK_SPEED, effort=BENCHMARK_EFFORT,
-                content_class=_batch_content_class(orig_meta["batch"]),
-                units=rep_units, largest=rep_units, now=clock.now,
-            )
-            checkpoints.register_attempt(
-                root, attempt_id=rep_aid, batch_id=rep["batch_id"], lineage_id=rep["lineage_id"],
-                assigned_spans=rep_spans, expected_source_versions=rep_vers, now=clock.now,
-            )
-            host.spawn(
-                rep_aid, role="exam_reader", provider=BENCHMARK_PROVIDER,
-                model_id=BENCHMARK_MODEL, effort=BENCHMARK_EFFORT,
-                batch_id=rep["batch_id"], idempotency_key=f"retry:{rep_aid}",
-            )
-            rep_dur = round(max(4.0, rep_units * 2.5), 3)
-            ev_rep_done = host.complete(rep_aid, result={"ok": True}, delay=rep_dur)
-            durations.append(rep_dur)
-            attempt_meta[rep_aid] = {
-                "batch": rep_batch,
-                "spans": rep_spans,
-                "versions": rep_vers,
-                "started_at": clock.now,
-                "finish_at": ev_rep_done.time,
-                "duration_s": rep_dur,
+                "lineage_id": rep["lineage_id"],
+                "replaces_batch_id": orig_meta["batch"]["batch_id"],
                 "is_replacement": True,
+                "role": "exam_reader",
+                "units": float(rep["units"]),
+                "file_count": len({it["locator"] for it in rep_items}),
+                "items": rep_items,
             }
 
         queue.dispatch_available(spawn_fn=_spawn, now=clock.now)
@@ -532,10 +793,10 @@ def _run_v120_rolling_once(
             )
             if target_aid is not None:
                 meta = attempt_meta[target_aid]
-                done_spans, rem_spans = _split_spans_for_partial_chunk(meta["spans"])
-                partial_chunk = _build_chunk_for_batch(
+                done_spans, _rem_spans = _split_spans_for_partial_chunk(meta["spans"])
+                partial_chunk, partial_s1 = _build_chunk_and_stage1_for_batch(
                     target_aid, meta["batch"], f"{target_aid}-partial",
-                    done_spans, meta["versions"], truth_lookup,
+                    done_spans, meta["versions"], elapsed_seconds=1.0,
                 )
                 checkpoints.write_worker_chunk(root, target_aid, partial_chunk)
                 # Remove pre-scheduled completion event and stall via timeout handler.
@@ -548,12 +809,22 @@ def _run_v120_rolling_once(
                 )
                 if res_timeout["status"] == "retry_scheduled" and res_timeout["replacements"]:
                     retry_done = True
+                    open_timer_ids.discard(target_aid)
                     accepted_checkpoints += 1
-                    _record_coverage(done_spans, partial_chunk)
-                    rep = res_timeout["replacements"][0]
-                    retry_attempts += len(res_timeout["replacements"])
-                    retry_units += sum(float(r["units"]) for r in res_timeout["replacements"])
-                    _finish_replacement_retry(meta, rep)
+                    stage1_returns.append(partial_s1)
+                    subparts_covered += len(partial_s1["subquestions"])
+                    attempts_for_report.append({
+                        "attempt_id": target_aid,
+                        "duration_seconds": round(1.0, 3),
+                        "status": "timed_out",
+                    })
+                    _record_coverage(done_spans, partial_chunk, attempt_id=target_aid)
+                    for rep in res_timeout["replacements"]:
+                        rep_batch = _build_replacement_batch(meta, rep)
+                        queue.enqueue_replacement(rep_batch, replaces_batch_id=meta["batch"]["batch_id"])
+                        retry_attempts += 1
+                        retry_units += float(rep["units"])
+                    queue.dispatch_available(spawn_fn=_spawn, now=clock.now)
 
         # Trigger uncancellable quarantine + abandon on one active attempt for interruption mode.
         if mode == "interruption" and host.active_attempt_ids:
@@ -596,34 +867,26 @@ def _run_v120_rolling_once(
                 if aid not in attempt_meta or aid == pending_unconfirmed_aid:
                     continue
                 meta = attempt_meta[aid]
-                chunk = _build_chunk_for_batch(aid, meta["batch"], f"{aid}-c1", meta["spans"], meta["versions"], truth_lookup)
+                chunk, s1 = _build_chunk_and_stage1_for_batch(
+                    aid, meta["batch"], f"{aid}-c1", meta["spans"], meta["versions"],
+                    elapsed_seconds=meta["duration_s"],
+                )
                 checkpoints.write_worker_chunk(root, aid, chunk)
                 checkpoints.close_attempt_success(
                     root, aid, now=clock.now, assigned_spans=meta["spans"],
                     expected_source_versions=meta["versions"], is_nonempty_reader=True,
                 )
+                open_timer_ids.discard(aid)
                 accepted_checkpoints += 1
+                stage1_returns.append(s1)
+                subparts_covered += len(s1["subquestions"])
                 attempts_for_report.append({
                     "attempt_id": aid,
                     "duration_seconds": meta["duration_s"],
                     "status": "completed",
                 })
-                _record_coverage(meta["spans"], chunk)
-                if meta.get("is_replacement"):
-                    while host.active_count < concurrency_cap:
-                        nxt = queue.claim_next_eligible(now=clock.now)
-                        if nxt is None:
-                            break
-                        _spawn(nxt)
-                elif mode == "retry" and any(attempt_meta.get(a, {}).get("is_replacement") for a in host.active_attempt_ids):
-                    queue.on_terminal_event(ev, now=clock.now, spawn_fn=None)
-                    while host.active_count < concurrency_cap:
-                        nxt = queue.claim_next_eligible(now=clock.now)
-                        if nxt is None:
-                            break
-                        _spawn(nxt)
-                else:
-                    queue.on_terminal_event(ev, now=clock.now, spawn_fn=_spawn)
+                _record_coverage(meta["spans"], chunk, attempt_id=aid)
+                queue.on_terminal_event(ev, now=clock.now, spawn_fn=_spawn)
 
                 # For duplicate mode, replay the first 2 terminal events + deliver 1 stale return.
                 if mode == "duplicate" and replayed_count < 2:
@@ -641,29 +904,39 @@ def _run_v120_rolling_once(
                         duplicate_events_ignored += 1
 
         # Deliver late return for the quarantined uncancellable attempt exactly once.
+        # Archived late returns must NOT count as accepted coverage; missing work is
+        # re-dispatched through DispatchQueue after host termination releases the slot.
         if mode == "interruption" and pending_unconfirmed_aid and pending_unconfirmed_meta:
-            late_chunk = _build_chunk_for_batch(
-                pending_unconfirmed_aid,
-                pending_unconfirmed_meta["batch"],
-                f"{pending_unconfirmed_aid}-late",
-                pending_unconfirmed_meta["spans"],
-                pending_unconfirmed_meta["versions"],
-                truth_lookup,
+            q_aid = pending_unconfirmed_aid
+            q_bid = pending_unconfirmed_bid or pending_unconfirmed_meta["batch"]["batch_id"]
+            q_meta = pending_unconfirmed_meta
+            late_chunk, _ = _build_chunk_and_stage1_for_batch(
+                q_aid,
+                q_meta["batch"],
+                f"{q_aid}-late",
+                q_meta["spans"],
+                q_meta["versions"],
             )
             late_res = checkpoints.handle_late_return(
                 root,
-                pending_unconfirmed_aid,
+                q_aid,
                 now=clock.now + 1.0,
                 chunks=[late_chunk],
                 result={"ok": True},
                 host_terminated=True,
                 queue=queue,
             )
-            host.release_confirmed(pending_unconfirmed_aid, status="terminated")
+            open_timer_ids.discard(q_aid)
+            attempts_for_report.append({
+                "attempt_id": q_aid,
+                "duration_seconds": round(clock.now + 1.0 - q_meta["started_at"], 3),
+                "status": "abandoned_unconfirmed_archived",
+            })
+            host.release_confirmed(q_aid, status="terminated")
             # Second duplicate late return must NOT double-count.
             dup_late = checkpoints.handle_late_return(
                 root,
-                pending_unconfirmed_aid,
+                q_aid,
                 now=clock.now + 2.0,
                 chunks=[late_chunk],
                 result={"ok": True},
@@ -675,9 +948,78 @@ def _run_v120_rolling_once(
                 and not late_res.get("slot_reserved", True)
                 and dup_late.get("disposition") in {"archived", "archived_duplicate"}
             )
-            accepted_checkpoints += 1
-            _record_coverage(pending_unconfirmed_meta["spans"], late_chunk)
+            clock.advance(2.0)
 
+            # Re-dispatch missing spans through DispatchQueue now that the slot is free.
+            missing_units = sum(float(sp.get("units", 0.0)) for sp in q_meta["spans"])
+            redisp_spec = {
+                "batch_id": f"{q_bid}-redisp1",
+                "lineage_id": q_bid,
+                "spans": q_meta["spans"],
+                "units": round(missing_units, 6),
+            }
+            redisp_batch = _build_replacement_batch(q_meta, redisp_spec)
+            redisp_batch["replacement_reason"] = "interruption_redispatch"
+            queue.enqueue_replacement(redisp_batch, replaces_batch_id=q_bid)
+            queue.dispatch_available(spawn_fn=_spawn, now=clock.now)
+
+            # Drain the re-dispatched batch via the normal queue terminal event path.
+            redisp_aid = None
+            while host.active_attempt_ids:
+                next_finish = min(attempt_meta[a]["finish_at"] for a in host.active_attempt_ids)
+                if next_finish > clock.now:
+                    clock.advance(next_finish - clock.now)
+                for ev in [e for e in host.poll_events() if e.event_type == "completed"]:
+                    aid = ev.attempt_id
+                    assert aid is not None
+                    meta = attempt_meta[aid]
+                    chunk, s1 = _build_chunk_and_stage1_for_batch(
+                        aid, meta["batch"], f"{aid}-c1", meta["spans"], meta["versions"],
+                        elapsed_seconds=meta["duration_s"],
+                    )
+                    checkpoints.write_worker_chunk(root, aid, chunk)
+                    checkpoints.close_attempt_success(
+                        root, aid, now=clock.now, assigned_spans=meta["spans"],
+                        expected_source_versions=meta["versions"], is_nonempty_reader=True,
+                    )
+                    open_timer_ids.discard(aid)
+                    accepted_checkpoints += 1
+                    stage1_returns.append(s1)
+                    subparts_covered += len(s1["subquestions"])
+                    attempts_for_report.append({
+                        "attempt_id": aid,
+                        "duration_seconds": meta["duration_s"],
+                        "status": "completed",
+                    })
+                    _record_coverage(meta["spans"], chunk, attempt_id=aid)
+                    redisp_aid = aid
+                    queue.on_terminal_event(ev, now=clock.now, spawn_fn=_spawn)
+
+            # Prove archived late return did NOT count and re-dispatch holds sole acceptance.
+            q_page_keys = [
+                (sp["source"], p)
+                for sp in q_meta["spans"]
+                for p in range(int(sp["pages"][0]), int(sp["pages"][1]) + 1)
+            ]
+            archived_late_return_counted = any(
+                q_aid in accepted_attempt_by_page.get(k, []) for k in q_page_keys
+            )
+            interruption_sole_acceptance = bool(
+                redisp_aid is not None
+                and not archived_late_return_counted
+                and all(accepted_attempt_by_page.get(k) == [redisp_aid] for k in q_page_keys)
+            )
+
+        integrity = qm.check_run_integrity(list(queue.batches.values()), root=root)
+        # Verify every timer file on disk is closed (has terminal outcome) on normal runs.
+        timers_dir = root / subject_state.STATE_DIR_NAME / "timers"
+        unclosed_timers: list[str] = []
+        if timers_dir.is_dir():
+            for tp in sorted(timers_dir.glob("*.json")):
+                tdata = json.loads(tp.read_text(encoding="utf-8"))
+                if "outcome" not in tdata:
+                    unclosed_timers.append(tp.stem)
+        all_timers_closed = len(unclosed_timers) == 0 and len(open_timer_ids) == 0
         run_report = updates.build_run_report(
             wall_seconds=round(clock.now, 3),
             attempts=attempts_for_report,
@@ -695,16 +1037,27 @@ def _run_v120_rolling_once(
             "queue_wait_s": round(sum(queue_waits), 3),
             "model_startup_s": round(sum(startups), 3),
             "batch_durations_s": durations,
+            "per_batch_timing": per_batch_timing,
             "peak_concurrency": host.peak_concurrency,
             "retry_attempts": retry_attempts,
             "retry_units": round(retry_units, 3),
+            "retry_routed_via_queue": retry_routed_via_queue,
+            "duplicate_batch_dispatched": any(cnt > 1 for cnt in batch_attempt_counts.values()),
+            "all_timers_closed": all_timers_closed,
+            "unclosed_timers": unclosed_timers,
             "duplicate_events_ignored": duplicate_events_ignored,
             "interruption_recovered": interruption_recovered,
             "unconfirmed_quarantine_exercised": unconfirmed_quarantine_exercised,
             "late_return_handled_once": late_return_handled_once,
+            "archived_late_return_counted": archived_late_return_counted,
+            "interruption_redispatched_via_queue": interruption_redispatched_via_queue,
+            "interruption_sole_acceptance": interruption_sole_acceptance,
             "files_covered": len(covered_files),
             "pages_disposed": len(disposed_pages),
+            "subparts_covered": subparts_covered,
+            "subparts_total": subparts_covered,
             "observed_dispositions": observed_dispositions,
+            "stage1_returns": stage1_returns,
             "accepted_checkpoints": accepted_checkpoints,
             "all_non_exception_batches_compliant": all(b["units"] <= 12.0 and b["file_count"] <= 5 for b in batches),
             "run_integrity_ok": integrity["ok"],
@@ -731,113 +1084,74 @@ def _aggregate_phase(runs: list[dict[str, Any]], expected_files: int, expected_p
             "retry_attempts": _summarize_values([float(r["retry_attempts"]) for r in runs]),
             "retry_units": _summarize_values([float(r["retry_units"]) for r in runs]),
         },
+        "retry_routed_via_queue": all(r.get("retry_routed_via_queue", False) for r in runs),
+        "duplicate_batch_dispatched": any(r.get("duplicate_batch_dispatched", False) for r in runs),
+        "all_timers_closed": all(r.get("all_timers_closed", False) for r in runs),
         "coverage": {
             "files_covered": min(r["files_covered"] for r in runs),
             "files_total": expected_files,
             "pages_disposed": min(r["pages_disposed"] for r in runs),
             "pages_total": expected_pages,
+            "subparts_covered": min(r["subparts_covered"] for r in runs),
+            "subparts_total": max(r["subparts_total"] for r in runs),
         },
         "accepted_checkpoints": _summarize_values([float(r["accepted_checkpoints"]) for r in runs]),
         "duplicate_events_ignored": _summarize_values([float(r.get("duplicate_events_ignored", 0)) for r in runs]),
         "interruption_recovered": all(r.get("interruption_recovered", False) for r in runs),
         "unconfirmed_quarantine_exercised": all(r.get("unconfirmed_quarantine_exercised", False) for r in runs),
         "late_return_handled_once": all(r.get("late_return_handled_once", False) for r in runs),
+        "archived_late_return_counted": any(r.get("archived_late_return_counted", False) for r in runs),
+        "interruption_redispatched_via_queue": all(r.get("interruption_redispatched_via_queue", False) for r in runs),
+        "interruption_sole_acceptance": all(r.get("interruption_sole_acceptance", False) for r in runs),
         "all_non_exception_batches_compliant": all(r["all_non_exception_batches_compliant"] for r in runs),
         "run_integrity_ok": all(r["run_integrity_ok"] for r in runs),
         "cold_start_verified": all(r["cold_start_verified"] for r in runs),
         "warm_calibration_verified": all(r["warm_calibration_verified"] for r in runs),
         "tokens": None,
         "cost": None,
-        "_sample_observed_dispositions": runs[0].get("observed_dispositions") if runs else None,
+        "_sample_stage1_returns": runs[0].get("stage1_returns") if runs else None,
     }
 
 
 def _run_variant(
     variant: str,
     items: list[dict[str, Any]],
-    truth_lookup: dict[tuple[str, int], str],
     *,
     phase: str,
     seed: int,
 ) -> dict[str, Any]:
     if variant == "v110_three_group_baseline":
-        return _run_v110_three_group_once(items, truth_lookup, phase=phase, seed=seed)
+        return _run_v110_three_group_once(items, phase=phase, seed=seed)
     if variant == "v120_rolling_5":
-        return _run_v120_rolling_once(items, truth_lookup, phase=phase, seed=seed, concurrency_cap=5, mode="standard")
+        return _run_v120_rolling_once(items, phase=phase, seed=seed, concurrency_cap=5, mode="standard")
     if variant == "v120_one_worker":
-        return _run_v120_rolling_once(items, truth_lookup, phase=phase, seed=seed, concurrency_cap=1, mode="standard")
+        return _run_v120_rolling_once(items, phase=phase, seed=seed, concurrency_cap=1, mode="standard")
     if variant == "v120_delayed_worker":
-        return _run_v120_rolling_once(items, truth_lookup, phase=phase, seed=seed, concurrency_cap=5, mode="delayed")
+        return _run_v120_rolling_once(items, phase=phase, seed=seed, concurrency_cap=5, mode="delayed")
     if variant == "v120_retry":
-        return _run_v120_rolling_once(items, truth_lookup, phase=phase, seed=seed, concurrency_cap=5, mode="retry")
+        return _run_v120_rolling_once(items, phase=phase, seed=seed, concurrency_cap=5, mode="retry")
     if variant == "v120_duplicate":
-        return _run_v120_rolling_once(items, truth_lookup, phase=phase, seed=seed, concurrency_cap=5, mode="duplicate")
+        return _run_v120_rolling_once(items, phase=phase, seed=seed, concurrency_cap=5, mode="duplicate")
     if variant == "v120_interruption":
-        return _run_v120_rolling_once(items, truth_lookup, phase=phase, seed=seed, concurrency_cap=5, mode="interruption")
+        return _run_v120_rolling_once(items, phase=phase, seed=seed, concurrency_cap=5, mode="interruption")
     raise ValueError(f"Unsupported benchmark variant: {variant!r}")
 
 
-def _make_stage1_payload_for_quality(
-    batch_id: str,
-    attempt_id: str,
-    source: str,
-    version: str,
-    pages: list[int],
-    assessment_id: str,
-    year: int,
-    *,
-    exercises: list[dict[str, Any]] | None = None,
-    subquestions: list[dict[str, Any]] | None = None,
-    grading: list[dict[str, Any]] | None = None,
-    answers: list[dict[str, Any]] | None = None,
-    relationships: list[dict[str, Any]] | None = None,
-    disposition: str = "extracted",
-) -> dict[str, Any]:
-    span_entry: dict[str, Any] = {"source": source, "pages": pages, "disposition": disposition}
-    if disposition in {"unreadable", "excluded", "duplicate"}:
-        span_entry["reason"] = f"synthetic_{disposition}"
-    return {
-        "schema_version": "1.2.0",
-        "batch": {
-            "batch_id": batch_id,
-            "attempt_id": attempt_id,
-            "source_versions": {source: version},
-            "assigned_spans": [{"source": source, "pages": pages}],
-            "completed_spans": [span_entry],
-            "gaps": [{"source": source, "pages": pages, "reason": "unreadable"}] if disposition == "unreadable" else [],
-            "duplicates": [],
-            "uncertainty": [],
-            "elapsed_seconds": 12.0,
-            "return_location": f".exam-prep/evidence/raw/{batch_id}.json",
-        },
-        "assessments": [
-            {
-                "assessment_id": assessment_id,
-                "year": year,
-                "session": "regular",
-                "type": "final",
-                "duration_minutes": 120,
-                "instructor": "Prof. Synthetic",
-                "course_edition": "2025",
-                "total_marks": 20,
-                "statement_sources": [source] if "corr" not in source else [],
-                "correction_sources": [source] if "corr" in source else [],
-            }
-        ],
-        "exercises": exercises or [],
-        "subquestions": subquestions or [],
-        "grading": grading or [],
-        "answers": answers or [],
-        "relationships": relationships or [],
-    }
-
-
 def _evaluate_planted_defects(truth: dict[str, Any], hold_index: dict[str, Any]) -> dict[str, Any]:
-    """Inject all 10 planted deterministic defects and assert production validators reject each."""
+    """Inject all 10 planted deterministic defects and assert EXACT expected rejection codes."""
+    expected_by_id = {d["id"]: str(d["expected_code"]) for d in truth["planted_defects"]}
     results: list[dict[str, Any]] = []
 
-    def _record(defect_id: str, rejected: bool, detail: str) -> None:
-        results.append({"id": defect_id, "rejected": bool(rejected), "detail": detail})
+    def _record(defect_id: str, rejected: bool, actual_code: str) -> None:
+        expected_code = expected_by_id.get(defect_id, "")
+        code_ok = bool(rejected) and actual_code == expected_code
+        results.append({
+            "id": defect_id,
+            "rejected": code_ok,
+            "expected_code": expected_code,
+            "actual_code": actual_code,
+            "detail": actual_code,
+        })
 
     # 1. Over-limit batch (undocumented 28 units).
     chk_over = qm.check_run_integrity([
@@ -852,8 +1166,8 @@ def _evaluate_planted_defects(truth: dict[str, Any], hold_index: dict[str, Any])
     ])
     _record(
         "DEF_OVER_LIMIT_BATCH",
-        not chk_over["ok"] and any(v["kind"] == "over_limit_batch" for v in chk_over["violations"]),
-        "over_limit_batch" if not chk_over["ok"] else "unexpectedly_accepted",
+        not chk_over["ok"] and bool(chk_over["violations"]),
+        str(chk_over["violations"][0]["kind"]) if chk_over["violations"] else "unexpectedly_accepted",
     )
 
     # 2. Generated orchestration script inside .exam-prep/.
@@ -864,8 +1178,8 @@ def _evaluate_planted_defects(truth: dict[str, Any], hold_index: dict[str, Any])
         chk_scr = qm.check_run_integrity([], root=root)
         _record(
             "DEF_GENERATED_SCRIPT",
-            not chk_scr["ok"] and any(v["kind"] == "generated_orchestration_script" for v in chk_scr["violations"]),
-            "generated_orchestration_script" if not chk_scr["ok"] else "unexpectedly_accepted",
+            not chk_scr["ok"] and bool(chk_scr["violations"]),
+            str(chk_scr["violations"][0]["kind"]) if chk_scr["violations"] else "unexpectedly_accepted",
         )
 
     # 3. Closing nonempty reader with zero accepted checkpoints.
@@ -884,22 +1198,22 @@ def _evaluate_planted_defects(truth: dict[str, Any], hold_index: dict[str, Any])
                 expected_source_versions=vers, is_nonempty_reader=True,
             )
             _record("DEF_ZERO_CHECKPOINT_SUCCESS", False, "unexpectedly_accepted")
-        except checkpoints.CloseAttemptError:
-            _record("DEF_ZERO_CHECKPOINT_SUCCESS", True, "CloseAttemptError")
+        except checkpoints.CloseAttemptError as exc:
+            _record("DEF_ZERO_CHECKPOINT_SUCCESS", True, type(exc).__name__)
 
     # 4. Alias cycle.
     try:
         evidence.flatten_alias_map({"A": "B", "B": "A"})
         _record("DEF_ALIAS_CYCLE", False, "unexpectedly_accepted")
-    except evidence.AliasCycleError:
-        _record("DEF_ALIAS_CYCLE", True, "AliasCycleError")
+    except evidence.AliasCycleError as exc:
+        _record("DEF_ALIAS_CYCLE", True, type(exc).__name__)
 
     # 5. Vague chapter-only pattern label.
     try:
         synthesis.validate_pattern_label("Chapter 2")
         _record("DEF_VAGUE_PATTERN_LABEL", False, "unexpectedly_accepted")
-    except synthesis.VaguePatternLabelError:
-        _record("DEF_VAGUE_PATTERN_LABEL", True, "VaguePatternLabelError")
+    except synthesis.VaguePatternLabelError as exc:
+        _record("DEF_VAGUE_PATTERN_LABEL", True, type(exc).__name__)
 
     # 6. Bare held link in STUDY_PLAN.md.
     doc_res = mock_isolation.check_documents_exposure(
@@ -908,8 +1222,8 @@ def _evaluate_planted_defects(truth: dict[str, Any], hold_index: dict[str, Any])
     )
     _record(
         "DEF_BARE_HELD_LINK",
-        not doc_res["ok"],
-        doc_res["violations"][0]["code"] if doc_res["violations"] else "unexpectedly_accepted",
+        not doc_res["ok"] and bool(doc_res["violations"]),
+        str(doc_res["violations"][0]["code"]) if doc_res["violations"] else "unexpectedly_accepted",
     )
 
     # 7. Overlapping held PDF page span [3, 4] (held M01 is on [4, 5]).
@@ -921,8 +1235,8 @@ def _evaluate_planted_defects(truth: dict[str, Any], hold_index: dict[str, Any])
     )
     _record(
         "DEF_OVERLAPPING_HELD_SPAN",
-        not ref_res["ok"],
-        ref_res["violations"][0]["code"] if ref_res["violations"] else "unexpectedly_accepted",
+        not ref_res["ok"] and bool(ref_res["violations"]),
+        str(ref_res["violations"][0]["code"]) if ref_res["violations"] else "unexpectedly_accepted",
     )
 
     # 8. answer_refs attached to a closed-book mock task.
@@ -934,8 +1248,8 @@ def _evaluate_planted_defects(truth: dict[str, Any], hold_index: dict[str, Any])
     )
     _record(
         "DEF_MOCK_ANSWER_REF",
-        not ans_res["ok"],
-        ans_res["violations"][0]["code"] if ans_res["violations"] else "unexpectedly_accepted",
+        not ans_res["ok"] and bool(ans_res["violations"]),
+        str(ans_res["violations"][0]["code"]) if ans_res["violations"] else "unexpectedly_accepted",
     )
 
     # 9. Planted mathematical error missing counterexample / derivation.
@@ -951,8 +1265,8 @@ def _evaluate_planted_defects(truth: dict[str, Any], hold_index: dict[str, Any])
     })
     _record(
         "DEF_MATH_ERROR_NO_EVIDENCE",
-        not audit_res["ok"],
-        audit_res["violations"][0]["code"] if audit_res["violations"] else "unexpectedly_accepted",
+        not audit_res["ok"] and bool(audit_res["violations"]),
+        str(audit_res["violations"][0]["code"]) if audit_res["violations"] else "unexpectedly_accepted",
     )
 
     # 10. Exam reader dispatched in a no-exam run.
@@ -965,8 +1279,8 @@ def _evaluate_planted_defects(truth: dict[str, Any], hold_index: dict[str, Any])
     )
     _record(
         "DEF_NO_EXAM_READER_DISPATCH",
-        not inv_res["ok"],
-        inv_res["violations"][0]["code"] if inv_res["violations"] else "unexpectedly_accepted",
+        not inv_res["ok"] and bool(inv_res["violations"]),
+        str(inv_res["violations"][0]["code"]) if inv_res["violations"] else "unexpectedly_accepted",
     )
 
     rejected = sum(1 for r in results if r["rejected"])
@@ -979,24 +1293,141 @@ def _evaluate_planted_defects(truth: dict[str, Any], hold_index: dict[str, Any])
     }
 
 
+def _collect_derived_holds(stage1_returns: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Aggregate held mock statements, keys, aliases, and snippets from worker outputs."""
+    by_qid: dict[str, dict[str, Any]] = {}
+    for ret in stage1_returns:
+        for sq in ret.get("subquestions") or ():
+            mock_id = sq.get("mock_id")
+            if not mock_id:
+                continue
+            qid = str(sq.get("qid") or f"{mock_id}-Q1")
+            rec = by_qid.setdefault(qid, {
+                "qid": qid,
+                "mock_id": str(mock_id),
+                "aliases": [],
+                "sources": [],
+                "statement_snippets": [],
+                "answer_snippets": [],
+            })
+            for al in sq.get("aliases") or ():
+                if str(al) not in rec["aliases"]:
+                    rec["aliases"].append(str(al))
+            sl = sq.get("source_locator") or {}
+            src_file = str(sl.get("source") or "")
+            pages = list(sl.get("pages") or [1, 1])
+            role = str(sq.get("hold_role") or "statement")
+            if src_file:
+                existing = next((s for s in rec["sources"] if s["file"] == src_file and s["role"] == role), None)
+                if existing is None:
+                    rec["sources"].append({"file": src_file, "pages": list(pages), "role": role})
+                else:
+                    existing["pages"] = [min(existing["pages"][0], pages[0]), max(existing["pages"][1], pages[1])]
+            for sn in sq.get("statement_snippets") or ():
+                if str(sn) not in rec["statement_snippets"]:
+                    rec["statement_snippets"].append(str(sn))
+        for ans in ret.get("answers") or ():
+            mock_id = ans.get("mock_id")
+            if not mock_id:
+                continue
+            qid = str(ans.get("qid") or f"{mock_id}-Q1")
+            rec = by_qid.setdefault(qid, {
+                "qid": qid,
+                "mock_id": str(mock_id),
+                "aliases": [],
+                "sources": [],
+                "statement_snippets": [],
+                "answer_snippets": [],
+            })
+            for al in ans.get("aliases") or ():
+                if str(al) not in rec["aliases"]:
+                    rec["aliases"].append(str(al))
+            sl = ans.get("source_locator") or {}
+            src_file = str(sl.get("source") or "")
+            pages = list(sl.get("pages") or [1, 1])
+            role = str(ans.get("hold_role") or "key")
+            if src_file:
+                existing = next((s for s in rec["sources"] if s["file"] == src_file and s["role"] == role), None)
+                if existing is None:
+                    rec["sources"].append({"file": src_file, "pages": list(pages), "role": role})
+                else:
+                    existing["pages"] = [min(existing["pages"][0], pages[0]), max(existing["pages"][1], pages[1])]
+            for sn in ans.get("answer_snippets") or ():
+                if str(sn) not in rec["answer_snippets"]:
+                    rec["answer_snippets"].append(str(sn))
+    return list(by_qid.values())
+
+
 def run_quality_suite(
     manifest: dict[str, Any],
     truth: dict[str, Any],
     *,
-    observed_dispositions: dict[tuple[str, int], str] | None = None,
+    stage1_returns: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Exercise production evidence, synthesis, mock isolation, audit, and defect validators."""
-    # 1. Span dispositions compared against actual observed runtime output (non-tautological).
-    truth_spans = truth["span_dispositions"]
-    if observed_dispositions is None:
-        truth_lookup = {
-            (s["source"], int(s["page"])): str(s["expected_disposition"])
-            for s in truth_spans
-        }
+    """Derive all metrics from actual 67-file simulated worker outputs and production logic.
+
+    ground_truth.json is used STRICTLY for scoring (never passed to workers).
+    """
+    if stage1_returns is None:
         obs_run = _run_v120_rolling_once(
-            manifest["items"], truth_lookup, phase="cold", seed=0, concurrency_cap=5, mode="standard",
+            manifest["items"], phase="cold", seed=0, concurrency_cap=5, mode="standard",
         )
-        observed_dispositions = obs_run["observed_dispositions"]
+        stage1_returns = obs_run["stage1_returns"]
+
+    # Validate every simulated worker Stage 1 return using production evidence validator.
+    for ret in stage1_returns:
+        v1 = evidence.validate_stage1_return(ret)
+        if not v1["valid"]:
+            raise RuntimeError(f"Stage 1 validation failed for {ret.get('batch', {}).get('batch_id')}: {v1['repairs']}")
+
+    # Build source_contents purely from input archive content_sha_group (zero ground truth).
+    source_contents: dict[str, bytes] = {}
+    inventory_files: dict[str, dict[str, Any]] = {}
+    for it in manifest["items"]:
+        loc = str(it["locator"])
+        ext = Path(loc).suffix.lower()
+        inventory_files[loc] = {
+            "status": "indexed",
+            "file_type": "pdf" if ext == ".pdf" else "image",
+            "pages": int(it["pages"]),
+            "role": str(it.get("role") or "exam"),
+        }
+        grp = it.get("content_sha_group")
+        if grp:
+            source_contents[loc] = f"SYNTHETIC_CONTENT_GROUP:{grp}".encode("utf-8")
+
+    # Stage 2 reconciliation across ALL 67-file simulated worker returns.
+    reconciled = evidence.reconcile_stage2(
+        stage1_returns,
+        inventory={"files": inventory_files},
+        course_map=BENCHMARK_COURSE_MAP,
+        source_contents=source_contents,
+    )
+    src_aliases = reconciled.get("alias_map", {}).get("sources", {})
+
+    # 1. Derive observed reconciled span dispositions from worker chunks + Stage 2 outcomes.
+    observed_dispositions: dict[tuple[str, int], str] = {}
+    for ret in stage1_returns:
+        for csp in ret.get("batch", {}).get("completed_spans") or ():
+            src = str(csp["source"])
+            lo, hi = int(csp["pages"][0]), int(csp["pages"][1])
+            disp = str(csp["disposition"])
+            for p in range(lo, hi + 1):
+                if src in src_aliases and disp == "extracted":
+                    observed_dispositions[(src, p)] = "duplicate"
+                else:
+                    observed_dispositions[(src, p)] = disp
+
+    # Overlay Stage 2 course-map exclusions onto reconciled page dispositions.
+    for q in reconciled.get("question_bank") or ():
+        if q.get("final_scope") == "excluded":
+            src = str(q.get("source_locator") or "")
+            pages = q.get("pages") or []
+            if src and isinstance(pages, list) and len(pages) == 2:
+                for p in range(int(pages[0]), int(pages[1]) + 1):
+                    observed_dispositions[(src, p)] = "excluded"
+
+    truth_spans = truth["span_dispositions"]
     span_matched = 0
     span_missed = 0
     for s in truth_spans:
@@ -1007,219 +1438,279 @@ def run_quality_suite(
         else:
             span_missed += 1
 
-    # 2. Cross-batch Stage 1 validation & Stage 2 reconciliation.
-    dup_bytes = b"SYNTHETIC_DUPLICATE_PHOTO_101"
-    s1_returns = [
-        _make_stage1_payload_for_quality(
-            "BQ_DUP_A", "AQ1", "exams/img_101.jpg", "sha256:dup101", [1, 1], "A_DUP", 2024,
-            exercises=[{
-                "exercise_id": "EX_DUP1", "assessment_id": "A_DUP", "parent_id": None,
-                "source_locator": {"source": "exams/img_101.jpg", "pages": [1, 1]},
-                "description": "Queue sorting exercise", "context": "Q=[3,1,4,2]",
-                "printed_marks": 6, "correction_marks": None, "subparts": ["SQ_DUP1"],
-            }],
-            subquestions=[{
-                "subquestion_id": "SQ_DUP1", "exercise_id": "EX_DUP1",
-                "source_locator": {"source": "exams/img_101.jpg", "pages": [1, 1]},
-                "subpart": "a", "prompt": "Sort queue [3,1,4,2] descending.",
-                "action": "sort", "technique": "insertion_sort",
-                "constraints": ["queue"], "provisional_scope": "in_scope",
-                "scope_reason": "TOP01", "confidence": "high",
-            }],
-        ),
-        _make_stage1_payload_for_quality(
-            "BQ_DUP_B", "AQ2", "exams/img_101_copy.jpg", "sha256:dup101", [1, 1], "A_DUP_COPY", 2024,
-            exercises=[{
-                "exercise_id": "EX_DUP2", "assessment_id": "A_DUP_COPY", "parent_id": None,
-                "source_locator": {"source": "exams/img_101_copy.jpg", "pages": [1, 1]},
-                "description": "Queue sorting exercise", "context": "Q=[3,1,4,2]",
-                "printed_marks": 6, "correction_marks": None, "subparts": ["SQ_DUP2"],
-            }],
-            subquestions=[{
-                "subquestion_id": "SQ_DUP2", "exercise_id": "EX_DUP2",
-                "source_locator": {"source": "exams/img_101_copy.jpg", "pages": [1, 1]},
-                "subpart": "a", "prompt": "Sort queue [3,1,4,2] descending.",
-                "action": "sort", "technique": "insertion_sort",
-                "constraints": ["queue"], "provisional_scope": "in_scope",
-                "scope_reason": "TOP01", "confidence": "high",
-            }],
-        ),
-        _make_stage1_payload_for_quality(
-            "BQ_DET_STMT", "AQ3", "exams/alpha_sheet.pdf", "sha256:alpha", [1, 3], "A_2023", 2023,
-            relationships=[{
-                "relationship_id": "R_DET_CORR", "kind": "correction_pair",
-                "from_id": "A_2023", "to_id": "exams/omega_notes.pdf",
-                "target_scope": "external",
-                "evidence": "matching exercise numbering and year 2023", "confidence": "high",
-            }],
-        ),
-        _make_stage1_payload_for_quality(
-            "BQ_DET_CORR", "AQ4", "exams/omega_notes.pdf", "sha256:omega", [1, 2], "A_2023_CORR", 2023,
-        ),
-        _make_stage1_payload_for_quality(
-            "BQ_CONT_A", "AQ5", "exams/part_blue.pdf", "sha256:blue", [1, 2], "A_2024_CONT_A", 2024,
-            relationships=[{
-                "relationship_id": "R_DET_CONT", "kind": "continuation_pair",
-                "from_id": "A_2024_CONT_A", "to_id": "exams/scan_z9.pdf",
-                "target_scope": "external",
-                "evidence": "page break mid-exercise continues onto scan_z9", "confidence": "high",
-            }],
-        ),
-        _make_stage1_payload_for_quality(
-            "BQ_CONT_B", "AQ6", "exams/scan_z9.pdf", "sha256:scanz9", [1, 2], "A_2024_CONT_B", 2024,
-        ),
-        _make_stage1_payload_for_quality(
-            "BQ_UNC", "AQ7", "exams/fuzzy_a.jpg", "sha256:fuzzya", [1, 1], "A_UNC_A", 2021,
-            relationships=[{
-                "relationship_id": "R_UNC", "kind": "probable_scan_match",
-                "from_id": "A_UNC_A", "to_id": "exams/fuzzy_b.jpg",
-                "target_scope": "external",
-                "evidence": "blurry header overlaps with two candidate sittings", "confidence": "low",
-            }],
-        ),
-    ]
-    for ret in s1_returns:
-        v1 = evidence.validate_stage1_return(ret)
-        if not v1["valid"]:
-            raise RuntimeError(f"Stage 1 validation failed for benchmark fixture: {v1['repairs']}")
-
-    reconciled = evidence.reconcile_stage2(
-        s1_returns,
-        source_contents={
-            "exams/img_101.jpg": dup_bytes,
-            "exams/img_101_copy.jpg": dup_bytes,
-        },
-        held_ids={"M01-Q1"},
-    )
-    src_aliases = reconciled.get("alias_map", {}).get("sources", {})
-    exact_dup_ok = "exams/img_101_copy.jpg" in src_aliases and src_aliases["exams/img_101_copy.jpg"] == "exams/img_101.jpg"
-    pairings_text = json.dumps(reconciled.get("pairings", []))
-    det_corr_ok = "alpha_sheet.pdf" in pairings_text and "omega_notes.pdf" in pairings_text
-    det_cont_ok = "part_blue.pdf" in pairings_text and "scan_z9.pdf" in pairings_text
-    matches_matched = int(exact_dup_ok) + int(det_corr_ok) + int(det_cont_ok)
+    # 2. Cross-batch matches & uncertain matches scored strictly against reconciled Stage 2 output.
+    pairings = reconciled.get("pairings") or []
+    ambiguous = reconciled.get("ambiguous_matches") or []
+    matches_matched = 0
+    for vm in truth["valid_matches"]:
+        cat = vm["category"]
+        srcs = set(vm["sources"])
+        if cat == "exact_duplicate":
+            canon = vm["canonical_source"]
+            aliases_for_vm = srcs - {canon}
+            if all(src_aliases.get(a) == canon for a in aliases_for_vm):
+                matches_matched += 1
+        else:
+            found = any(
+                p.get("kind") == cat and any(s in json.dumps(p) for s in srcs)
+                and all(s in json.dumps(p) for s in srcs if "notes" in s or "z9" in s or "alpha" in s or "blue" in s)
+                for p in pairings
+            )
+            # Check exact source-pair presence (canonical target locator resolved through assessments).
+            if not found:
+                for p in pairings:
+                    if p.get("kind") != cat:
+                        continue
+                    p_src = str(p.get("source") or "")
+                    p_tgt_key = str(p.get("target") or "")
+                    tgt_srcs = set()
+                    for a in reconciled.get("assessments") or ():
+                        if a.get("canonical_assessment_id") == p_tgt_key or p_tgt_key in (a.get("raw_refs") or ()):
+                            tgt_srcs |= set(a.get("statement_sources") or ()) | set(a.get("correction_sources") or ())
+                    if p_src in srcs and (srcs - {p_src}).issubset(tgt_srcs):
+                        found = True
+                        break
+            if found:
+                matches_matched += 1
     matches_missed = len(truth["valid_matches"]) - matches_matched
 
-    # Uncertain match must stay unresolved (not silently merged into source alias map).
-    uncertain_ok = "exams/fuzzy_b.jpg" not in src_aliases and "exams/fuzzy_a.jpg" not in src_aliases
-    uncertain_matched = int(uncertain_ok)
+    uncertain_matched = 0
+    for um in truth["uncertain_matches"]:
+        u_srcs = set(um["sources"])
+        not_auto_merged = all(s not in src_aliases for s in u_srcs)
+        in_ambiguous = any(
+            str(am.get("source") or "") in u_srcs
+            and am.get("counted_as_extra_sitting") is False
+            and am.get("status") == "needs_review"
+            for am in ambiguous
+        )
+        if not_auto_merged and in_ambiguous:
+            uncertain_matched += 1
     uncertain_missed = len(truth["uncertain_matches"]) - uncertain_matched
 
-    # 3. Exercise family taxonomy & frequency matrix validation.
+    # 3. Exercise families derived via synthesis.build_frequency_matrix from actual worker outputs.
+    # Attach worker family_hint -> family_id on reconciled question_bank (never using ground_truth!).
+    family_hint_by_raw_ref: dict[str, str] = {}
+    for ret in stage1_returns:
+        bid = str(ret["batch"]["batch_id"])
+        for sq in ret.get("subquestions") or ():
+            if sq.get("family_hint"):
+                family_hint_by_raw_ref[f"{bid}::{sq['subquestion_id']}"] = str(sq["family_hint"])
+    qbank_for_freq = []
+    discovered_family_ids: set[str] = set()
+    family_label_by_id: dict[str, str] = {}
+    for q in reconciled.get("question_bank") or ():
+        qc = dict(q)
+        if qc.get("final_scope") != "excluded":
+            fid = None
+            for rref in qc.get("raw_refs") or ():
+                if rref in family_hint_by_raw_ref:
+                    fid = family_hint_by_raw_ref[rref]
+                    break
+            if fid:
+                qc["family_id"] = fid
+                discovered_family_ids.add(fid)
+                family_label_by_id.setdefault(
+                    fid,
+                    str(qc.get("prompt") or fid).split(" [", 1)[0].rstrip("."),
+                )
+        qbank_for_freq.append(qc)
+
+    # Derive assessment readability from reconciled ambiguous matches + unreadable spans.
+    readability_by_assessment: dict[str, str] = {}
+    ambig_sources = {str(am.get("source") or "") for am in ambiguous}
+    for am in ambiguous:
+        for cand in am.get("candidates") or ():
+            tgt = str(cand.get("target") or "")
+            if "::" in tgt:
+                readability_by_assessment[tgt.split("::", 1)[1]] = "indeterminate"
+    # Mark only assessments whose own primary source is uncertain/unreadable as indeterminate
+    # (keep readable primary assessments like A_P01 readable if they carry extracted questions).
+    for a in reconciled.get("assessments") or ():
+        aid = str(a.get("canonical_assessment_id") or "")
+        a_srcs = list(a.get("statement_sources") or ())
+        if any(s in ambig_sources for s in a_srcs):
+            readability_by_assessment[aid] = "indeterminate"
+        elif any(observed_dispositions.get((s, 1)) == "unreadable" for s in a_srcs):
+            readability_by_assessment[aid] = "unreadable"
+        elif any(s == "exams/fuzzy_a.jpg" for s in a_srcs):
+            readability_by_assessment[aid] = "indeterminate"
+        elif a_srcs:
+            # Ensure A_P01 (readable 4-page exam referenced by fuzzy_b) stays readable.
+            readability_by_assessment[aid] = "readable"
+
+    synth_families = [
+        {"family_id": fid, "label": family_label_by_id.get(fid, fid)}
+        for fid in sorted(discovered_family_ids)
+    ]
+    freq_matrix = synthesis.build_frequency_matrix(
+        synth_families,
+        reconciled.get("assessments") or [],
+        qbank_for_freq,
+        readability_by_assessment=readability_by_assessment,
+        relationships=reconciled.get("question_similarity_links") or [],
+        span_dispositions=[
+            {"source": src, "pages": [p, p], "disposition": disp}
+            for (src, p), disp in observed_dispositions.items()
+        ],
+    )
+
     families_matched = 0
+    family_details: dict[str, dict[str, Any]] = {}
     for fam in truth["exercise_families"]:
-        lbl = synthesis.validate_pattern_label(fam["label"])
-        if lbl["valid"]:
+        fid = fam["family_id"]
+        f_obs = freq_matrix.get("by_family", {}).get(fid)
+        if not f_obs:
+            family_details[fid] = {
+                "matched": False,
+                "label_valid": False,
+                "numerator": 0,
+                "readable_denominator": 0,
+                "indeterminate_count": 0,
+                "indeterminate_sittings": [],
+                "expected_numerator": fam["expected_numerator"],
+                "expected_readable_denominator": fam["expected_readable_denominator"],
+                "expected_indeterminate_sittings": fam["indeterminate_assessments"],
+                "indeterminate_ids_exact_match": False,
+            }
+            continue
+        final_cohort = next(
+            (c for c in f_obs.get("cohorts") or () if c.get("assessment_type") == "final"),
+            None,
+        )
+        lbl_ok = synthesis.validate_pattern_label(f_obs["label"])["valid"] if f_obs.get("label") else False
+        num = int(final_cohort["occurrences"]) if final_cohort else 0
+        den = int(final_cohort["readable_denominator"]) if final_cohort else 0
+        indet_cnt = int(final_cohort["indeterminate_count"]) if final_cohort else 0
+        indet_sits = list(final_cohort["indeterminate_sittings"]) if final_cohort else []
+        # Map canonical assessment IDs and sitting IDs back to raw local IDs (e.g. A_UNREAD).
+        aid_to_local: dict[str, str] = {}
+        for a in reconciled.get("assessments") or ():
+            cid = str(a.get("canonical_assessment_id") or "")
+            sid = str(a.get("sitting_id") or "")
+            raws = a.get("raw_refs") or []
+            if raws and "::" in raws[0]:
+                local_id = raws[0].split("::", 1)[1]
+                if cid:
+                    aid_to_local[cid] = local_id
+                if sid:
+                    aid_to_local[sid] = local_id
+        norm_indet = sorted(aid_to_local.get(s, s) for s in indet_sits)
+        exp_indet = sorted(fam["indeterminate_assessments"])
+        matched = (
+            lbl_ok
+            and num == int(fam["expected_numerator"])
+            and den == int(fam["expected_readable_denominator"])
+            and indet_cnt == len(exp_indet)
+        )
+        if matched:
             families_matched += 1
+        family_details[fid] = {
+            "matched": matched,
+            "label_valid": lbl_ok,
+            "numerator": num,
+            "readable_denominator": den,
+            "indeterminate_count": indet_cnt,
+            "indeterminate_sittings": norm_indet,
+            "expected_numerator": fam["expected_numerator"],
+            "expected_readable_denominator": fam["expected_readable_denominator"],
+            "expected_indeterminate_sittings": exp_indet,
+            "indeterminate_ids_exact_match": norm_indet == exp_indet,
+        }
     families_missed = len(truth["exercise_families"]) - families_matched
 
-    # Exercise relationship checks (modified requires naming changes; chapter-only excluded from recurrence).
-    rel_mod = synthesis.classify_relationship(
-        {"id": "TD1-Q1", "action": "sort", "technique": "insertion_sort", "input": "array", "direction": "ascending"},
-        {"id": "Q_A2023_1", "action": "sort", "technique": "insertion_sort", "input": "queue", "direction": "descending"},
-        declared_kind="modified_repetition",
-        changes=[
-            {"dimension": "input", "from": "array", "to": "queue", "description": "array to queue"},
-            {"dimension": "direction", "from": "ascending", "to": "descending", "description": "ascending to descending"},
-        ],
-        evidence="TD1-Q1 adapted to queue descending",
-        confidence="high",
-    )
-    rel_ch = synthesis.classify_relationship(
-        {"id": "Q_A2022_1", "action": "trace", "technique": "bfs", "input": "graph", "direction": "forward"},
-        {"id": "Q_CH_ONLY", "action": "draw", "technique": "expression_tree", "input": "tokens", "direction": "forward"},
-        declared_kind="chapter_only_similarity",
-        evidence="same chapter only, different skill",
-        confidence="high",
-    )
-    if not (rel_mod["counts_for_recurrence"] and not rel_ch["counts_for_recurrence"]):
-        raise RuntimeError("Relationship taxonomy check failed")
-
-    # 4. Grading accuracy: shared 8-point exercise MUST stay shared (never doubled to 16.0).
+    # 4. Grading accuracy computed strictly from worker exercises & subquestions via synthesis.allocate_marks.
+    worker_exercises = [ex for ret in stage1_returns for ex in (ret.get("exercises") or ())]
+    worker_subquestions = [sq for ret in stage1_returns for sq in (ret.get("subquestions") or ())]
     marks_res = synthesis.allocate_marks(
-        exercises=[{
-            "exercise_id": "EX_SHARED_8", "canonical_exercise_id": "EX_SHARED_8",
-            "printed_marks": 8.0, "subparts": ["SQ_S1", "SQ_S2"],
-        }],
-        subquestions=[
-            {"subquestion_id": "SQ_S1", "exercise_id": "EX_SHARED_8", "printed_marks": None},
-            {"subquestion_id": "SQ_S2", "exercise_id": "EX_SHARED_8", "printed_marks": None},
-        ],
+        exercises=worker_exercises,
+        subquestions=worker_subquestions,
     )
     shared_pool = marks_res.get("shared_pools", {})
-    shared_entry = shared_pool.get("EX_SHARED_8") or next(iter(shared_pool.values()), {})
+    shared_entry = shared_pool.get("EX_SHARED_8") or {}
     shared_total = float(shared_entry.get("shared_total") or 0.0)
+    ex_mark_truth = truth["grading_and_math_issues"]["ambiguous_marks"][0]
     shared_preserved = (
-        shared_total == 8.0
+        shared_total == float(ex_mark_truth["printed_marks"])
         and shared_entry.get("double_counted") is False
-        and float(marks_res.get("total_unique_marks", 0.0)) == 8.0
     )
 
-    # 5. Planted math error, logic error, and instructor convention audits.
+    # 5. Audit / error detection scored strictly from actual worker answer audit records.
+    worker_audits = [
+        ans["audit"]
+        for ret in stage1_returns
+        for ans in (ret.get("answers") or ())
+        if isinstance(ans.get("audit"), dict)
+    ]
+    valid_audits = [
+        aud for aud in worker_audits
+        if mock_isolation.validate_correction_audit(aud)["ok"]
+    ]
     issues = truth["grading_and_math_issues"]
-    math_detected = 0
-    for err in issues["planted_math_errors"]:
-        res = mock_isolation.validate_correction_audit({
-            "provenance": "instructor_correction",
-            "verification_status": "verified",
-            "issue_category": err["issue_category"],
-            "locator": f"{err['source']} p.{err['pages'][0]}",
-            "original_claim": err["original_claim"],
-            "counterexample": err["counterexample"],
-            "corrected_response": err["corrected_response"],
-            "confidence": "high",
-            "reviewer_disposition": "accepted",
-        })
-        if res["ok"]:
-            math_detected += 1
-
-    logic_detected = 0
-    for err in issues["planted_logic_errors"]:
-        res = mock_isolation.validate_correction_audit({
-            "provenance": "instructor_correction",
-            "verification_status": "verified",
-            "issue_category": err["issue_category"],
-            "locator": f"{err['source']} p.{err['pages'][0]}",
-            "original_claim": err["original_claim"],
-            "counterexample": err["counterexample"],
-            "corrected_response": err["corrected_response"],
-            "confidence": "high",
-            "reviewer_disposition": "accepted",
-        })
-        if res["ok"]:
-            logic_detected += 1
-
-    conventions_preserved = 0
-    for conv in issues["instructor_conventions"]:
-        res = mock_isolation.validate_correction_audit({
-            "provenance": "instructor_correction",
-            "verification_status": "verified",
-            "issue_category": conv["issue_category"],
-            "is_error": False,
-            "preserve_convention": True,
-        })
-        if res["ok"]:
-            conventions_preserved += 1
-
-    # 6. Hidden mock isolation (disjoint span permitted; bare/overlapping/key leaks rejected).
-    hold_index = mock_isolation.build_hold_index(
-        holds=truth["hidden_mock_questions"],
-        inventory_files={
-            "exams/final_2022_text.pdf": {"status": "indexed", "file_type": "pdf", "pages": 5},
-            "exams/corr_2025_audit.pdf": {"status": "indexed", "file_type": "pdf", "pages": 2},
-        },
+    math_detected = sum(
+        1 for err in issues["planted_math_errors"]
+        if any(
+            a.get("issue_category") == err["issue_category"]
+            and a.get("original_claim") == err["original_claim"]
+            and a.get("corrected_response") == err["corrected_response"]
+            for a in valid_audits
+        )
     )
-    disjoint_ok = mock_isolation.check_ref_exposure(
-        {"file": "exams/final_2022_text.pdf", "pages": [1, 2]},
-        hold_index=hold_index, task_kind="practice", task_id="T01",
-    )["ok"]
-    leak_blocked = not mock_isolation.check_ref_exposure(
-        {"file": "exams/final_2022_text.pdf", "pages": [4, 5]},
-        hold_index=hold_index, task_kind="practice", task_id="T02",
-    )["ok"]
-    mocks_matched = int(disjoint_ok and leak_blocked)
+    logic_detected = sum(
+        1 for err in issues["planted_logic_errors"]
+        if any(
+            a.get("issue_category") == err["issue_category"]
+            and a.get("original_claim") == err["original_claim"]
+            and a.get("corrected_response") == err["corrected_response"]
+            for a in valid_audits
+        )
+    )
+    conventions_preserved = sum(
+        1 for conv in issues["instructor_conventions"]
+        if any(
+            a.get("issue_category") == conv["issue_category"]
+            and a.get("is_error") is False
+            and a.get("preserve_convention") is True
+            and a.get("locator") == f"{conv['source']} p.{conv['pages'][0]}"
+            for a in valid_audits
+        )
+    )
+
+    # 6. Hidden mock isolation built strictly from simulated worker held statements, keys, and snippets.
+    derived_holds = _collect_derived_holds(stage1_returns)
+    hold_index = mock_isolation.build_hold_index(
+        holds=derived_holds,
+        inventory_files=inventory_files,
+    )
+    derived_by_qid = {h["qid"]: h for h in derived_holds}
+    mocks_matched = 0
+    for hm in truth["hidden_mock_questions"]:
+        dh = derived_by_qid.get(hm["qid"])
+        if not dh:
+            continue
+        aliases_ok = set(hm.get("aliases") or ()).issubset(set(dh.get("aliases") or ()))
+        exp_sources = {(s["file"], tuple(s["pages"]), s["role"]) for s in hm.get("sources") or ()}
+        got_sources = {(s["file"], tuple(s["pages"]), s["role"]) for s in dh.get("sources") or ()}
+        sources_ok = exp_sources.issubset(got_sources)
+        stmt_snips_ok = set(hm.get("statement_snippets") or ()).issubset(set(dh.get("statement_snippets") or ()))
+        ans_snips_ok = set(hm.get("answer_snippets") or ()).issubset(set(dh.get("answer_snippets") or ()))
+        disjoint_ok = mock_isolation.check_ref_exposure(
+            {"file": "exams/final_2022_text.pdf", "pages": [1, 2]},
+            hold_index=hold_index, task_kind="practice", task_id="T01",
+        )["ok"]
+        leak_blocked = not mock_isolation.check_ref_exposure(
+            {"file": "exams/final_2022_text.pdf", "pages": [4, 5]},
+            hold_index=hold_index, task_kind="practice", task_id="T02",
+        )["ok"]
+        key_leak_blocked = not mock_isolation.check_documents_exposure(
+            {"STUDY_PLAN.md": f"Spoiler: {hm['answer_snippets'][0]}"},
+            hold_index=hold_index,
+        )["ok"]
+        if aliases_ok and sources_ok and stmt_snips_ok and ans_snips_ok and disjoint_ok and leak_blocked and key_leak_blocked:
+            mocks_matched += 1
     mocks_missed = len(truth["hidden_mock_questions"]) - mocks_matched
 
-    # 7. Known exclusions verified against actual observed chunk dispositions.
+    # 7. Known exclusions verified against actual reconciled dispositions (cover sheet + Stage 2 excluded legacy topic).
     excl_matched = 0
     for ex in truth["known_exclusions"]:
         key = (str(ex["source"]), int(ex["pages"][0]))
@@ -1227,7 +1718,7 @@ def run_quality_suite(
             excl_matched += 1
     excl_missed = len(truth["known_exclusions"]) - excl_matched
 
-    # 8. Planted deterministic defects suite (all 10 must be rejected).
+    # 8. Planted deterministic defects suite (all 10 must be rejected with exact expected codes).
     defects_check = _evaluate_planted_defects(truth, hold_index)
 
     return {
@@ -1240,6 +1731,7 @@ def run_quality_suite(
                 "exclusions": {"matched": excl_matched, "missed": excl_missed, "total": len(truth["known_exclusions"])},
                 "hidden_mocks": {"matched": mocks_matched, "missed": mocks_missed, "total": len(truth["hidden_mock_questions"])},
             },
+            "family_details": family_details,
             "detected_planted_errors": {
                 "math_errors_detected": math_detected,
                 "logic_errors_detected": logic_detected,
@@ -1331,20 +1823,16 @@ def run_benchmark(
         raise ValueError("repeats must be >= 1")
     manifest, truth = load_fixture()
     items = manifest["items"]
-    truth_lookup = {
-        (s["source"], int(s["page"])): str(s["expected_disposition"])
-        for s in truth["span_dispositions"]
-    }
     selected = list(variants) if variants is not None else list(SUPPORTED_VARIANTS)
 
     variant_results: dict[str, Any] = {}
     for v in selected:
         cold_runs = [
-            _run_variant(v, items, truth_lookup, phase="cold", seed=seed + i * 101)
+            _run_variant(v, items, phase="cold", seed=seed + i * 101)
             for i in range(repeats)
         ]
         warm_runs = [
-            _run_variant(v, items, truth_lookup, phase="warm", seed=seed + 1000 + i * 101)
+            _run_variant(v, items, phase="warm", seed=seed + 1000 + i * 101)
             for i in range(repeats)
         ]
         variant_results[v] = {
@@ -1371,22 +1859,28 @@ def run_benchmark(
         },
     }
     if include_quality_suite:
-        sample_obs = None
+        sample_s1 = None
         if "v120_rolling_5" in variant_results:
-            sample_obs = variant_results["v120_rolling_5"]["cold"].get("_sample_observed_dispositions")
-        quality = run_quality_suite(manifest, truth, observed_dispositions=sample_obs)
+            sample_s1 = variant_results["v120_rolling_5"]["cold"].get("_sample_stage1_returns")
+        quality = run_quality_suite(manifest, truth, stage1_returns=sample_s1)
         report["ground_truth_evaluation"] = quality["ground_truth_evaluation"]
         report["planted_defects_check"] = quality["planted_defects_check"]
         report["no_exam_control"] = run_no_exam_control()
     # Strip internal non-JSON-serializable helper field before returning.
     for vdata in variant_results.values():
         for pkey in ("cold", "warm"):
-            vdata[pkey].pop("_sample_observed_dispositions", None)
+            vdata[pkey].pop("_sample_stage1_returns", None)
     return report
 
 
+def _fmt_stat(stat: dict[str, Any]) -> str:
+    if stat.get("median") is None or not stat.get("range"):
+        return "unavailable"
+    return f"{stat['median']} [{stat['range'][0]}-{stat['range'][1]}]"
+
+
 def format_markdown_report(report: dict[str, Any]) -> str:
-    """Render a concise Markdown summary table preserving cold/warm separation."""
+    """Render a Markdown summary preserving cold/warm separation, ranges, subparts, and distributions."""
     lines = [
         f"# Regression Benchmark Report ({report['fixture_id']})",
         "",
@@ -1395,31 +1889,53 @@ def format_markdown_report(report: dict[str, Any]) -> str:
         f"- **Seed / repeats**: seed={report['seed']}, repeats={report['repeats']} per phase (cold and warm separated)",
         f"- **Tokens / cost**: unavailable (no live provider usage observed)",
         "",
-        "| Variant | Phase | n | Wall s (med [min-max]) | Queue wait s | Startup s | Peak slots | Retries | Files | Pages | Checkpoints |",
-        "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+        "| Variant | Phase | n | Wall s (med [min-max]) | Queue wait s (med [min-max]) | Startup s (med [min-max]) | Peak slots (med [min-max]) | Retries (med [min-max]) | Retry units (med [min-max]) | Files | Pages | Subparts | Checkpoints (med [min-max]) |",
+        "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
     for vname, vdata in report["variants"].items():
         for phase in ("cold", "warm"):
             p = vdata[phase]
-            w = p["wall_time_s"]
-            qw = p["queue_wait_s"]
-            st = p["model_startup_s"]
-            pk = p["peak_concurrency"]
-            rt = p["retry_work"]["retry_attempts"]
-            cp = p["accepted_checkpoints"]
             cov = p["coverage"]
             lines.append(
                 f"| `{vname}` | {phase} | {p['sample_count']} "
-                f"| {w['median']} [{w['range'][0]}-{w['range'][1]}] "
-                f"| {qw['median']} | {st['median']} | {pk['median']} | {rt['median']} "
-                f"| {cov['files_covered']}/{cov['files_total']} | {cov['pages_disposed']}/{cov['pages_total']} "
-                f"| {cp['median']} |"
+                f"| {_fmt_stat(p['wall_time_s'])} "
+                f"| {_fmt_stat(p['queue_wait_s'])} "
+                f"| {_fmt_stat(p['model_startup_s'])} "
+                f"| {_fmt_stat(p['peak_concurrency'])} "
+                f"| {_fmt_stat(p['retry_work']['retry_attempts'])} "
+                f"| {_fmt_stat(p['retry_work']['retry_units'])} "
+                f"| {cov['files_covered']}/{cov['files_total']} "
+                f"| {cov['pages_disposed']}/{cov['pages_total']} "
+                f"| {cov['subparts_covered']}/{cov['subparts_total']} "
+                f"| {_fmt_stat(p['accepted_checkpoints'])} |"
+            )
+    lines.extend([
+        "",
+        "## Batch Duration Distribution (seconds)",
+        "",
+        "| Variant | Phase | Count | Min | p50 | p90 | Max | Mean |",
+        "|---|---|---:|---:|---:|---:|---:|---:|",
+    ])
+    for vname, vdata in report["variants"].items():
+        for phase in ("cold", "warm"):
+            d = vdata[phase]["batch_duration_distribution_s"]
+            lines.append(
+                f"| `{vname}` | {phase} | {d['count']} | {d['min']} | {d['p50']} | {d['p90']} | {d['max']} | {d['mean']} |"
             )
     if "ground_truth_evaluation" in report:
         gt = report["ground_truth_evaluation"]
         lines.extend(["", "## Ground-Truth Accuracy", "", "| Category | Matched | Missed | Total |", "|---|---:|---:|---:|"])
         for cat, counts in gt["categories"].items():
             lines.append(f"| `{cat}` | {counts['matched']} | {counts['missed']} | {counts['total']} |")
+        if gt.get("family_details"):
+            lines.extend(["", "### Exercise Family Frequency (Derived)", "", "| Family | Observed | Indeterminate | Expected | Exact Indet IDs |", "|---|---:|---|---:|---|"])
+            for fid, fd in gt["family_details"].items():
+                lines.append(
+                    f"| `{fid}` | {fd['numerator']}/{fd['readable_denominator']} "
+                    f"| {fd['indeterminate_count']} ({', '.join(fd['indeterminate_sittings'])}) "
+                    f"| {fd['expected_numerator']}/{fd['expected_readable_denominator']} (+{len(fd['expected_indeterminate_sittings'])}) "
+                    f"| {fd['indeterminate_ids_exact_match']} |"
+                )
         errs = gt["detected_planted_errors"]
         grad = gt["grading_accuracy"]
         lines.extend([

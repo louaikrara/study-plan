@@ -1262,6 +1262,50 @@ class DispatchQueue:
         self.peak_concurrency = max(self.peak_concurrency, self.active_count)
         return attempt
 
+    def enqueue_replacement(
+        self,
+        batch: dict[str, Any],
+        *,
+        replaces_batch_id: str | None = None,
+        requester_role: str = "parent",
+    ) -> dict[str, Any]:
+        """Enqueue a limit-compliant replacement batch and retire any superseded batch."""
+        self._require_parent_writer(requester_role=requester_role)
+        rec = copy.deepcopy(batch)
+        bid = str(rec["batch_id"])
+        if bid in self.batches:
+            raise QueueStateError(f"Replacement batch_id already exists: {bid!r}")
+        units = float(rec.get("units", 0.0))
+        items = rec.get("items") or []
+        if items:
+            file_count = len({_item_file_key(it) for it in items if isinstance(it, dict)})
+        else:
+            file_count = int(rec.get("file_count", len(rec.get("files") or [])))
+        if units > MAX_BATCH_UNITS or file_count > MAX_BATCH_FILES:
+            _validate_exception(rec.get("indivisible_exception"), label=bid)
+        rec.setdefault("status", "pending")
+        rec.setdefault("role", "exam_reader")
+        rec.setdefault("skipped_count", 0)
+        rec.setdefault("attempt_count", 0)
+        rec.setdefault("enqueue_seq", len(self.batch_order))
+        rec.setdefault("original_units", units)
+        rec["file_count"] = file_count
+        if replaces_batch_id is not None:
+            rec["replaces_batch_id"] = str(replaces_batch_id)
+            if str(replaces_batch_id) in self.batches:
+                orig = self.batches[str(replaces_batch_id)]
+                orig["status"] = "exhausted"
+                sup = list(orig.get("superseded_by") or [])
+                if bid not in sup:
+                    sup.append(bid)
+                orig["superseded_by"] = sup
+                orig["active_attempt_id"] = None
+        self.batches[bid] = rec
+        self.batch_order.append(bid)
+        self._refresh_idle_reasons()
+        self.save()
+        return copy.deepcopy(rec)
+
     def claim_next_eligible(
         self,
         *,
