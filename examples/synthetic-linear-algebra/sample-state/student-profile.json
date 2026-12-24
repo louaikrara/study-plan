@@ -1,0 +1,23 @@
+{
+  "strategy": "A",
+  "execution": "autonomous",
+  "days": {
+    "D1": 60,
+    "D2": 60
+  },
+  "diagnostic": false,
+  "topics": [
+    "vectors",
+    "matrices"
+  ],
+  "excluded": [
+    "eigenvalues"
+  ],
+  "completed": [],
+  "held": [
+    "ex2025-q2"
+  ],
+  "aliases": {
+    "exam-2025-photo-q2": "ex2025-q2"
+  }
+}

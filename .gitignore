@@ -1,0 +1,11 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.exam-prep/
+dist/
+build/
+*.zip
+*.tar.gz
+.DS_Store
+Thumbs.db
+*.tmp

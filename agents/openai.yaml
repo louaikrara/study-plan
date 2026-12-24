@@ -1,0 +1,4 @@
+interface:
+  display_name: "Study Plan"
+  short_description: "Build an exam plan from courses and past papers"
+  default_prompt: "Use $study-plan to prepare a study plan and daily checklists from my course materials and past exams."
