@@ -157,6 +157,116 @@ class TestValidationAndRelease(unittest.TestCase):
         self.assertIn("STUDY_REVIEW.md", review)
         self.assertIn("STUDY_HANDOFF.md", cont)
 
+    # --- Issue #14 / spec D17 / scenario E12: browser parity -----------------
+    _CORE_TOKENS = (
+        "STUDY_HANDOFF.md",
+        "STUDY_EVIDENCE_<batch>.md",
+        "STUDY_REVIEW.md",
+        "STUDY_SOLUTIONS.md",
+        "EXAM_PATTERNS.md",
+        "STUDY_MOCK_<id>.md",
+        "STUDY_MARKING_<id>.md",
+        "STUDY_PLAN.md",
+        "STUDY_CHECKLIST.md",
+        "STUDY_CHECKLIST_MOBILE.txt",
+        "- T01 | D1/W1 | 0–25 | 25 min",
+        "Simple (default)",
+        "Manual Parallel",
+        "up to five",
+        "CONTINUE:",
+        "task boundaries",
+        "80/20",
+        "Excellence",
+    )
+    _CORE_LOWER = (
+        "spoiler-free",
+        "no exams",
+        "canonical id",
+        "never quote",
+        "family formation",
+        "worker prompt",
+        "no secondary upload is required to start",
+        "never claim you launched, timed, or cancelled",
+    )
+    # Local-runtime controls a browser intake must omit (D17.2).
+    _FORBIDDEN_BROWSER_CONTROLS = (
+        "spending limit",
+        "runtime ceiling",
+        "runtime limit",
+        "provider grant",
+        "automated checker",
+        "retry limit",
+        "retry cap",
+        "slot limit",
+        "fallback model",
+        "temporary render",
+        "temp-render",
+        "local dispatch",
+    )
+
+    def _basic_blocks(self) -> list[str]:
+        content = (ROOT / "assets" / "STUDY_PLAN_BASIC_CHAT.md").read_text(encoding="utf-8")
+        return [body for lang, body in extract_fenced_blocks(content) if lang == "text"]
+
+    def test_browser_cores_carry_v120_directives_within_budget(self) -> None:
+        _name, _desc, body = parse_web_skill()
+        starter, _review, _cont = self._basic_blocks()
+        for label, core in (("web skill", body), ("basic starter", starter)):
+            self.assertLessEqual(len(core.strip()), 8000, f"{label} core exceeds 8000 chars")
+            for token in self._CORE_TOKENS:
+                self.assertIn(token, core, f"{label} core missing v1.2.0 directive token: {token}")
+            lowered = core.lower()
+            for token in self._CORE_LOWER:
+                self.assertIn(token, lowered, f"{label} core missing directive: {token}")
+            for token in ("td", "tp", "compact", "detailed", "reconcil", "before checklists", "subpart"):
+                self.assertIn(token, lowered, f"{label} core missing directive: {token}")
+            # One numbered intake: visible numbers 1-6 as line starts.
+            numbers = {int(m.group(1)) for m in re.finditer(r"^([1-9])\.", core, flags=re.M)}
+            self.assertTrue({1, 2, 3, 4, 5, 6}.issubset(numbers), f"{label} intake not numbered 1-6: {sorted(numbers)}")
+            for forbidden in self._FORBIDDEN_BROWSER_CONTROLS:
+                self.assertNotIn(forbidden, lowered, f"{label} core must omit local control: {forbidden}")
+
+    def test_basic_review_and_continuation_blocks_synchronized(self) -> None:
+        _starter, review, cont = self._basic_blocks()
+        review_lower = review.lower()
+        for token in ("study_review.md", "family formation", "canonical id"):
+            self.assertIn(token, review_lower)
+        self.assertIn("never quote", review_lower)
+        self.assertIn("priorities", review_lower)
+        cont_lower = cont.lower()
+        self.assertIn("STUDY_HANDOFF.md", cont)
+        self.assertIn("STUDY_EVIDENCE_<batch>.md", cont)
+        self.assertIn("missing or changed", cont_lower)
+        self.assertIn("CONTINUE:", cont)
+
+    def test_web_skill_description_supports_td_tp_and_optional_exams(self) -> None:
+        _name, desc, _body = parse_web_skill()
+        self.assertIn("TD", desc)
+        self.assertIn("TP", desc)
+        self.assertIn("optional past exams", desc.lower())
+
+    def test_all_four_browser_guides_carry_live_rubrics_and_fallbacks(self) -> None:
+        guides = {
+            "docs/gemini-web-guide.md": (),
+            "docs/chatgpt-web-guide.md": (),
+            "docs/claude-web-guide.md": ("study-plan/SKILL.md", "study-plan/LICENSE.txt", "study-plan/NOTICE.txt"),
+            "docs/basic-chat-guide.md": (),
+        }
+        for rel, artifacts in guides.items():
+            text = (ROOT / rel).read_text(encoding="utf-8")
+            lowered = text.lower()
+            self.assertIn("2026-12-24", text, f"{rel} missing checked date")
+            self.assertIn("fallback", lowered, f"{rel} missing absent-feature fallback")
+            self.assertIn("manual parallel", lowered, f"{rel} missing manual-parallel walkthrough")
+            self.assertIn("STUDY_EVIDENCE_<batch>.md", text, f"{rel} missing progressive-evidence split")
+            self.assertIn("no past exams", lowered, f"{rel} missing no-exam path")
+            for scenario in ("E07", "E08", "E09", "E10", "E18", "E19"):
+                self.assertIn(scenario, text, f"{rel} live rubric missing {scenario}")
+            self.assertIn("live", lowered)
+            for artifact in artifacts:
+                self.assertIn(artifact, text, f"{rel} missing ZIP artifact {artifact}")
+        self.assertIn("zero local scripts", (ROOT / "docs" / "claude-web-guide.md").read_text(encoding="utf-8").lower())
+
     def test_version_coherence_across_installers_and_docs(self) -> None:
         version = (ROOT / "VERSION").read_text(encoding="utf-8").strip()
         tag = f"v{version}"

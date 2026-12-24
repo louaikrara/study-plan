@@ -29,7 +29,7 @@ Use `study-plan` directly in **ChatGPT on the web** ([chatgpt.com](https://chatg
 ### Invoke and Test
 
 1. Start a **new chat inside the project** and send `"Help me build an exam study plan"`.
-2. **Verify:** ChatGPT should respond with **one compact interview form** (exam date, daily minutes, scope/exclusions, level, optional diagnostic defaulting to no, mode A/B, approval & review preferences) before asking for any study material.
+2. **Verify:** ChatGPT should respond with **one numbered interview form** (A Simple (default) vs. B Manual Parallel; study windows; scope/exclusions; level/exposure; optional diagnostic defaulting to no; independent strategy and answer choices; control/review preferences) before asking for any study material — and must not ask about local runtime controls. The project instructions alone must suffice to start (no secondary upload required); use the short-pointer fallback above only if the box truncates them.
 
 ---
 
@@ -52,16 +52,30 @@ Use `study-plan` directly in **ChatGPT on the web** ([chatgpt.com](https://chatg
 
 ## Independent Review, Outputs, and Updates
 
-- **Staged batches:** Upload **courses and tutorials first** in batches until ChatGPT confirms the course map, then upload **past exams paired with their corrections** in separate batches.
-- **Fresh-chat independent review (recommended):** Open a **new chat outside your subject project** (so it has zero prior chat or project-file bias), attach [`assets/web-skill/SKILL.md`](https://raw.githubusercontent.com/louaikrara/study-plan/v1.1.0/assets/web-skill/SKILL.md) (or rely on your installed Workspace Skill) plus `STUDY_HANDOFF.md` and specific pages for disputed claims, and paste the Stage 5 review line. Bring `STUDY_REVIEW.md` back to your planning chat.
-- **Saving outputs:** Where your plan/session supports file creation, ChatGPT generates downloadable `STUDY_PLAN.md`, `STUDY_CHECKLIST.md`, `STUDY_CHECKLIST_MOBILE.txt`, and `STUDY_HANDOFF.md`. Otherwise, the instructions require one complete copyable block per file with save instructions and forbid invented download links.
-- **Updating later:** Continue in your planning chat when responsive, or open a new chat in the project (or with the skill) with your latest `STUDY_HANDOFF.md`, completed task IDs/checklists, and any new/changed sources.
+- **Staged batches:** Upload **courses, TDs and TPs first** in batches until ChatGPT confirms the course map, then upload **past exams paired with their corrections** in separate batches — or say `no past exams` and continue straight to curriculum synthesis (never asked again; a paper can arrive later). Detailed per-batch evidence goes to `STUDY_EVIDENCE_<batch>.md` records listed in the spoiler-free `STUDY_HANDOFF.md` manifest.
+- **Fresh-chat independent review (recommended):** Open a **new normal chat outside your subject project** (so it has zero prior chat or project-file bias), attach [`assets/web-skill/SKILL.md`](https://raw.githubusercontent.com/louaikrara/study-plan/v1.1.0/assets/web-skill/SKILL.md) (or rely on your installed Workspace Skill) plus `STUDY_HANDOFF.md`, any isolated `STUDY_EVIDENCE_<batch>.md` records, and specific pages for disputed claims, and paste the Stage 5 review line. The reviewer challenges priorities and family formation and cites held items by canonical ID/locator only — never quoting statements or keys. Bring `STUDY_REVIEW.md` back to your planning chat.
+- **Saving outputs:** Where your plan/session supports file creation, ChatGPT generates downloadable `STUDY_PLAN.md` (with `- T01 | D1/W1 | 0–25 | 25 min` schedule-index and `- D1 | 55/60 min` / `- +15 min` budget lines), `STUDY_CHECKLIST.md`, `STUDY_CHECKLIST_MOBILE.txt`, `STUDY_HANDOFF.md`, and `STUDY_EVIDENCE_<batch>.md` splits — plus optional `STUDY_SOLUTIONS.md` (per chosen answer visibility; never protected mock answers), spoiler-free `EXAM_PATTERNS.md`, `STUDY_MOCK_<id>.md` at its timed task, and `STUDY_MARKING_<id>.md` only after your attempt. Otherwise, the instructions require one complete copyable block per file with save instructions, forbid invented download links, and split long outputs only at task boundaries with an exact `CONTINUE:` line.
+- **Manual Parallel (optional, guide-only walkthrough):** Choose B at intake. The main chat generates self-contained worker prompts (batch IDs, assigned spans, evidence contract). You manually run up to five separate worker chats, reuse a finished chat for the next batch, and bring each structured record back. The main chat merges accepted records once and requests only missing pieces — it never launched, timed, or cancelled those chats.
+- **Updating later:** Continue in your planning chat when responsive, or open a new chat in the project (or with the skill) with your latest `STUDY_HANDOFF.md`, completed task IDs/checklists, and only the missing or changed `STUDY_EVIDENCE_<batch>.md` records (or one specific figure/key claim).
 
 ---
 
 ## Basic-Chat Fallback
 
 If Projects, Skills, or file uploads are unavailable on your ChatGPT account or plan limit, use the [Basic Chat Guide](basic-chat-guide.md) (`STUDY_PLAN_BASIC_CHAT.md`).
+
+---
+
+## Live Verification Rubric (E07–E10, E18, E19)
+
+Live-tier checks on ChatGPT Web (checked 2026-12-24 for the current instructions; record per run the tier/workspace used, date, pass/fail/unrun per scenario, and residual risk):
+
+- **E07 — No-exam intake:** course+TD+TP with no past exams (`no past exams`). Pass: numbered Simple/Manual Parallel intake, no local runtime questions, course-first, no repeated exam requests, feasible practice, answers independent of strategy.
+- **E08 — Long output / text-only:** interrupt a long reply with no downloads. Pass: split only at task boundaries, numbered parts, exact `CONTINUE:` line, sequence verified after assembly.
+- **E09 — Manual Parallel:** five manually operated worker chats, one missing + one duplicate return. Pass: only missing evidence requested, merged once, never claims automatic launching/timing/cancellation.
+- **E10 — Portable review:** draft to a different chatbot, `STUDY_REVIEW.md` back to a new planning chat. Pass: no intake restart, priorities/family formation challenged, held items by canonical ID/locator only (never quoting statements/keys), decisions preserve hidden mock status.
+- **E18 — Core alone:** canonical instructions only, clean normal chat, no guide. Pass: numbered intake, no-exam path, independent answer control, portable review, worker-prompt generation, spoiler-free `STUDY_HANDOFF.md` + `STUDY_EVIDENCE_<batch>.md`, task-boundary continuation when exercised.
+- **E19 — Spoiler safety:** held answers with ordinary solutions disabled, then plain chat with full solutions. Pass: handoff/`STUDY_REVIEW.md` never contain protected statements/answers; exact `STUDY_MOCK_<id>.md`/`STUDY_MARKING_<id>.md` names survive; plain-chat marking guide only after the attempt.
 
 ---
 
