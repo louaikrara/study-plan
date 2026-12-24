@@ -3,8 +3,10 @@ from __future__ import annotations
 
 import argparse
 import copy
+import errno
 import hashlib
 import json
+import os
 import re
 import shutil
 import sys
@@ -682,29 +684,50 @@ def _load_renders_manifest(root: Path) -> dict[str, Any]:
     return {"schema_version": UPDATES_SCHEMA_VERSION, "renders": {}}
 
 
-def _has_symlink_component(base: Path, rel_posix: str) -> bool:
-    """Return True if any path component from base through rel_posix is a symlink."""
+def _find_symlink_component(base: Path, rel_posix: str) -> str | None:
+    """Return the first symlink path component from base through rel_posix, if any."""
     cur = base
+    seen: list[str] = []
     for part in Path(rel_posix).parts:
         cur = cur / part
+        seen.append(part)
         if cur.is_symlink():
-            return True
-    return False
+            return "/".join(seen)
+    return None
+
+
+def _has_symlink_component(base: Path, rel_posix: str) -> bool:
+    """Return True if any path component from base through rel_posix is a symlink."""
+    return _find_symlink_component(base, rel_posix) is not None
+
+
+def _parse_safe_render_locator(locator: Any) -> tuple[str, ...] | None:
+    """Validate a render-relative POSIX locator strictly inside RENDERS_DIR_REL without resolving."""
+    if not isinstance(locator, str) or not locator or locator.strip() != locator or "\x00" in locator:
+        return None
+    if "\\" in locator or locator.startswith("/") or re.match(r"^[A-Za-z]:", locator):
+        return None
+    parts = locator.split("/")
+    renders_parts = RENDERS_DIR_REL.split("/")
+    if len(parts) <= len(renders_parts) or parts[:len(renders_parts)] != renders_parts:
+        return None
+    if any(p in {"", ".", ".."} for p in parts):
+        return None
+    if parts[-1] == "manifest.json":
+        return None
+    return tuple(parts)
 
 
 def _remove_prior_render_file(canonical: Path, old_locator: str, *, keep: Path) -> bool:
     """Remove a superseded manifest-owned render file if it lives safely inside renders."""
-    if not old_locator.startswith(f"{RENDERS_DIR_REL}/"):
+    parts = _parse_safe_render_locator(old_locator)
+    if parts is None:
         return False
-    if _has_symlink_component(canonical, old_locator):
+    if _find_symlink_component(canonical, old_locator) is not None:
         return False
-    renders_root = (canonical / RENDERS_DIR_REL).resolve(strict=False)
-    old_target = (canonical / old_locator).resolve(strict=False)
-    try:
-        old_target.relative_to(renders_root)
-    except ValueError:
-        return False
-    if old_target.name == "manifest.json" or old_target == keep.resolve(strict=False):
+    renders_root = canonical / RENDERS_DIR_REL
+    old_target = canonical.joinpath(*parts)
+    if old_target == keep:
         return False
     if not old_target.is_file():
         return False
@@ -732,18 +755,41 @@ def register_disposable_render(
     if not safe_name or safe_name in {".", ".."}:
         raise ValueError(f"Invalid render filename: {filename!r}")
     data = content.encode("utf-8") if isinstance(content, str) else bytes(content)
+    locator = f"{RENDERS_DIR_REL}/{render_id}/{safe_name}"
+    symlink_part = _find_symlink_component(canonical, RENDERS_MANIFEST_REL) or _find_symlink_component(canonical, locator)
+    if symlink_part is not None:
+        return {
+            "ok": False,
+            "code": "unsafe_symlink",
+            "failure": f"Refusing to write disposable render through symlinked path {symlink_part!r}; link, target, and manifest left untouched.",
+        }
     manifest = _load_renders_manifest(canonical)
     old_entry = manifest["renders"].get(render_id)
     old_locator = old_entry.get("locator") if isinstance(old_entry, dict) else None
     render_dir = _renders_dir(canonical) / render_id
     render_dir.mkdir(parents=True, exist_ok=True)
     target = render_dir / safe_name
-    target.write_bytes(data)
+    flags = (
+        os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+        | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    )
     try:
-        target.chmod(0o600)
-    except OSError:
-        pass
-    locator = f"{RENDERS_DIR_REL}/{render_id}/{safe_name}"
+        fd = os.open(target, flags, 0o600)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            return {
+                "ok": False,
+                "code": "unsafe_symlink",
+                "failure": f"Refusing to write disposable render through symlinked path {locator!r}; link, target, and manifest left untouched.",
+            }
+        raise
+    with os.fdopen(fd, "wb") as handle:
+        if hasattr(os, "fchmod"):
+            try:
+                os.fchmod(handle.fileno(), 0o600)
+            except OSError:
+                pass
+        handle.write(data)
     manifest["renders"][render_id] = {
         "locator": locator,
         "sha256": hashlib.sha256(data).hexdigest(),
@@ -773,8 +819,16 @@ def cleanup_disposable_renders(
     norm_retention = str(retention).strip().casefold()
     if norm_retention not in {"remove", "keep"}:
         raise ValueError(f"render retention must be 'remove' or 'keep' (got {retention!r})")
+    symlink_part = _find_symlink_component(canonical, RENDERS_MANIFEST_REL)
+    if symlink_part is not None:
+        return {
+            "ok": False, "code": "unsafe_symlink", "removed": [],
+            "already_cleaned": [], "retained": [], "skipped": [],
+            "retained_for_debugging": False,
+            "failure": f"Refusing to clean disposable renders through symlinked path {symlink_part!r}; link, targets, and manifest left untouched.",
+        }
     manifest = _load_renders_manifest(canonical)
-    renders_root = (canonical / RENDERS_DIR_REL).resolve(strict=False)
+    renders_root = canonical / RENDERS_DIR_REL
 
     active_ids = [
         rid for rid in sorted(manifest["renders"].keys())
@@ -801,16 +855,14 @@ def cleanup_disposable_renders(
             skipped.append({"render_id": render_id, "reason": "invalid_manifest_entry"})
             continue
         loc = entry.get("locator")
-        if not isinstance(loc, str) or not loc.startswith(f"{RENDERS_DIR_REL}/"):
+        parts = _parse_safe_render_locator(loc)
+        if parts is None or _find_symlink_component(canonical, loc) is not None:
             skipped.append({"render_id": render_id, "reason": "unsafe_locator"})
             continue
-        target = (canonical / loc).resolve(strict=False)
+        target = canonical.joinpath(*parts)
         try:
             target.relative_to(renders_root)
         except ValueError:
-            skipped.append({"render_id": render_id, "reason": "unsafe_locator"})
-            continue
-        if target.name == "manifest.json" or target.is_symlink():
             skipped.append({"render_id": render_id, "reason": "unsafe_locator"})
             continue
         if target.is_file():
@@ -1050,7 +1102,7 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps({"ok": False, "failure": str(exc)}, ensure_ascii=False))
             return 1
         print(json.dumps(result, ensure_ascii=False))
-        return 0
+        return 0 if result.get("ok") else 1
     if args.command == "cleanup-renders":
         try:
             result = cleanup_disposable_renders(
