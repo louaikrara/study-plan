@@ -1,0 +1,1026 @@
+"""Incremental replanning, artifact retirement, handoff, renders, and run reporting (D15, D16)."""
+from __future__ import annotations
+
+import argparse
+import copy
+import hashlib
+import json
+import re
+import shutil
+import sys
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+try:
+    from scripts import curriculum, review_flow, subject_state
+except ImportError:
+    import curriculum
+    import review_flow
+    import subject_state
+
+UPDATES_SCHEMA_VERSION = "1.2.0"
+UPDATE_PLAN_REL = ".exam-prep/update-plan.json"
+HANDOFF_REL = ".exam-prep/HANDOFF.md"
+RUN_REPORT_REL = ".exam-prep/run-report.json"
+RUN_SUMMARY_REL = ".exam-prep/run-summary.md"
+RENDERS_DIR_REL = ".exam-prep/renders"
+RENDERS_MANIFEST_REL = ".exam-prep/renders/manifest.json"
+ARCHIVE_DIR_REL = ".exam-prep/archive"
+
+MATERIAL_CHANGE_KINDS: frozenset[str] = frozenset({
+    "scope", "priority_order", "held_set", "answer_content", "core_membership",
+    "instructional_method", "core_task_duration", "deadline_reduction_dropping_core",
+    "generate_solutions", "edit_solutions", "source_added", "source_changed",
+    "source_removed", "first_past_paper",
+})
+LIGHTWEIGHT_CHANGE_KINDS: frozenset[str] = frozenset({
+    "checkbox_sync", "rename", "window_move", "layout_refresh", "disable_solutions",
+    "progress_only", "formatting_only",
+})
+_MATERIAL_REASONS: dict[str, str] = {
+    "scope": "scope change reopens affected approvals",
+    "priority_order": "priority order change requires a fresh draft",
+    "held_set": "held set change affects mock exposure",
+    "answer_content": "answer content change requires re-verification",
+    "core_membership": "core membership change alters the schedule core",
+    "instructional_method": "instructional method change alters tasks",
+    "core_task_duration": "core task duration change alters feasibility",
+    "deadline_reduction_dropping_core": "deadline reduction drops a core task",
+    "generate_solutions": "generating solutions is material",
+    "edit_solutions": "editing solutions is material",
+    "source_added": "added source refreshes dependent evidence and priorities",
+    "source_changed": "changed source refreshes dependent evidence",
+    "source_removed": "removed source retires stale claims",
+    "first_past_paper": "first past paper transitions evidence regime and priorities",
+}
+_ESCALATION_EFFECTS: tuple[tuple[str, str], ...] = (
+    ("coverage_changed", "lightweight change alters coverage; escalated to material"),
+    ("exposure_changed", "lightweight change alters exposure; escalated to material"),
+    ("feasibility_changed", "lightweight change alters feasibility; escalated to material"),
+    ("academic_claim_changed", "lightweight change alters an academic claim; escalated to material"),
+)
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _norm_kind(raw: Any) -> str | None:
+    if isinstance(raw, dict):
+        raw = raw.get("kind") or raw.get("change") or raw.get("type")
+    if not isinstance(raw, str):
+        return None
+    kind = raw.strip().casefold().replace(" ", "_").replace("-", "_")
+    aliases = {
+        "solutions_generated": "generate_solutions",
+        "solution_edit": "edit_solutions",
+        "renamed": "rename",
+        "source_rename": "rename",
+        "retire_solutions": "disable_solutions",
+        "answer_disable": "disable_solutions",
+        "deadline_reduction": "deadline_reduction_dropping_core",
+    }
+    return aliases.get(kind, kind)
+
+
+def classify_update(changes: Any = None, *, effects: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Classify a change set as material, lightweight, or no_change (D15)."""
+    kinds: list[str] = []
+    for raw in changes or []:
+        kind = _norm_kind(raw)
+        if kind:
+            kinds.append(kind)
+    material = [k for k in kinds if k in MATERIAL_CHANGE_KINDS]
+    lightweight = [k for k in kinds if k in LIGHTWEIGHT_CHANGE_KINDS]
+    unknown = [k for k in kinds if k not in MATERIAL_CHANGE_KINDS and k not in LIGHTWEIGHT_CHANGE_KINDS]
+    reasons: list[str] = [f"{k}: {_MATERIAL_REASONS.get(k, 'material change')}" for k in material]
+    reasons += [f"{k}: lightweight change runs deterministic checks only" for k in lightweight]
+    for k in unknown:
+        # Unknown change kinds are treated conservatively as material.
+        material.append(k)
+        reasons.append(f"{k}: unknown change kind treated conservatively as material")
+
+    eff = effects or {}
+    escalated = False
+    for key, reason in _ESCALATION_EFFECTS:
+        if bool(eff.get(key)):
+            escalated = True
+            reasons.append(reason)
+    # A deadline reduction that drops nothing is a plain feasible move.
+    if eff.get("deadline_reduction_drops_core") is False and "deadline_reduction_dropping_core" in material:
+        material.remove("deadline_reduction_dropping_core")
+        lightweight.append("window_move")
+        reasons.append("deadline reduction without core loss: feasible window move")
+
+    if material or escalated:
+        classification = "material"
+    elif lightweight:
+        classification = "lightweight"
+    else:
+        classification = "no_change"
+
+    is_material = classification == "material"
+    return {
+        "schema_version": UPDATES_SCHEMA_VERSION,
+        "classification": classification,
+        "change_kinds": kinds,
+        "material_kinds": material,
+        "lightweight_kinds": lightweight,
+        "reasons": reasons,
+        "requires_new_draft": is_material,
+        "requires_independent_reviewer": is_material,
+        "requires_final_check_policy": is_material,
+        "affected_approvals": ["adjudicated_plan", "checklists"] if is_material else [],
+        "recorded_at": _utc_now(),
+    }
+
+
+def _files_of(inventory_doc: Any) -> dict[str, Any]:
+    if isinstance(inventory_doc, dict) and isinstance(inventory_doc.get("files"), dict):
+        return {str(k): v for k, v in inventory_doc["files"].items() if isinstance(v, dict)}
+    return {}
+
+
+def _delta_of(previous: dict[str, Any], current: dict[str, Any], delta: dict[str, Any] | None) -> dict[str, Any]:
+    if isinstance(delta, dict):
+        renamed = delta.get("renamed") or []
+        return {
+            "added": sorted(str(x) for x in (delta.get("added") or [])),
+            "removed": sorted(str(x) for x in (delta.get("removed") or [])),
+            "changed": sorted(str(x) for x in (delta.get("changed") or [])),
+            "renamed": [dict(x) for x in renamed if isinstance(x, dict)],
+        }
+    if isinstance(current.get("delta"), dict):
+        return _delta_of(previous, current, current["delta"])
+    prev_files, curr_files = _files_of(previous), _files_of(current)
+    return {
+        "added": sorted(curr_files.keys() - prev_files.keys()),
+        "removed": sorted(prev_files.keys() - curr_files.keys()),
+        "changed": sorted(k for k in curr_files.keys() & prev_files.keys()
+                           if curr_files[k].get("sha256") != prev_files[k].get("sha256")),
+        "renamed": [],
+    }
+
+
+def build_update_plan(
+    previous_inventory: dict[str, Any] | None = None,
+    current_inventory: dict[str, Any] | None = None,
+    *,
+    delta: dict[str, Any] | None = None,
+    changes: list[Any] | None = None,
+    completed_task_ids: Any = None,
+    effects: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Build the smallest-refresh plan from an inventory delta plus explicit changes (D15, E02)."""
+    previous = previous_inventory or {}
+    current = current_inventory or {}
+    prev_files, curr_files = _files_of(previous), _files_of(current)
+    eff_delta = _delta_of(previous, current, delta)
+
+    renamed_locators = {str(r.get("to")) for r in eff_delta["renamed"] if r.get("to")}
+    added = [loc for loc in eff_delta["added"] if loc not in renamed_locators]
+    changed = list(eff_delta["changed"])
+    removed = list(eff_delta["removed"])
+
+    prev_regime = curriculum.classify_evidence_regime(previous) if prev_files or previous else None
+    curr_regime = curriculum.classify_evidence_regime(current) if curr_files or current else None
+    transition: dict[str, Any] | None = None
+    derived_kinds: list[str] = []
+    if prev_regime and curr_regime and prev_regime.get("is_no_exam") and not curr_regime.get("is_no_exam"):
+        transition = {
+            "from_regime": prev_regime.get("regime"),
+            "to_regime": curr_regime.get("regime"),
+            "preserves_course_map": True,
+            "preserves_completed_tasks": True,
+        }
+        derived_kinds.append("first_past_paper")
+    if added:
+        derived_kinds.append("source_added")
+    if changed:
+        derived_kinds.append("source_changed")
+    if removed:
+        derived_kinds.append("source_removed")
+    if eff_delta["renamed"]:
+        derived_kinds.append("rename")
+
+    classification = classify_update(list(changes or []) + derived_kinds, effects=effects)
+    is_material = classification["classification"] == "material"
+
+    sources_to_extract: list[dict[str, Any]] = []
+    for loc in sorted(set(added) | set(changed)):
+        entry = curr_files.get(loc, {})
+        sources_to_extract.append({
+            "locator": loc,
+            "source_id": entry.get("source_id"),
+            "role": entry.get("role"),
+            "sha256": entry.get("sha256"),
+            "spans": copy.deepcopy(entry.get("spans") or []),
+        })
+
+    relinks = []
+    for item in eff_delta["renamed"]:
+        relinks.append({
+            "from": item.get("from"),
+            "to": item.get("to"),
+            "source_id": item.get("source_id") or (curr_files.get(str(item.get("to")), {}) or {}).get("source_id"),
+        })
+
+    plan: dict[str, Any] = {
+        "schema_version": UPDATES_SCHEMA_VERSION,
+        "classification": classification["classification"],
+        "change_kinds": classification["change_kinds"],
+        "reasons": classification["reasons"],
+        "delta": eff_delta,
+        "sources_to_extract": sources_to_extract,
+        "retire_claims_for": removed,
+        "retired_source_ids": [
+            prev_files[loc].get("source_id") for loc in removed
+            if isinstance(prev_files.get(loc), dict) and prev_files[loc].get("source_id")
+        ],
+        "relinks": relinks,
+        "evidence_transition": transition,
+        "completed_tasks_preserved": sorted(str(x) for x in (completed_task_ids or ()) if isinstance(x, str)),
+        "requires_new_draft": classification["requires_new_draft"],
+        "requires_independent_reviewer": classification["requires_independent_reviewer"],
+        "requires_final_check_policy": classification["requires_final_check_policy"],
+        "required_roles": (
+            ["fresh_matching_planner", "independent_reviewer"] if is_material else []
+        ),
+        "affected_approvals": classification["affected_approvals"],
+        "previous_regime": prev_regime.get("regime") if prev_regime else None,
+        "current_regime": curr_regime.get("regime") if curr_regime else None,
+        "recorded_at": _utc_now(),
+    }
+    return plan
+
+
+def _read_json(path: Path) -> Any:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+        return None
+
+
+def _relink_tasks(root: Path, relinks: list[dict[str, Any]]) -> list[str]:
+    if not relinks:
+        return []
+    tasks_path = root / subject_state.STATE_DIR_NAME / "tasks.json"
+    doc = _read_json(tasks_path)
+    if not isinstance(doc, dict) or not isinstance(doc.get("tasks"), list):
+        return []
+    mapping = {str(r.get("from")): str(r.get("to")) for r in relinks if r.get("from") and r.get("to")}
+    relinked: list[str] = []
+    for task in doc["tasks"]:
+        if not isinstance(task, dict):
+            continue
+        touched = False
+        for key in ("refs", "answer_refs"):
+            refs = task.get(key)
+            if not isinstance(refs, list):
+                continue
+            for ref in refs:
+                if isinstance(ref, dict) and str(ref.get("file")) in mapping:
+                    ref["file"] = mapping[str(ref.get("file"))]
+                    touched = True
+        if touched and isinstance(task.get("id"), str):
+            relinked.append(task["id"])
+    if relinked:
+        subject_state.atomic_write_json(tasks_path, doc)
+    return relinked
+
+
+def apply_update_plan(
+    root: str | Path,
+    plan: dict[str, Any],
+    *,
+    final_check_policy: str = "automatic",
+    owner_role: str = "parent",
+    write: bool = True,
+) -> dict[str, Any]:
+    """Apply the deterministic parts of a plan: relink, reopen affected approvals, route final check."""
+    canonical = subject_state.resolve_subject_root(root)
+    state_dir = canonical / subject_state.STATE_DIR_NAME
+    course_map_path = state_dir / "course-map.json"
+    course_map_before = subject_state.sha256_file(course_map_path) if course_map_path.is_file() else None
+
+    result = copy.deepcopy(plan)
+    result["relinked_tasks"] = _relink_tasks(canonical, plan.get("relinks") or []) if write else []
+
+    route: dict[str, Any] | None = None
+    reopened: list[str] = []
+    new_revision: int | None = None
+    if plan.get("classification") == "material":
+        route = review_flow.decide_final_check_route(
+            final_check_policy, is_material_revision=True, draft_review_completed=True,
+        )
+        result["required_roles"] = list(plan.get("required_roles") or ["fresh_matching_planner", "independent_reviewer"])
+        if route.get("run_final_checker") and "final_checker" not in result["required_roles"]:
+            result["required_roles"].append("final_checker")
+        result["final_check_route"] = route
+        manifest = subject_state.StateManifest(canonical, owner_role=owner_role)
+        if write and manifest.exists():
+            state = manifest.load()
+            current_rev = state.get("gate_revision")
+            if not isinstance(current_rev, int) or isinstance(current_rev, bool):
+                current_rev = state.get("output_revision") if isinstance(state.get("output_revision"), int) else 0
+            new_revision = int(current_rev) + 1
+            review_flow.invalidate_approvals_for_revision(
+                canonical, new_revision=new_revision, invalidate_from="adjudicated_plan",
+                reason="; ".join(plan.get("reasons") or [])[:500], owner_role=owner_role,
+            )
+            reopened = list(plan.get("affected_approvals") or ["adjudicated_plan", "checklists"])
+    else:
+        result["required_roles"] = []
+        result["final_check_route"] = {
+            "route": "deterministic_only", "run_final_checker": False,
+            "reason": "lightweight/no-change update runs deterministic and affected semantic checks without a new draft",
+        }
+
+    result["approvals_reopened"] = reopened
+    result["new_revision"] = new_revision
+    result["course_map_preserved"] = (
+        (subject_state.sha256_file(course_map_path) == course_map_before)
+        if course_map_before is not None else None
+    )
+    result["status"] = (
+        "validated_no_new_agent_work" if plan.get("classification") == "no_change"
+        else "material_replanning_required" if plan.get("classification") == "material"
+        else "lightweight_refresh_applied"
+    )
+    result["applied_at"] = _utc_now()
+
+    if write:
+        state_dir.mkdir(parents=True, exist_ok=True)
+        subject_state.atomic_write_json(state_dir / "update-plan.json", result)
+    return result
+
+
+def dispatch_required_roles(
+    host: Any,
+    plan: dict[str, Any],
+    role_models: dict[str, dict[str, Any]],
+    *,
+    attempt_prefix: str = "update",
+) -> list[dict[str, Any]]:
+    """Spawn the plan's required fresh roles on a host (E16); lightweight plans spawn none."""
+    dispatches: list[dict[str, Any]] = []
+    for index, role in enumerate(plan.get("required_roles") or []):
+        cfg = role_models.get(role) or {}
+        attempt_id = f"{attempt_prefix}-{index + 1}-{role}"
+        record = host.spawn(
+            attempt_id, role=role,
+            provider=str(cfg.get("provider")), model_id=str(cfg.get("model_id")),
+            effort=cfg.get("effort"), idempotency_key=f"{attempt_prefix}-{role}-{index + 1}",
+        )
+        dispatches.append(record)
+    return dispatches
+
+
+def retire_owned_artifact(
+    root: str | Path,
+    *,
+    artifact_id: str | None = None,
+    locator: str | None = None,
+    reason: str = "",
+    owner_role: str = "parent",
+) -> dict[str, Any]:
+    """Archive a manifest-owned artifact privately, remove the student-facing copy, retire it (D15).
+
+    Files not owned by the registry are never deleted.
+    """
+    canonical = subject_state.resolve_subject_root(root)
+    registry = subject_state.ArtifactRegistry(canonical, owner_role=owner_role)
+    entry = registry.get(artifact_id) if artifact_id else None
+    if entry is None and locator:
+        for cand in registry.list_artifacts():
+            if cand.get("locator") == locator:
+                entry = cand
+                break
+    if entry is None:
+        return {"ok": False, "code": "not_owned_never_deleted",
+                "failure": "No registered artifact owns this file; student-owned files are never deleted."}
+    loc = str(entry["locator"])
+    if locator and subject_state.normalize_rel_posix(locator) != loc:
+        return {"ok": False, "code": "not_owned_never_deleted", "failure": "Locator does not match the registered artifact."}
+    if entry.get("status") not in subject_state.ACTIVE_ARTIFACT_STATUSES:
+        return {"ok": False, "code": "already_retired", "failure": f"Artifact {entry.get('id')!r} is {entry.get('status')}."}
+
+    target = canonical / loc
+    archived_locator: str | None = None
+    if target.is_file() and not target.is_symlink():
+        archive_dir = canonical / ARCHIVE_DIR_REL
+        archive_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            archive_dir.chmod(0o700)
+        except OSError:
+            pass
+        archived_name = f"rev{entry.get('revision', 1)}-{Path(loc).name}"
+        archived = archive_dir / archived_name
+        if archived.exists():
+            archived_name = f"rev{entry.get('revision', 1)}-{uuid.uuid4().hex[:8]}-{Path(loc).name}"
+            archived = archive_dir / archived_name
+        shutil.copy2(target, archived)
+        try:
+            archived.chmod(0o600)
+        except OSError:
+            pass
+        archived_locator = f"{ARCHIVE_DIR_REL}/{archived_name}"
+        target.unlink()
+    registry.retire(str(entry["id"]), reason=reason)
+    return {
+        "ok": True, "artifact_id": entry["id"], "locator": loc,
+        "archived_locator": archived_locator, "status": "retired", "reason": reason,
+    }
+
+
+def disable_solutions(root: str | Path, *, owner_role: str = "parent") -> dict[str, Any]:
+    """Retire STUDY_SOLUTIONS.md and its answer_refs via the lightweight path (D22)."""
+    canonical = subject_state.resolve_subject_root(root)
+    result: dict[str, Any] = {
+        "ok": True, "classification": "lightweight", "required_roles": [],
+        "reasons": ["disable_solutions: retiring STUDY_SOLUTIONS.md and its answer_refs is lightweight"],
+        "stripped_answer_refs": [], "archived_locator": None, "removed_locator": None,
+    }
+    solutions_path = canonical / "STUDY_SOLUTIONS.md"
+    if solutions_path.is_file():
+        retired = retire_owned_artifact(
+            canonical, locator="STUDY_SOLUTIONS.md",
+            reason="answers disabled by student", owner_role=owner_role,
+        )
+        if not retired["ok"]:
+            return {"ok": False, "code": retired.get("code", "not_owned_never_deleted"),
+                    "failure": retired.get("failure", ""), "classification": "lightweight",
+                    "required_roles": [], "stripped_answer_refs": [], "archived_locator": None,
+                    "removed_locator": None}
+        result["archived_locator"] = retired["archived_locator"]
+        result["removed_locator"] = retired["locator"]
+        result["artifact_id"] = retired["artifact_id"]
+
+    tasks_path = canonical / subject_state.STATE_DIR_NAME / "tasks.json"
+    doc = _read_json(tasks_path)
+    if isinstance(doc, dict) and isinstance(doc.get("tasks"), list):
+        stripped: list[str] = []
+        for task in doc["tasks"]:
+            if not isinstance(task, dict) or not isinstance(task.get("answer_refs"), list):
+                continue
+            kept = [r for r in task["answer_refs"]
+                    if not (isinstance(r, dict) and str(r.get("file")) == "STUDY_SOLUTIONS.md")]
+            if len(kept) != len(task["answer_refs"]):
+                task["answer_refs"] = kept
+                if isinstance(task.get("id"), str):
+                    stripped.append(task["id"])
+        if stripped:
+            subject_state.atomic_write_json(tasks_path, doc)
+        result["stripped_answer_refs"] = stripped
+    plan = classify_update(["disable_solutions"])
+    result["classification"] = plan["classification"]
+    result["reasons"] = plan["reasons"]
+    result["recorded_at"] = _utc_now()
+    return result
+
+
+_FORBIDDEN_HANDOFF_KEY_PARTS: tuple[str, ...] = (
+    "token", "password", "secret", "credential", "api_key", "apikey",
+    "private_reasoning", "reasoning", "transcript", "raw_report", "worker_report",
+)
+_SECRET_VALUE_RE = re.compile(
+    r"(?i)\b(api[_-]?token|password|passwd|secret|credential)\b\s*[:=]\s*\S+"
+    r"|\bsk-[A-Za-z0-9_-]{8,}\b|\bgh[pousr]_[A-Za-z0-9]{8,}\b"
+)
+HANDOFF_LIST_CAP = 20
+
+
+def _scrub_value(value: Any) -> Any:
+    if isinstance(value, dict):
+        out: dict[str, Any] = {}
+        for key, val in value.items():
+            norm = str(key).strip().casefold().replace("-", "_").replace(" ", "_")
+            if any(part in norm for part in _FORBIDDEN_HANDOFF_KEY_PARTS):
+                continue
+            out[str(key)] = _scrub_value(val)
+        return out
+    if isinstance(value, (list, tuple)):
+        return [_scrub_value(v) for v in value]
+    if isinstance(value, str):
+        cleaned = _SECRET_VALUE_RE.sub("[redacted]", value)
+        return cleaned[:300]
+    return value
+
+
+def _handoff_list(value: Any) -> list[str]:
+    items: list[str] = []
+    for item in value or []:
+        cleaned = _scrub_value(item)
+        if isinstance(cleaned, dict):
+            label = cleaned.get("id") or cleaned.get("topic_id") or cleaned.get("label") or cleaned.get("title")
+            items.append(str(label) if label else json.dumps(cleaned, ensure_ascii=False)[:300])
+        elif cleaned is not None:
+            items.append(str(cleaned)[:300])
+    return items
+
+
+def _remaining_minutes(root_path: Path, profile: dict[str, Any], tasks_doc: Any) -> int | None:
+    days = profile.get("days")
+    if not isinstance(days, dict) or not days:
+        return None
+    capacity = 0
+    for day, minutes in days.items():
+        if str(day) == "extra":
+            continue
+        if isinstance(minutes, int) and not isinstance(minutes, bool):
+            capacity += minutes
+    if capacity <= 0:
+        return None
+    completed = {str(x) for x in (profile.get("completed") or ()) if isinstance(x, str)}
+    spent = 0
+    if isinstance(tasks_doc, dict):
+        for task in tasks_doc.get("tasks") or ():
+            if isinstance(task, dict) and str(task.get("id")) in completed and isinstance(task.get("min"), int):
+                spent += int(task["min"])
+    return max(0, capacity - spent)
+
+
+def build_handoff(root: str | Path, **fields: Any) -> dict[str, Any]:
+    """Write a compact, spoiler-safe HANDOFF.md from whitelisted durable fields (D15)."""
+    canonical = subject_state.resolve_subject_root(root)
+    state_dir = canonical / subject_state.STATE_DIR_NAME
+    profile = _read_json(state_dir / "student-profile.json") or {}
+    if not isinstance(profile, dict):
+        profile = {}
+    state = _read_json(state_dir / "state.json") or {}
+    if not isinstance(state, dict):
+        state = {}
+    tasks_doc = _read_json(state_dir / "tasks.json")
+    update_plan = _read_json(state_dir / "update-plan.json") or {}
+
+    subject = fields.get("subject") or profile.get("subject") or state.get("subject_name") or "unavailable"
+    remaining = fields.get("remaining_minutes")
+    if remaining is None:
+        remaining = _remaining_minutes(canonical, profile, tasks_doc)
+    remaining_text = f"{remaining} min" if isinstance(remaining, int) else "unavailable"
+
+    approved: dict[str, Any] = {}
+    for key in ("strategy", "execution", "solution_depth", "answer_visibility",
+                "render_retention", "final_check_policy", "max_workers", "retry_limit"):
+        if key in profile:
+            approved[key] = profile[key]
+    approvals = state.get("approvals") if isinstance(state.get("approvals"), dict) else {}
+    for stage, entry in approvals.items():
+        if isinstance(entry, dict):
+            approved[f"gate:{stage}"] = f"{entry.get('status')}@rev{entry.get('revision')}"
+    if isinstance(fields.get("approved_settings"), dict):
+        approved.update(_scrub_value(fields["approved_settings"]))
+
+    completed_ids = fields.get("completed_ids") or profile.get("completed") or []
+    gaps = _handoff_list(fields.get("gaps") or fields.get("unresolved_gaps"))
+    priorities = _handoff_list(fields.get("priorities"))
+    if not priorities:
+        pri_doc = _read_json(state_dir / "synthesis" / "topic-priorities.json")
+        raw_pri = pri_doc.get("priorities") if isinstance(pri_doc, dict) else None
+        if isinstance(raw_pri, list):
+            priorities = _handoff_list(raw_pri)
+    active_jobs = _handoff_list(fields.get("active_jobs"))
+    if not active_jobs and isinstance(state.get("attempt_ids"), list):
+        active_jobs = _handoff_list(state["attempt_ids"])
+    pending_decisions = _handoff_list(fields.get("pending_decisions"))
+    if not pending_decisions:
+        for stage, entry in approvals.items():
+            if isinstance(entry, dict) and entry.get("status") in {"pending", "invalidated"}:
+                pending_decisions.append(f"gate:{stage} is {entry.get('status')}")
+    weaknesses = _handoff_list(
+        fields.get("weaknesses") or profile.get("weak_topics") or profile.get("weaknesses")
+    )
+    held_ids = [str(x) for x in (profile.get("held") or ()) if isinstance(x, str)]
+    exposure = fields.get("exposure_state") or (
+        f"held by canonical ID only: {', '.join(held_ids[:HANDOFF_LIST_CAP])}" if held_ids
+        else "no held items recorded"
+    )
+    changes = _handoff_list(fields.get("changes"))
+    if not changes and isinstance(update_plan, dict) and update_plan.get("classification"):
+        changes = [f"last update classified {update_plan['classification']}"]
+    lookups = _handoff_list(fields.get("lookup_references") or fields.get("evidence_paths"))
+    if not lookups:
+        for rel in ("state.json", "student-profile.json", "inventory.json", "tasks.json",
+                    "course-map.json", "update-plan.json", "run-report.json"):
+            if (state_dir / rel).is_file():
+                lookups.append(f".exam-prep/{rel}")
+
+    sections: list[tuple[str, Any]] = [
+        ("Subject", str(subject)),
+        ("Remaining time", remaining_text),
+        ("Approved settings", approved if approved else "unavailable"),
+        ("Completed tasks", _handoff_list(completed_ids)),
+        ("Next action", str(fields.get("next_action") or "unavailable")),
+        ("Unresolved gaps", gaps),
+        ("Active jobs", active_jobs),
+        ("Pending decisions", pending_decisions),
+        ("Priorities", priorities),
+        ("Verified correction issues", _handoff_list(fields.get("correction_issues"))),
+        ("Student weaknesses", weaknesses),
+        ("Exposure state", str(_scrub_value(exposure))),
+        ("Important changes", changes),
+        ("Lookup references", lookups),
+    ]
+
+    lines = ["# Handoff", ""]
+    for title, value in sections:
+        lines.append(f"## {title}")
+        if isinstance(value, dict):
+            lines.append(", ".join(f"{k}={v}" for k, v in value.items()) or "unavailable")
+        elif isinstance(value, list):
+            if not value:
+                lines.append("none recorded")
+            else:
+                for item in value[:HANDOFF_LIST_CAP]:
+                    lines.append(f"- {item}")
+                if len(value) > HANDOFF_LIST_CAP:
+                    lines.append(f"- …and {len(value) - HANDOFF_LIST_CAP} more")
+        else:
+            lines.append(str(value))
+        lines.append("")
+    text = "\n".join(lines).rstrip() + "\n"
+
+    write = bool(fields.get("write", True))
+    path_rel = HANDOFF_REL
+    if write:
+        state_dir.mkdir(parents=True, exist_ok=True)
+        subject_state.atomic_write_text(state_dir / "HANDOFF.md", text, mode=0o600)
+    return {"ok": True, "path": path_rel, "text": text,
+            "fields": {title: value for title, value in sections}}
+
+
+def _renders_dir(root: Path) -> Path:
+    renders = root / RENDERS_DIR_REL
+    renders.mkdir(parents=True, exist_ok=True)
+    try:
+        renders.chmod(0o700)
+    except OSError:
+        pass
+    return renders
+
+
+def _load_renders_manifest(root: Path) -> dict[str, Any]:
+    doc = _read_json(root / RENDERS_MANIFEST_REL)
+    if isinstance(doc, dict) and isinstance(doc.get("renders"), dict):
+        return doc
+    return {"schema_version": UPDATES_SCHEMA_VERSION, "renders": {}}
+
+
+def register_disposable_render(
+    root: str | Path,
+    *,
+    render_id: str,
+    filename: str,
+    content: bytes | str,
+) -> dict[str, Any]:
+    """Register a temporary render in the disposable manifest, separate from durable evidence (D16)."""
+    canonical = subject_state.resolve_subject_root(root)
+    if not isinstance(render_id, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", render_id or ""):
+        raise ValueError(f"Invalid render_id: {render_id!r}")
+    safe_name = Path(filename).name
+    if not safe_name or safe_name in {".", ".."}:
+        raise ValueError(f"Invalid render filename: {filename!r}")
+    data = content.encode("utf-8") if isinstance(content, str) else bytes(content)
+    render_dir = _renders_dir(canonical) / render_id
+    render_dir.mkdir(parents=True, exist_ok=True)
+    target = render_dir / safe_name
+    target.write_bytes(data)
+    try:
+        target.chmod(0o600)
+    except OSError:
+        pass
+    locator = f"{RENDERS_DIR_REL}/{render_id}/{safe_name}"
+    manifest = _load_renders_manifest(canonical)
+    manifest["renders"][render_id] = {
+        "locator": locator,
+        "sha256": hashlib.sha256(data).hexdigest(),
+        "bytes": len(data),
+        "status": "disposable",
+        "created_at": _utc_now(),
+    }
+    subject_state.atomic_write_json(canonical / RENDERS_MANIFEST_REL, manifest)
+    return {"ok": True, "render_id": render_id, "locator": locator,
+            "sha256": manifest["renders"][render_id]["sha256"]}
+
+
+def cleanup_disposable_renders(
+    root: str | Path,
+    *,
+    retention: str = "remove",
+    validated: bool = False,
+) -> dict[str, Any]:
+    """Remove only manifest-owned disposable renders after validation (D16, E04)."""
+    canonical = subject_state.resolve_subject_root(root)
+    norm_retention = str(retention).strip().casefold()
+    if norm_retention not in {"remove", "keep"}:
+        raise ValueError(f"render retention must be 'remove' or 'keep' (got {retention!r})")
+    manifest = _load_renders_manifest(canonical)
+    renders_root = (canonical / RENDERS_DIR_REL).resolve(strict=False)
+
+    if norm_retention == "keep":
+        retained = sorted(manifest["renders"].keys())
+        return {"ok": True, "removed": [], "retained": retained, "skipped": [],
+                "retained_for_debugging": True}
+
+    if not validated:
+        return {"ok": False, "code": "validation_required", "removed": [],
+                "retained": sorted(manifest["renders"].keys()), "skipped": [],
+                "retained_for_debugging": False,
+                "failure": "Disposable renders are removed only after successful validation."}
+
+    removed: list[str] = []
+    skipped: list[dict[str, Any]] = []
+    for render_id in sorted(manifest["renders"].keys()):
+        entry = manifest["renders"][render_id]
+        if not isinstance(entry, dict):
+            skipped.append({"render_id": render_id, "reason": "invalid_manifest_entry"})
+            continue
+        loc = entry.get("locator")
+        if not isinstance(loc, str) or not loc.startswith(f"{RENDERS_DIR_REL}/"):
+            skipped.append({"render_id": render_id, "reason": "unsafe_locator"})
+            continue
+        target = (canonical / loc).resolve(strict=False)
+        try:
+            target.relative_to(renders_root)
+        except ValueError:
+            skipped.append({"render_id": render_id, "reason": "unsafe_locator"})
+            continue
+        if target.name == "manifest.json" or target.is_symlink():
+            skipped.append({"render_id": render_id, "reason": "unsafe_locator"})
+            continue
+        if target.is_file():
+            target.unlink()
+            removed.append(render_id)
+            entry["status"] = "cleaned"
+            entry["cleaned_at"] = _utc_now()
+        elif target.exists():
+            skipped.append({"render_id": render_id, "reason": "not_a_file"})
+        else:
+            entry["status"] = "cleaned"
+            entry["cleaned_at"] = _utc_now()
+        # Best-effort removal of the now-empty per-render directory.
+        try:
+            target.parent.rmdir()
+        except OSError:
+            pass
+    subject_state.atomic_write_json(canonical / RENDERS_MANIFEST_REL, manifest)
+    retained = [rid for rid in sorted(manifest["renders"]) if rid not in removed]
+    return {"ok": True, "removed": removed, "retained": retained, "skipped": skipped,
+            "retained_for_debugging": False}
+
+
+def _attempt_duration(attempt: Any) -> float | None:
+    if not isinstance(attempt, dict):
+        return None
+    for key in ("duration_s", "duration_seconds", "elapsed_s", "measured_elapsed"):
+        val = attempt.get(key)
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and val >= 0:
+            return float(val)
+    started, finished = attempt.get("started_at"), attempt.get("finished_at")
+    if isinstance(started, (int, float)) and isinstance(finished, (int, float)) and finished >= started:
+        return float(finished) - float(started)
+    return None
+
+
+def _usage_field(entries: list[dict[str, Any]], key: str, unit: str) -> dict[str, Any]:
+    values = [e[key] for e in entries
+              if isinstance(e.get(key), (int, float)) and not isinstance(e.get(key), bool)]
+    if not values:
+        return {"value": None, "unit": unit, "status": "unavailable", "source": None}
+    return {"value": _clean_number(sum(values)), "unit": unit,
+            "status": "provider_reported", "source": "provider"}
+
+
+def _clean_number(value: float) -> int | float:
+    return int(value) if float(value).is_integer() else round(float(value), 6)
+
+
+def build_run_report(
+    *,
+    wall_seconds: float | None = None,
+    attempts: list[dict[str, Any]] | None = None,
+    active_processing_seconds: float | None = None,
+    user_wait_seconds: float | None = None,
+    queue_delay_seconds: float | None = None,
+    peak_concurrency: int | None = None,
+    retries: int = 0,
+    skipped_duplicates: int = 0,
+    gaps: list[Any] | None = None,
+    cache_reuse: dict[str, Any] | None = None,
+    role_models: list[dict[str, Any]] | None = None,
+    provider_usage: list[dict[str, Any]] | None = None,
+    root: str | Path | None = None,
+) -> dict[str, Any]:
+    """Build an honest run report: wall vs summed worker time, provider counters only (D16)."""
+    durations = [d for d in (_attempt_duration(a) for a in (attempts or [])) if d is not None]
+    summed_worker = _clean_number(sum(durations)) if durations else 0
+    active = (
+        _clean_number(float(active_processing_seconds)) if active_processing_seconds is not None
+        else summed_worker
+    )
+
+    entries = [e for e in (provider_usage or []) if isinstance(e, dict)]
+    # Subscription percentages and quota resets are never usage evidence (D16).
+    entries = [{k: v for k, v in e.items()
+                if not str(k).casefold().startswith(("subscription", "quota"))} for e in entries]
+    cost_units = {str(e.get("cost_unit")) for e in entries if e.get("cost") is not None and e.get("cost_unit")}
+    cost_field = _usage_field(entries, "cost", next(iter(cost_units)) if len(cost_units) == 1 else "unavailable")
+    if len(cost_units) > 1:
+        cost_field = {"value": None, "unit": "unavailable", "status": "unavailable", "source": None}
+    usage = {
+        "input_tokens": _usage_field(entries, "input_tokens", "tokens"),
+        "output_tokens": _usage_field(entries, "output_tokens", "tokens"),
+        "cached_tokens": _usage_field(entries, "cached_tokens", "tokens"),
+        "cost": cost_field,
+        "note": (
+            "Provider-reported counters only, with units; missing fields are unavailable "
+            "and never inferred from subscription percentages or quotas."
+        ),
+    }
+
+    roles: list[dict[str, Any]] = []
+    for raw in role_models or []:
+        if not isinstance(raw, dict):
+            continue
+        requested = raw.get("requested") if isinstance(raw.get("requested"), dict) else {}
+        effective = raw.get("effective") if isinstance(raw.get("effective"), dict) else {}
+        roles.append({
+            "role": raw.get("role"),
+            "requested": {k: requested.get(k) for k in ("provider", "model_id", "effort")},
+            "effective": {k: effective.get(k) for k in ("provider", "model_id", "effort")},
+            "effective_effort_status": "reported" if effective.get("effort") else "unavailable",
+            "effective_model_status": "reported" if effective.get("model_id") else "unavailable",
+        })
+
+    def _fmt(value: Any, suffix: str = "s") -> str:
+        return f"{value}{suffix}" if isinstance(value, (int, float)) else "unavailable"
+
+    summary_lines = [
+        "# Run summary",
+        "",
+        f"- Wall time: {_fmt(_clean_number(float(wall_seconds)) if wall_seconds is not None else None)}",
+        f"- Summed worker time: {_fmt(summed_worker)}",
+        f"- Active processing: {_fmt(active)}",
+        f"- User wait: {_fmt(_clean_number(float(user_wait_seconds)) if user_wait_seconds is not None else None)}",
+        f"- Queue delay: {_fmt(_clean_number(float(queue_delay_seconds)) if queue_delay_seconds is not None else None)}",
+        f"- Peak concurrency: {peak_concurrency if peak_concurrency is not None else 'unavailable'}",
+        f"- Retries: {retries}",
+        f"- Skipped duplicates: {skipped_duplicates}",
+        f"- Input tokens: {usage['input_tokens']['value'] if usage['input_tokens']['value'] is not None else 'unavailable'} ({usage['input_tokens']['unit']})",
+        f"- Output tokens: {usage['output_tokens']['value'] if usage['output_tokens']['value'] is not None else 'unavailable'} ({usage['output_tokens']['unit']})",
+        f"- Cached tokens: {usage['cached_tokens']['value'] if usage['cached_tokens']['value'] is not None else 'unavailable'} ({usage['cached_tokens']['unit']})",
+        f"- Cost: {usage['cost']['value'] if usage['cost']['value'] is not None else 'unavailable'} ({usage['cost']['unit']})",
+        "",
+        usage["note"],
+        "",
+    ]
+    summary_text = "\n".join(summary_lines)
+
+    report: dict[str, Any] = {
+        "schema_version": UPDATES_SCHEMA_VERSION,
+        "wall_time_s": _clean_number(float(wall_seconds)) if wall_seconds is not None else None,
+        "summed_worker_time_s": summed_worker,
+        "active_processing_s": active,
+        "user_wait_s": _clean_number(float(user_wait_seconds)) if user_wait_seconds is not None else None,
+        "queue_delay_s": _clean_number(float(queue_delay_seconds)) if queue_delay_seconds is not None else None,
+        "peak_concurrency": peak_concurrency,
+        "retries": retries,
+        "skipped_duplicates": skipped_duplicates,
+        "gaps": _handoff_list(gaps),
+        "cache_reuse": _scrub_value(cache_reuse) if isinstance(cache_reuse, dict) else cache_reuse,
+        "attempts": copy.deepcopy(attempts or []),
+        "roles": roles,
+        "usage": usage,
+        "summary_text": summary_text,
+        "recorded_at": _utc_now(),
+    }
+
+    if root is not None:
+        canonical = subject_state.resolve_subject_root(root)
+        state_dir = canonical / subject_state.STATE_DIR_NAME
+        state_dir.mkdir(parents=True, exist_ok=True)
+        subject_state.atomic_write_json(state_dir / "run-report.json", report)
+        subject_state.atomic_write_text(state_dir / "run-summary.md", summary_text)
+    return report
+
+
+def rescan_and_plan(root: str | Path, *, final_check_policy: str = "automatic") -> dict[str, Any]:
+    """Rescan sources, build the smallest-refresh plan against the prior inventory, and apply it."""
+    try:
+        from scripts import inventory as inventory_mod  # local to avoid cycle at import time
+    except ImportError:
+        import inventory as inventory_mod
+
+    canonical = subject_state.resolve_subject_root(root)
+    state_dir = canonical / subject_state.STATE_DIR_NAME
+    previous = _read_json(state_dir / "inventory.json") or {}
+    profile = _read_json(state_dir / "student-profile.json") or {}
+    completed = [str(x) for x in (profile.get("completed") or ()) if isinstance(x, str)]
+    current = inventory_mod.scan_inventory(canonical, write=True)
+    plan = build_update_plan(previous, current, completed_task_ids=completed)
+    return apply_update_plan(canonical, plan, final_check_policy=final_check_policy)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="command", required=True)
+    p = sub.add_parser("classify")
+    p.add_argument("--change", action="append", default=[])
+    p = sub.add_parser("plan")
+    p.add_argument("--root", default=None)
+    p.add_argument("--final-check-policy", default="automatic")
+    p = sub.add_parser("handoff")
+    p.add_argument("--root", default=None)
+    p.add_argument("--next-action", default=None)
+    p = sub.add_parser("register-render")
+    p.add_argument("--root", default=None)
+    p.add_argument("--id", required=True)
+    p.add_argument("--file", required=True)
+    p = sub.add_parser("cleanup-renders")
+    p.add_argument("--root", default=None)
+    p.add_argument("--retention", choices=["remove", "keep"], default="remove")
+    p.add_argument("--validated", action="store_true")
+    p = sub.add_parser("report")
+    p.add_argument("--root", default=None)
+    p.add_argument("--input", required=True, help="JSON file with build_run_report fields.")
+    p = sub.add_parser("disable-solutions")
+    p.add_argument("--root", default=None)
+    p = sub.add_parser("retire")
+    p.add_argument("--root", default=None)
+    p.add_argument("--artifact-id", default=None)
+    p.add_argument("--locator", default=None)
+    p.add_argument("--reason", default="")
+    args = parser.parse_args(argv)
+    if args.command == "classify":
+        print(json.dumps({"ok": True, **classify_update(args.change)}, ensure_ascii=False))
+        return 0
+    if args.command == "plan":
+        try:
+            result = rescan_and_plan(args.root or Path.cwd(), final_check_policy=args.final_check_policy)
+        except (OSError, KeyError, ValueError, TypeError) as exc:
+            print(json.dumps({"ok": False, "failure": str(exc)}, ensure_ascii=False))
+            return 1
+        print(json.dumps({"ok": True, **result}, ensure_ascii=False))
+        return 0
+    if args.command == "handoff":
+        try:
+            result = build_handoff(args.root or Path.cwd(), next_action=args.next_action)
+        except (OSError, KeyError, ValueError, TypeError) as exc:
+            print(json.dumps({"ok": False, "failure": str(exc)}, ensure_ascii=False))
+            return 1
+        print(json.dumps({"ok": True, "path": result["path"], "text": result["text"]}, ensure_ascii=False))
+        return 0
+    if args.command == "register-render":
+        try:
+            content = Path(args.file).read_bytes()
+            result = register_disposable_render(
+                args.root or Path.cwd(), render_id=args.id,
+                filename=Path(args.file).name, content=content,
+            )
+        except (OSError, KeyError, ValueError, TypeError) as exc:
+            print(json.dumps({"ok": False, "failure": str(exc)}, ensure_ascii=False))
+            return 1
+        print(json.dumps(result, ensure_ascii=False))
+        return 0
+    if args.command == "cleanup-renders":
+        try:
+            result = cleanup_disposable_renders(
+                args.root or Path.cwd(), retention=args.retention, validated=args.validated,
+            )
+        except (OSError, KeyError, ValueError, TypeError) as exc:
+            print(json.dumps({"ok": False, "failure": str(exc)}, ensure_ascii=False))
+            return 1
+        print(json.dumps(result, ensure_ascii=False))
+        return 0 if result.get("ok") else 1
+    if args.command == "report":
+        try:
+            payload = json.loads(Path(args.input).read_text(encoding="utf-8"))
+            if not isinstance(payload, dict):
+                raise ValueError("report input must be a JSON object")
+            result = build_run_report(root=args.root or Path.cwd(), **payload)
+        except (OSError, KeyError, ValueError, TypeError) as exc:
+            print(json.dumps({"ok": False, "failure": str(exc)}, ensure_ascii=False))
+            return 1
+        print(json.dumps({"ok": True, "summary_text": result["summary_text"]}, ensure_ascii=False))
+        return 0
+    if args.command in {"disable-solutions", "retire"}:
+        try:
+            if args.command == "disable-solutions":
+                result = disable_solutions(args.root or Path.cwd())
+            else:
+                result = retire_owned_artifact(
+                    args.root or Path.cwd(), artifact_id=args.artifact_id,
+                    locator=args.locator, reason=args.reason,
+                )
+        except (OSError, KeyError, ValueError, TypeError) as exc:
+            print(json.dumps({"ok": False, "failure": str(exc)}, ensure_ascii=False))
+            return 1
+        print(json.dumps(result, ensure_ascii=False))
+        return 0 if result.get("ok") else 1
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

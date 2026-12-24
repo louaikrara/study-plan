@@ -49,6 +49,27 @@ Example tasks.json. Use stable IDs that never change meaning. Labels can be loca
 - Use held only for scheduled unseen questions. For mocks and corrections give one reference per question, including qid. Use self_test only for original items with no source. A held ID first appears in a mock reference, then only in correction or retry. Do not leak its content through reading ranges, answer keys, aliases, adjacent photos, draft summaries or the plan. Check these semantically.
 - inventory.py reports missing page counts if pdfinfo is absent. Verify those and authorized locked documents with a reader before supplying status indexed and pages in inventory.json. Never invent coverage. Keep original filenames intact (including literal brackets and Unicode): Markdown links use `(` and `)` display labels with `%5B`/`%5D` percent-encoded targets, and plain-text mobile output keeps intact brackets without creating alias files.
 
+## Incremental updates, retirement, renders, handoff, and run reports
+
+`scripts/updates.py` is the deterministic helper for `$study-plan update` (D15, D16). Run it with `--root <subject>` from anywhere valid.
+
+```sh
+python3 "$S/scripts/updates.py" classify --change scope --change layout_refresh
+python3 "$S/scripts/updates.py" plan --root .
+python3 "$S/scripts/updates.py" disable-solutions --root .
+python3 "$S/scripts/updates.py" handoff --root . --next-action "Attempt T02."
+python3 "$S/scripts/updates.py" register-render --root . --id page-001 --file page-001.png
+python3 "$S/scripts/updates.py" cleanup-renders --root . --validated
+python3 "$S/scripts/updates.py" report --root . --input run-report-input.json
+```
+
+- **Classification first.** Scope, priority order, held set, answer content, core membership, instructional method, core task duration, a deadline reduction that drops a core task, generating/editing solutions, and added/changed/removed sources are **material**: only affected approvals reopen, and a fresh matching planner, independent reviewer, and the selected final-check policy are required. Checkbox sync, unchanged-content renames, unchanged-duration feasible window moves, layout-only refreshes, and disabling/retiring `STUDY_SOLUTIONS.md` with its `answer_refs` are **lightweight**: deterministic and affected semantic checks only, no new draft. A lightweight change that alters coverage, exposure, feasibility, or an academic claim escalates to material. The classification and reason are recorded in `.exam-prep/update-plan.json` before the cheaper path is taken.
+- **Smallest refresh.** `plan` rescans sources and refreshes only dependent spans: identical reruns validate with no new agent work, unchanged-content renames relink task references while keeping the source ID, added/changed sources list only their spans for extraction, and removed sources retire their claims. Adding the first past paper to a course-only subject transitions the evidence regime (for example `course_only` to `single_paper`/`mixed`) while preserving the course map and completed tasks byte-for-byte.
+- **Retirement.** Disabling answers retires the manifest-owned `STUDY_SOLUTIONS.md` in the same transition: the previous copy is archived privately under `.exam-prep/archive/`, the student-facing file is removed, the artifact registry marks it retired, and `answer_refs` pointing at it are stripped (marking-guide refs on correction/retry tasks stay). Files the registry does not own are never deleted.
+- **Handoff.** `handoff` atomically writes a compact `.exam-prep/HANDOFF.md` (subject, remaining time, approved settings, next action, gaps, active jobs, pending decisions, priorities, verified correction issues, weaknesses, exposure state by canonical ID, changes, lookup references). It never dumps raw worker reports and drops credentials, tokens, and private reasoning; long lists are truncated with a count.
+- **Disposable renders.** Temporary renders register under `.exam-prep/renders/` (manifest-owned only, separate from durable evidence, restrictive permissions). Post-validation cleanup with the default `remove` retention deletes only manifest-listed copies inside that directory, leaving unrelated user files untouched; `keep` retains them for debugging. The on-disk manifest makes cleanup resumable after an interruption.
+- **Run reports.** `report` writes `.exam-prep/run-report.json` plus a concise `.exam-prep/run-summary.md` distinguishing wall time from summed worker time, active processing from user wait and queue delay, with peak concurrency, retries, skipped duplicates, gaps, cache reuse, and requested vs. effective models/efforts (unknowns labeled unavailable). Token and cost counters appear only when the provider actually reported them, with units; missing fields stay unavailable and are never inferred from subscription percentages or quotas.
+
 ## Validation sequence
 
 Run in the subject directory (or pass `--root <dir>`).
