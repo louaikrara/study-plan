@@ -751,11 +751,18 @@ def register_disposable_render(
     canonical = subject_state.resolve_subject_root(root)
     if not isinstance(render_id, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", render_id or ""):
         raise ValueError(f"Invalid render_id: {render_id!r}")
-    safe_name = Path(filename).name
-    if not safe_name or safe_name in {".", ".."}:
+    if (
+        not isinstance(filename, str)
+        or not filename
+        or "/" in filename
+        or "\\" in filename
+        or re.match(r"^[A-Za-z]:", filename)
+    ):
+        raise ValueError(f"Invalid render filename: {filename!r}")
+    locator = f"{RENDERS_DIR_REL}/{render_id}/{filename}"
+    if _parse_safe_render_locator(locator) is None:
         raise ValueError(f"Invalid render filename: {filename!r}")
     data = content.encode("utf-8") if isinstance(content, str) else bytes(content)
-    locator = f"{RENDERS_DIR_REL}/{render_id}/{safe_name}"
     symlink_part = _find_symlink_component(canonical, RENDERS_MANIFEST_REL) or _find_symlink_component(canonical, locator)
     if symlink_part is not None:
         return {
@@ -768,7 +775,7 @@ def register_disposable_render(
     old_locator = old_entry.get("locator") if isinstance(old_entry, dict) else None
     render_dir = _renders_dir(canonical) / render_id
     render_dir.mkdir(parents=True, exist_ok=True)
-    target = render_dir / safe_name
+    target = render_dir / filename
     flags = (
         os.O_WRONLY | os.O_CREAT | os.O_TRUNC
         | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)

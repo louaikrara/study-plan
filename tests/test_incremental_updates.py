@@ -978,6 +978,129 @@ class TestDisposableRendersE04(unittest.TestCase):
             self.assertEqual(payload["code"], "unsafe_symlink")
             self.assertEqual(outside_file.read_bytes(), b"original-outside")
 
+    def test_e04_register_rejects_reserved_backslash_and_invalid_filenames_without_writes(self) -> None:
+        from scripts import updates
+
+        invalid_names = [
+            "manifest.json",
+            "manifest.json ",
+            "page-001.png ",
+            "page-001.png\n",
+            "",
+            "   ",
+            ".",
+            "..",
+            "a\x00b.png",
+            r"a\b.png",
+            r"..\evil.png",
+            r"C:\tmp\page-001.png",
+            "C:page-001.png",
+            "sub/page-001.png",
+            "sub/manifest.json",
+            "/tmp/page-001.png",
+            "../evil.png",
+            "page-001.png/",
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            # Fresh subject: no .exam-prep/renders directory or manifest created on rejection.
+            fresh = base / "fresh"
+            fresh.mkdir()
+            for bad in invalid_names:
+                with self.subTest(phase="fresh", filename=bad):
+                    with self.assertRaises(ValueError):
+                        updates.register_disposable_render(
+                            fresh, render_id="page-001", filename=bad, content=b"bad",
+                        )
+                    self.assertFalse((fresh / ".exam-prep").exists())
+
+            # Existing render + manifest: invalid re-registration leaves both untouched.
+            existing = base / "existing"
+            existing.mkdir()
+            self._renders_subject(existing)
+            good = updates.register_disposable_render(
+                existing, render_id="page-001", filename="page-001.png", content=b"keep-me",
+            )
+            self.assertTrue(good["ok"], good)
+            manifest_path = existing / ".exam-prep" / "renders" / "manifest.json"
+            manifest_before = manifest_path.read_bytes()
+            good_path = existing / good["locator"]
+            for bad in invalid_names:
+                with self.subTest(phase="reregister", filename=bad):
+                    with self.assertRaises(ValueError):
+                        updates.register_disposable_render(
+                            existing, render_id="page-001", filename=bad, content=b"overwrite",
+                        )
+                    self.assertEqual(good_path.read_bytes(), b"keep-me")
+                    self.assertEqual(manifest_path.read_bytes(), manifest_before)
+
+    def test_e04_register_preserves_valid_filenames_and_cli_rejects_bad_filenames(self) -> None:
+        import os
+        import subprocess
+        from scripts import updates
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            root = base / "subj"
+            root.mkdir()
+            self._renders_subject(root)
+
+            # Valid filenames (including Unicode, brackets, spaces, dots) register and clean up.
+            valid_cases = [
+                ("u1", "examen-été [1].png"),
+                ("u2", "page 1.png"),
+                ("u3", "a.b.c.png"),
+                ("u4", ".hidden.png"),
+            ]
+            for rid, fname in valid_cases:
+                with self.subTest(valid_filename=fname):
+                    reg = updates.register_disposable_render(
+                        root, render_id=rid, filename=fname, content=b"ok",
+                    )
+                    self.assertTrue(reg["ok"], reg)
+                    self.assertEqual(reg["locator"], f".exam-prep/renders/{rid}/{fname}")
+                    self.assertTrue((root / reg["locator"]).is_file())
+            cleaned = updates.cleanup_disposable_renders(root, retention="remove", validated=True)
+            self.assertTrue(cleaned["ok"], cleaned)
+            self.assertEqual(sorted(cleaned["removed"]), [rid for rid, _ in valid_cases])
+            self.assertEqual(cleaned["skipped"], [])
+
+            # CLI accepts a path to a valid basename and rejects reserved/backslash basenames.
+            src_dir = base / "src"
+            src_dir.mkdir()
+            valid_src = src_dir / "page-001.png"
+            valid_src.write_bytes(b"cli-ok")
+            ok_proc = subprocess.run(
+                [sys.executable, str(ROOT / "scripts" / "updates.py"),
+                 "register-render", "--root", str(root),
+                 "--id", "cli-ok", "--file", str(valid_src)],
+                capture_output=True, text=True, encoding="utf-8", check=False,
+            )
+            self.assertEqual(ok_proc.returncode, 0, ok_proc.stdout + ok_proc.stderr)
+            ok_payload = json.loads(ok_proc.stdout)
+            self.assertTrue(ok_payload["ok"], ok_payload)
+            self.assertEqual(ok_payload["locator"], ".exam-prep/renders/cli-ok/page-001.png")
+
+            cli_fresh = base / "cli-fresh"
+            cli_fresh.mkdir()
+            bad_cli_names = ["manifest.json"]
+            if os.name != "nt":
+                bad_cli_names.append(r"a\b.png")
+            for bad_name in bad_cli_names:
+                with self.subTest(cli_bad=bad_name):
+                    bad_src = src_dir / bad_name
+                    bad_src.write_bytes(b"cli-bad")
+                    proc = subprocess.run(
+                        [sys.executable, str(ROOT / "scripts" / "updates.py"),
+                         "register-render", "--root", str(cli_fresh),
+                         "--id", "cli-bad", "--file", str(bad_src)],
+                        capture_output=True, text=True, encoding="utf-8", check=False,
+                    )
+                    self.assertNotEqual(proc.returncode, 0, proc.stdout)
+                    payload = json.loads(proc.stdout)
+                    self.assertFalse(payload["ok"], payload)
+                    self.assertFalse((cli_fresh / ".exam-prep").exists())
+
 
 class TestRunReport(unittest.TestCase):
     def test_report_distinguishes_wall_from_worker_time_and_labels_missing_usage(self) -> None:
