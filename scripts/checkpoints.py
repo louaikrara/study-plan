@@ -431,18 +431,56 @@ def register_attempt(
     return copy.deepcopy(record)
 
 
+def _contiguous_page_runs(pages: list[int]) -> list[tuple[int, int]]:
+    """Collapse sorted unique page integers into contiguous [lo, hi] runs."""
+    if not pages:
+        return []
+    runs: list[tuple[int, int]] = []
+    start = prev = pages[0]
+    for p in pages[1:]:
+        if p == prev + 1:
+            prev = p
+        else:
+            runs.append((start, prev))
+            start = prev = p
+    runs.append((start, prev))
+    return runs
+
+
 def _compute_uncovered_spans(
     assigned_spans: list[dict[str, Any]],
     span_dispositions: dict[str, dict[str, Any]],
 ) -> list[dict[str, Any]]:
-    """Return assigned span entries lacking an explicit disposition on every unit."""
+    """Return uncovered span slices lacking an explicit disposition, prorating units."""
     uncovered: list[dict[str, Any]] = []
     for sp in assigned_spans:
         units = _unit_keys_for_span(sp)
         if not units:
             continue
         missing = [u for u in units if u not in span_dispositions]
-        if missing:
+        if not missing:
+            continue
+        src = (sp.get("source") or sp.get("source_id") or sp.get("locator") or "").strip()
+        pages = sp.get("pages")
+        if (
+            src
+            and isinstance(pages, list)
+            and len(pages) == 2
+            and len(missing) < len(units)
+        ):
+            lo, hi = int(pages[0]), int(pages[1])
+            total_pages = hi - lo + 1
+            missing_set = set(missing)
+            missing_pages = [p for p in range(lo, hi + 1) if f"{src}#p{p}" in missing_set]
+            orig_units = float(sp.get("units", 0.0)) if sp.get("units") is not None else None
+            for sub_lo, sub_hi in _contiguous_page_runs(missing_pages):
+                sub = copy.deepcopy(sp)
+                sub["pages"] = [sub_lo, sub_hi]
+                if orig_units is not None:
+                    sub["units"] = round(orig_units * (sub_hi - sub_lo + 1) / total_pages, 6)
+                sub["missing_units"] = [f"{src}#p{p}" for p in range(sub_lo, sub_hi + 1)]
+                uncovered.append(sub)
+        else:
             uncovered.append({**copy.deepcopy(sp), "missing_units": missing})
     return uncovered
 
@@ -1046,7 +1084,12 @@ def handle_timeout_or_stall(
 
     if queue is not None and attempt_id in queue.attempts and queue.attempts[attempt_id].get("outcome") is None:
         queue.on_terminal_event(attempt_id, outcome="timed_out", now=now, requester_role=owner_role)
-        if not replacements:
+        if replacements:
+            queue.batches[batch_id]["status"] = "exhausted"
+            queue.batches[batch_id]["superseded_by"] = [r["batch_id"] for r in replacements]
+            queue.batches[batch_id]["gaps"] = copy.deepcopy(gaps)
+            queue.save()
+        else:
             queue.batches[batch_id]["status"] = "exhausted"
             queue.batches[batch_id]["gaps"] = copy.deepcopy(gaps)
             queue.save()
