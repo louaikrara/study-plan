@@ -350,6 +350,68 @@ class TestSolutionRetirementD22(unittest.TestCase):
             tasks = json.loads((root / ".exam-prep" / "tasks.json").read_text(encoding="utf-8"))
             self.assertEqual(len(tasks["tasks"][0]["answer_refs"]), 1)
 
+    def test_d22_refuses_retirement_of_symlinked_targets_without_side_effects(self) -> None:
+        import os
+        from scripts import subject_state, updates
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            outside = base / "outside.md"
+            outside.write_text("student secret\n", encoding="utf-8")
+
+            # Valid symlink at STUDY_SOLUTIONS.md
+            root = base / "subj-valid"
+            root.mkdir()
+            self._solutions_subject(root, owned=True)
+            sol = root / "STUDY_SOLUTIONS.md"
+            sol.unlink()
+            os.symlink(outside, sol)
+            res = updates.disable_solutions(root)
+            self.assertFalse(res["ok"], res)
+            self.assertEqual(res["code"], "unsafe_symlink")
+            self.assertTrue(sol.is_symlink())
+            self.assertEqual(outside.read_text(encoding="utf-8"), "student secret\n")
+            self.assertFalse((root / ".exam-prep" / "archive").exists())
+            self.assertEqual(subject_state.ArtifactRegistry(root).get("A-SOL")["status"], "active")
+            tasks = json.loads((root / ".exam-prep" / "tasks.json").read_text(encoding="utf-8"))
+            self.assertEqual(len(tasks["tasks"][0]["answer_refs"]), 1)
+
+            # Broken symlink at STUDY_SOLUTIONS.md
+            broken_root = base / "subj-broken"
+            broken_root.mkdir()
+            self._solutions_subject(broken_root, owned=True)
+            broken_sol = broken_root / "STUDY_SOLUTIONS.md"
+            broken_sol.unlink()
+            os.symlink(base / "does-not-exist.md", broken_sol)
+            res_broken = updates.disable_solutions(broken_root)
+            self.assertFalse(res_broken["ok"], res_broken)
+            self.assertEqual(res_broken["code"], "unsafe_symlink")
+            self.assertTrue(broken_sol.is_symlink())
+            self.assertEqual(subject_state.ArtifactRegistry(broken_root).get("A-SOL")["status"], "active")
+            tasks_broken = json.loads((broken_root / ".exam-prep" / "tasks.json").read_text(encoding="utf-8"))
+            self.assertEqual(len(tasks_broken["tasks"][0]["answer_refs"]), 1)
+
+            # Symlinked parent directory for an owned artifact
+            dir_root = base / "subj-parent"
+            dir_root.mkdir()
+            _write_subject(dir_root)
+            outside_dir = base / "outside-dir"
+            outside_dir.mkdir()
+            outside_target = outside_dir / "STUDY_SOLUTIONS.md"
+            outside_target.write_text("do not touch\n", encoding="utf-8")
+            os.symlink(outside_dir, dir_root / "linked")
+            subject_state.ArtifactRegistry(dir_root).register(
+                artifact_id="A-LINKED", kind="STUDY_SOLUTIONS.md", revision=1,
+                locator="linked/STUDY_SOLUTIONS.md", exposure_rule="post_attempt",
+            )
+            res_parent = updates.retire_owned_artifact(dir_root, artifact_id="A-LINKED", reason="test")
+            self.assertFalse(res_parent["ok"], res_parent)
+            self.assertEqual(res_parent["code"], "unsafe_symlink")
+            self.assertTrue((dir_root / "linked").is_symlink())
+            self.assertEqual(outside_target.read_text(encoding="utf-8"), "do not touch\n")
+            self.assertFalse((dir_root / ".exam-prep" / "archive").exists())
+            self.assertEqual(subject_state.ArtifactRegistry(dir_root).get("A-LINKED")["status"], "active")
+
     def test_d22_mock_answer_refs_entry_is_rejected(self) -> None:
         from scripts import mock_isolation
 
@@ -455,6 +517,48 @@ class TestDisposableRendersE04(unittest.TestCase):
             self.assertTrue((renders / "unrelated-user-file.txt").is_file())
             self.assertEqual((root / "my-notes.txt").read_text(encoding="utf-8"), "student notes\n")
 
+    def test_e04_reregistering_render_id_with_new_filename_does_not_orphan_old_file(self) -> None:
+        from scripts import updates
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "subj"
+            root.mkdir()
+            self._renders_subject(root)
+            first = updates.register_disposable_render(
+                root, render_id="page-001", filename="page-old.png", content=b"old-pixels",
+            )
+            old_path = root / first["locator"]
+            self.assertTrue(old_path.is_file())
+            second = updates.register_disposable_render(
+                root, render_id="page-001", filename="page-new.png", content=b"new-pixels",
+            )
+            self.assertTrue(second["ok"], second)
+            self.assertFalse(old_path.exists())
+            self.assertEqual((root / second["locator"]).read_bytes(), b"new-pixels")
+            manifest = json.loads(
+                (root / ".exam-prep" / "renders" / "manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(manifest["renders"]["page-001"]["locator"], second["locator"])
+
+    def test_e04_repeat_cleanup_does_not_report_already_cleaned_as_retained(self) -> None:
+        from scripts import updates
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "subj"
+            root.mkdir()
+            self._renders_subject(root)
+            updates.register_disposable_render(
+                root, render_id="page-001", filename="page-001.png", content=b"pixels",
+            )
+            first = updates.cleanup_disposable_renders(root, retention="remove", validated=True)
+            self.assertTrue(first["ok"], first)
+            self.assertEqual(first["removed"], ["page-001"])
+            self.assertEqual(first["retained"], [])
+            second = updates.cleanup_disposable_renders(root, retention="remove", validated=True)
+            self.assertTrue(second["ok"], second)
+            self.assertEqual(second["removed"], [])
+            self.assertEqual(second["retained"], [])
+            self.assertEqual(second["already_cleaned"], ["page-001"])
+
     def test_e04_keep_retention_preserves_renders_for_debugging(self) -> None:
         from scripts import updates
 
@@ -554,6 +658,29 @@ class TestRunReport(unittest.TestCase):
         self.assertEqual(report["usage"]["input_tokens"]["status"], "provider_reported")
         self.assertEqual(report["usage"]["cost"]["value"], 0.42)
         self.assertEqual(report["usage"]["cost"]["unit"], "USD")
+
+    def test_report_distinguishes_absent_timing_from_measured_zero(self) -> None:
+        from scripts import updates
+
+        empty = updates.build_run_report(wall_seconds=10, attempts=[])
+        self.assertIsNone(empty["summed_worker_time_s"])
+        self.assertIsNone(empty["active_processing_s"])
+        self.assertIn("- Summed worker time: unavailable", empty["summary_text"])
+        self.assertIn("- Active processing: unavailable", empty["summary_text"])
+
+        untimed = updates.build_run_report(
+            attempts=[{"attempt_id": "a1", "status": "completed"}],
+        )
+        self.assertIsNone(untimed["summed_worker_time_s"])
+        self.assertIsNone(untimed["active_processing_s"])
+
+        zero = updates.build_run_report(
+            attempts=[{"attempt_id": "a1", "duration_s": 0, "status": "completed"}],
+        )
+        self.assertEqual(zero["summed_worker_time_s"], 0)
+        self.assertEqual(zero["active_processing_s"], 0)
+        self.assertIn("- Summed worker time: 0s", zero["summary_text"])
+        self.assertIn("- Active processing: 0s", zero["summary_text"])
 
     def test_e04_host_run_report_from_simulated_host_events(self) -> None:
         from scripts import updates
