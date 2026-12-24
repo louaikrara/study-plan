@@ -267,17 +267,23 @@ class TestBaselineAndRollingComparison(unittest.TestCase):
         self.assertEqual(gt["categories"]["hidden_mocks"]["matched"], 1)
         self.assertEqual(gt["categories"]["hidden_mocks"]["missed"], 0)
 
-        # Family details report actual numerators, denominators, and indeterminates from synthesis.
+        # Family details report actual numerators, denominators, and exact indeterminate ID sets from synthesis.
         fam_details = gt["family_details"]
         self.assertEqual(fam_details["FAM_QUEUE_SORT"]["numerator"], 3)
         self.assertEqual(fam_details["FAM_QUEUE_SORT"]["readable_denominator"], 5)
         self.assertEqual(fam_details["FAM_QUEUE_SORT"]["indeterminate_count"], 2)
+        self.assertEqual(fam_details["FAM_QUEUE_SORT"]["indeterminate_sittings"], ["A_UNC_A", "A_UNREAD"])
+        self.assertTrue(fam_details["FAM_QUEUE_SORT"]["indeterminate_ids_exact_match"])
         self.assertEqual(fam_details["FAM_BFS_TRACE"]["numerator"], 3)
         self.assertEqual(fam_details["FAM_BFS_TRACE"]["readable_denominator"], 5)
         self.assertEqual(fam_details["FAM_BFS_TRACE"]["indeterminate_count"], 2)
+        self.assertEqual(fam_details["FAM_BFS_TRACE"]["indeterminate_sittings"], ["A_UNC_A", "A_UNREAD"])
+        self.assertTrue(fam_details["FAM_BFS_TRACE"]["indeterminate_ids_exact_match"])
         self.assertEqual(fam_details["FAM_BFS_PROOF"]["numerator"], 2)
         self.assertEqual(fam_details["FAM_BFS_PROOF"]["readable_denominator"], 5)
         self.assertEqual(fam_details["FAM_BFS_PROOF"]["indeterminate_count"], 2)
+        self.assertEqual(fam_details["FAM_BFS_PROOF"]["indeterminate_sittings"], ["A_UNC_A", "A_UNREAD"])
+        self.assertTrue(fam_details["FAM_BFS_PROOF"]["indeterminate_ids_exact_match"])
 
         # Planted math/logic errors detected, instructor convention preserved, shared marks NOT doubled.
         self.assertEqual(gt["detected_planted_errors"]["math_errors_detected"], 1)
@@ -376,6 +382,46 @@ class TestBaselineAndRollingComparison(unittest.TestCase):
             break
         res_fam = bh.run_quality_suite(manifest, truth, stage1_returns=mut_fam)
         self.assertGreaterEqual(res_fam["ground_truth_evaluation"]["categories"]["exercise_families"]["missed"], 1)
+
+    def test_same_count_wrong_indeterminate_id_fails_family_match(self) -> None:
+        import copy
+        from tools import benchmark_harness as bh
+
+        manifest, truth = bh.load_fixture()
+        obs = bh._run_v120_rolling_once(manifest["items"], phase="cold", seed=42, concurrency_cap=5, mode="standard")
+        s1_returns = obs["stage1_returns"]
+
+        # Same count (2) but wrong expected indeterminate ID (A_UNC_B instead of canonical A_UNC_A).
+        mut_truth = copy.deepcopy(truth)
+        for fam in mut_truth["exercise_families"]:
+            if fam["family_id"] == "FAM_BFS_TRACE":
+                fam["indeterminate_assessments"] = ["A_UNREAD", "A_UNC_B"]
+        res_truth = bh.run_quality_suite(manifest, mut_truth, stage1_returns=s1_returns)
+        fam_gt = res_truth["ground_truth_evaluation"]["family_details"]["FAM_BFS_TRACE"]
+        self.assertEqual(fam_gt["indeterminate_count"], 2)
+        self.assertEqual(fam_gt["indeterminate_sittings"], ["A_UNC_A", "A_UNREAD"])
+        self.assertFalse(fam_gt["indeterminate_ids_exact_match"])
+        self.assertFalse(fam_gt["matched"])
+        self.assertEqual(res_truth["ground_truth_evaluation"]["categories"]["exercise_families"]["matched"], 2)
+        self.assertEqual(res_truth["ground_truth_evaluation"]["categories"]["exercise_families"]["missed"], 1)
+
+        # Same count (2) but wrong observed canonical ID from worker output.
+        mut_s1 = copy.deepcopy(s1_returns)
+        for ret in mut_s1:
+            for a in ret.get("assessments", []):
+                if a.get("assessment_id") == "A_UNC_A":
+                    a["assessment_id"] = "A_WRONG_UNC"
+            for ex in ret.get("exercises", []):
+                if ex.get("assessment_id") == "A_UNC_A":
+                    ex["assessment_id"] = "A_WRONG_UNC"
+        res_obs = bh.run_quality_suite(manifest, truth, stage1_returns=mut_s1)
+        fam_obs = res_obs["ground_truth_evaluation"]["family_details"]["FAM_BFS_TRACE"]
+        self.assertEqual(fam_obs["indeterminate_count"], 2)
+        self.assertEqual(fam_obs["indeterminate_sittings"], ["A_UNREAD", "A_WRONG_UNC"])
+        self.assertFalse(fam_obs["indeterminate_ids_exact_match"])
+        self.assertFalse(fam_obs["matched"])
+        self.assertEqual(res_obs["ground_truth_evaluation"]["categories"]["exercise_families"]["matched"], 0)
+        self.assertEqual(res_obs["ground_truth_evaluation"]["categories"]["exercise_families"]["missed"], 3)
 
     def test_cli_reproducible_json_and_markdown_output(self) -> None:
         import subprocess

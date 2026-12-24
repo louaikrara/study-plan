@@ -1597,11 +1597,13 @@ def run_quality_suite(
                     aid_to_local[sid] = local_id
         norm_indet = sorted(aid_to_local.get(s, s) for s in indet_sits)
         exp_indet = sorted(fam["indeterminate_assessments"])
+        indet_ids_exact = norm_indet == exp_indet
         matched = (
             lbl_ok
             and num == int(fam["expected_numerator"])
             and den == int(fam["expected_readable_denominator"])
             and indet_cnt == len(exp_indet)
+            and indet_ids_exact
         )
         if matched:
             families_matched += 1
@@ -1615,7 +1617,7 @@ def run_quality_suite(
             "expected_numerator": fam["expected_numerator"],
             "expected_readable_denominator": fam["expected_readable_denominator"],
             "expected_indeterminate_sittings": exp_indet,
-            "indeterminate_ids_exact_match": norm_indet == exp_indet,
+            "indeterminate_ids_exact_match": indet_ids_exact,
         }
     families_missed = len(truth["exercise_families"]) - families_matched
 
