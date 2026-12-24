@@ -1,0 +1,627 @@
+"""Tests for incremental updates, retirement, handoff, renders, and run reporting (E02, E04, E16, D22)."""
+from __future__ import annotations
+
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+
+def _write_subject(root: Path) -> Path:
+    state = root / ".exam-prep"
+    state.mkdir(parents=True, exist_ok=True)
+    (root / "course-lecture.md").write_text("# Lecture\nMatrices.\n", encoding="utf-8")
+    (state / "course-map.json").write_text(
+        json.dumps({"topics": [{"id": "TOP01", "title": "Matrices"}], "schema_version": "1.2.0"}) + "\n",
+        encoding="utf-8",
+    )
+    (state / "student-profile.json").write_text(
+        json.dumps({
+            "subject": "Linear Algebra",
+            "topics": ["TOP01"],
+            "excluded": [],
+            "held": [],
+            "completed": ["T01"],
+            "answer_visibility": "hints",
+            "days": {"D1": 120},
+        }) + "\n",
+        encoding="utf-8",
+    )
+    (state / "tasks.json").write_text(
+        json.dumps({
+            "title": "Linear Algebra",
+            "revision": 1,
+            "tasks": [{
+                "id": "T01", "day": "D1", "min": 25, "kind": "learn", "topics": ["TOP01"],
+                "needs": [], "action": "Learn matrices.", "checked": True,
+                "refs": [{"file": "course-lecture.md", "part": "Lecture", "qid": "lec-q1"}],
+                "done": "Can multiply.", "stuck": "Re-read example.",
+            }],
+        }) + "\n",
+        encoding="utf-8",
+    )
+    return state
+
+
+def _scan(root: Path) -> dict:
+    from scripts import inventory
+    return inventory.scan_inventory(root, write=True)
+
+
+class TestClassifyUpdate(unittest.TestCase):
+    def test_material_change_kinds_require_fresh_draft_review_and_final_check(self) -> None:
+        from scripts import updates
+
+        for kind in (
+            "scope", "priority_order", "held_set", "answer_content", "core_membership",
+            "instructional_method", "core_task_duration", "deadline_reduction_dropping_core",
+            "generate_solutions", "edit_solutions", "source_added", "source_changed",
+            "source_removed", "first_past_paper",
+        ):
+            res = updates.classify_update([kind])
+            self.assertEqual(res["classification"], "material", kind)
+            self.assertTrue(res["requires_new_draft"], kind)
+            self.assertTrue(res["requires_independent_reviewer"], kind)
+            self.assertTrue(res["requires_final_check_policy"], kind)
+            self.assertTrue(res["reasons"], kind)
+
+    def test_lightweight_change_kinds_skip_new_draft(self) -> None:
+        from scripts import updates
+
+        for kind in (
+            "checkbox_sync", "rename", "window_move", "layout_refresh", "disable_solutions",
+            "progress_only", "formatting_only",
+        ):
+            res = updates.classify_update([kind])
+            self.assertEqual(res["classification"], "lightweight", kind)
+            self.assertFalse(res["requires_new_draft"], kind)
+            self.assertFalse(res["requires_independent_reviewer"], kind)
+
+    def test_no_changes_is_no_change_and_material_escalation_beats_lightweight(self) -> None:
+        from scripts import updates
+
+        self.assertEqual(updates.classify_update([])["classification"], "no_change")
+        # A lightweight move that alters coverage escalates to material (D15).
+        res = updates.classify_update(["window_move"], effects={"coverage_changed": True})
+        self.assertEqual(res["classification"], "material")
+        self.assertIn("coverage", " ".join(res["reasons"]))
+        mixed = updates.classify_update(["layout_refresh", "scope"])
+        self.assertEqual(mixed["classification"], "material")
+
+
+class TestIncrementalPlanE02(unittest.TestCase):
+    def test_identical_rerun_validates_without_new_agent_work(self) -> None:
+        from scripts import updates
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "subj"
+            root.mkdir()
+            _write_subject(root)
+            first = _scan(root)
+            second = _scan(root)
+            self.assertTrue(second["unchanged"])
+            plan = updates.build_update_plan(first, second)
+            self.assertEqual(plan["classification"], "no_change")
+            self.assertEqual(plan["required_roles"], [])
+            self.assertEqual(plan["sources_to_extract"], [])
+            applied = updates.apply_update_plan(root, plan)
+            self.assertEqual(applied["status"], "validated_no_new_agent_work")
+
+    def test_rename_reuses_source_identity_without_reextraction_and_relinks_tasks(self) -> None:
+        from scripts import updates
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "subj"
+            root.mkdir()
+            _write_subject(root)
+            first = _scan(root)
+            sid = first["files"]["course-lecture.md"]["source_id"]
+            (root / "course-lecture.md").rename(root / "lecture-renamed.md")
+            second = _scan(root)
+            self.assertEqual(second["delta"]["renamed"][0]["source_id"], sid)
+            plan = updates.build_update_plan(first, second)
+            self.assertEqual(plan["classification"], "lightweight")
+            self.assertEqual(plan["sources_to_extract"], [])
+            self.assertEqual(plan["required_roles"], [])
+            self.assertEqual(plan["relinks"][0]["source_id"], sid)
+            applied = updates.apply_update_plan(root, plan)
+            self.assertEqual(applied["relinked_tasks"], ["T01"])
+            tasks = json.loads((root / ".exam-prep" / "tasks.json").read_text(encoding="utf-8"))
+            self.assertEqual(tasks["tasks"][0]["refs"][0]["file"], "lecture-renamed.md")
+            self.assertTrue(tasks["tasks"][0]["checked"])
+
+    def test_added_changed_removed_refresh_only_dependent_spans_and_retire_stale_claims(self) -> None:
+        from scripts import updates
+
+        files_prev = {
+            "a.md": {"source_id": "S001", "sha256": "a" * 64, "spans": [{"kind": "line", "start": 1, "end": 2}], "role": "course", "status": "indexed"},
+            "b.md": {"source_id": "S002", "sha256": "b" * 64, "spans": [{"kind": "line", "start": 1, "end": 2}], "role": "course", "status": "indexed"},
+            "c.md": {"source_id": "S003", "sha256": "c" * 64, "spans": [{"kind": "line", "start": 1, "end": 2}], "role": "exam", "status": "indexed"},
+        }
+        files_curr = {
+            "a.md": {"source_id": "S001", "sha256": "a" * 64, "spans": [{"kind": "line", "start": 1, "end": 2}], "role": "course", "status": "indexed"},
+            "b.md": {"source_id": "S002", "sha256": "d" * 64, "spans": [{"kind": "line", "start": 1, "end": 5}], "role": "course", "status": "indexed"},
+            "d.md": {"source_id": "S004", "sha256": "e" * 64, "spans": [{"kind": "line", "start": 1, "end": 3}], "role": "correction", "status": "indexed"},
+        }
+        delta = {"added": ["d.md"], "removed": ["c.md"], "changed": ["b.md"], "renamed": []}
+        plan = updates.build_update_plan(
+            {"files": files_prev}, {"files": files_curr}, delta=delta,
+        )
+        self.assertEqual(plan["classification"], "material")
+        self.assertEqual({s["locator"] for s in plan["sources_to_extract"]}, {"b.md", "d.md"})
+        self.assertEqual(plan["retire_claims_for"], ["c.md"])
+        self.assertIn("S003", plan["retired_source_ids"])
+
+    def test_e02_first_past_paper_transitions_preserving_course_map_and_completed(self) -> None:
+        from scripts import curriculum, updates
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "subj"
+            root.mkdir()
+            state = _write_subject(root)
+            course_map_bytes = (state / "course-map.json").read_bytes()
+            first = _scan(root)
+            prev_regime = curriculum.classify_evidence_regime(first)
+            self.assertTrue(prev_regime["is_no_exam"])
+            (root / "exam-2025.md").write_text("# Exam 2025\nQ1 matrices.\n", encoding="utf-8")
+            second = _scan(root)
+            curr_regime = curriculum.classify_evidence_regime(second)
+            self.assertFalse(curr_regime["is_no_exam"])
+            plan = updates.build_update_plan(first, second, completed_task_ids=["T01"])
+            self.assertEqual(plan["evidence_transition"]["from_regime"], prev_regime["regime"])
+            self.assertEqual(plan["evidence_transition"]["to_regime"], curr_regime["regime"])
+            self.assertEqual(plan["completed_tasks_preserved"], ["T01"])
+            self.assertIn("exam-2025.md", {s["locator"] for s in plan["sources_to_extract"]})
+            applied = updates.apply_update_plan(root, plan)
+            self.assertEqual((state / "course-map.json").read_bytes(), course_map_bytes)
+            self.assertTrue(applied["course_map_preserved"])
+            profile = json.loads((state / "student-profile.json").read_text(encoding="utf-8"))
+            self.assertEqual(profile["completed"], ["T01"])
+            tasks = json.loads((state / "tasks.json").read_text(encoding="utf-8"))
+            self.assertTrue(tasks["tasks"][0]["checked"])
+
+
+def _host_caps() -> dict:
+    return {
+        "main_agent": {"provider": "alpha", "model_id": "alpha-core", "effort": "medium"},
+        "session_inheritance": "guaranteed_with_effort",
+        "concurrency_cap": 5,
+        "delivery_mode": "event_driven",
+        "cancellation_mode": "supported",
+        "callbacks_enabled": True,
+        "shared_storage": True,
+        "strict_spending_cap_enforced": True,
+        "providers": [
+            {"provider": "alpha", "model_id": "alpha-core", "supported_efforts": ["low", "medium", "high"], "vision": True, "available": True},
+            {"provider": "beta", "model_id": "beta-review", "supported_efforts": ["medium", "high"], "vision": True, "available": True},
+        ],
+    }
+
+
+ROLE_MODELS = {
+    "fresh_matching_planner": {"provider": "alpha", "model_id": "alpha-core", "effort": "medium"},
+    "independent_reviewer": {"provider": "beta", "model_id": "beta-review", "effort": "high"},
+    "final_checker": {"provider": "beta", "model_id": "beta-review", "effort": "high"},
+}
+
+
+def _init_gated_state(root: Path) -> None:
+    from scripts import subject_state
+
+    manifest = subject_state.StateManifest(root, owner_role="parent")
+    manifest.init(subject_name="Linear Algebra", phase="checklists")
+    state = manifest.load()
+    state["execution"] = "interactive"
+    state["gate_revision"] = 1
+    state["approvals"] = {
+        "adjudicated_plan": {"revision": 1, "status": "approved"},
+        "checklists": {"revision": 1, "status": "approved"},
+    }
+    manifest.save(state)
+
+
+class TestMaterialLightweightHostE16(unittest.TestCase):
+    def test_e16_layout_only_skips_reasoning_calls_and_keeps_approvals(self) -> None:
+        from scripts import subject_state, updates
+        from tests.sim_host import FakeClock, SimulatedHost
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "subj"
+            root.mkdir()
+            _write_subject(root)
+            _init_gated_state(root)
+            host = SimulatedHost(_host_caps(), clock=FakeClock())
+            plan = updates.build_update_plan({}, {}, changes=["layout_refresh"])
+            applied = updates.apply_update_plan(root, plan)
+            self.assertEqual(applied["classification"], "lightweight")
+            dispatched = updates.dispatch_required_roles(host, applied, ROLE_MODELS)
+            self.assertEqual(dispatched, [])
+            self.assertEqual(host.dispatches, [])
+            state = subject_state.StateManifest(root).load()
+            self.assertEqual(state["approvals"]["adjudicated_plan"]["status"], "approved")
+            self.assertEqual(state["gate_revision"], 1)
+
+    def test_e16_deadline_squeeze_dropping_core_reopens_and_dispatches_fresh_roles(self) -> None:
+        from scripts import subject_state, updates
+        from tests.sim_host import FakeClock, SimulatedHost
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "subj"
+            root.mkdir()
+            _write_subject(root)
+            _init_gated_state(root)
+            host = SimulatedHost(_host_caps(), clock=FakeClock())
+            plan = updates.build_update_plan({}, {}, changes=["deadline_reduction_dropping_core"])
+            applied = updates.apply_update_plan(root, plan, final_check_policy="automatic")
+            self.assertEqual(applied["classification"], "material")
+            self.assertEqual(applied["approvals_reopened"], ["adjudicated_plan", "checklists"])
+            state = subject_state.StateManifest(root).load()
+            self.assertEqual(state["gate_revision"], 2)
+            self.assertEqual(state["approvals"]["adjudicated_plan"]["status"], "pending")
+            self.assertEqual(state["approvals"]["adjudicated_plan"]["revision"], 2)
+            self.assertEqual(state["approvals"]["checklists"]["status"], "invalidated")
+            dispatched = updates.dispatch_required_roles(host, applied, ROLE_MODELS)
+            self.assertEqual(
+                [d["role"] for d in dispatched],
+                ["fresh_matching_planner", "independent_reviewer", "final_checker"],
+            )
+            self.assertEqual(host.dispatches[0]["model_id"], "alpha-core")
+            self.assertTrue(applied["final_check_route"]["run_final_checker"])
+
+    def test_material_under_scripts_only_policy_still_reviews_without_extra_checker(self) -> None:
+        from scripts import updates
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "subj"
+            root.mkdir()
+            _write_subject(root)
+            _init_gated_state(root)
+            plan = updates.build_update_plan({}, {}, changes=["scope"])
+            applied = updates.apply_update_plan(root, plan, final_check_policy="scripts_only")
+            self.assertEqual(applied["required_roles"], ["fresh_matching_planner", "independent_reviewer"])
+            self.assertEqual(applied["final_check_route"]["route"], "scripts_only")
+            self.assertFalse(applied["final_check_route"]["run_final_checker"])
+
+
+class TestSolutionRetirementD22(unittest.TestCase):
+    def _solutions_subject(self, root: Path, *, owned: bool) -> None:
+        from scripts import subject_state
+
+        _write_subject(root)
+        (root / "STUDY_SOLUTIONS.md").write_text("# Solutions\nMy worked hint.\n", encoding="utf-8")
+        (root / "keep-me.txt").write_text("student notes\n", encoding="utf-8")
+        if owned:
+            subject_state.ArtifactRegistry(root).register(
+                artifact_id="A-SOL", kind="STUDY_SOLUTIONS.md", revision=1,
+                locator="STUDY_SOLUTIONS.md", exposure_rule="post_attempt",
+            )
+        tasks = json.loads((root / ".exam-prep" / "tasks.json").read_text(encoding="utf-8"))
+        tasks["tasks"] = [
+            {"id": "T01", "day": "D1", "min": 25, "kind": "practice", "topics": ["TOP01"], "needs": [],
+             "action": "Practise.", "refs": [{"file": "course-lecture.md", "part": "Lecture", "qid": "q1"}],
+             "answer_refs": [{"file": "STUDY_SOLUTIONS.md", "part": "T01"}], "done": "Done.", "stuck": "Hint."},
+            {"id": "T02", "day": "D1", "min": 15, "kind": "correction", "topics": ["TOP01"], "needs": [],
+             "action": "Correct.", "refs": [{"file": "course-lecture.md", "part": "Lecture", "qid": "q1"}],
+             "answer_refs": [{"file": "STUDY_MARKING_M01.md", "part": "Q1"}], "done": "Done.", "stuck": "Hint."},
+        ]
+        (root / ".exam-prep" / "tasks.json").write_text(json.dumps(tasks) + "\n", encoding="utf-8")
+
+    def test_d22_disable_solutions_retires_file_and_answer_refs_but_keeps_marking_refs(self) -> None:
+        from scripts import subject_state, updates
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "subj"
+            root.mkdir()
+            self._solutions_subject(root, owned=True)
+            res = updates.disable_solutions(root)
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(res["classification"], "lightweight")
+            self.assertFalse(res["required_roles"])
+            self.assertFalse((root / "STUDY_SOLUTIONS.md").exists())
+            archived = root / res["archived_locator"]
+            self.assertTrue(archived.is_file())
+            self.assertIn("My worked hint.", archived.read_text(encoding="utf-8"))
+            self.assertEqual(subject_state.ArtifactRegistry(root).get("A-SOL")["status"], "retired")
+            self.assertEqual((root / "keep-me.txt").read_text(encoding="utf-8"), "student notes\n")
+            tasks = json.loads((root / ".exam-prep" / "tasks.json").read_text(encoding="utf-8"))
+            self.assertEqual(tasks["tasks"][0]["answer_refs"], [])
+            self.assertEqual(tasks["tasks"][1]["answer_refs"][0]["file"], "STUDY_MARKING_M01.md")
+            self.assertEqual(res["stripped_answer_refs"], ["T01"])
+            # Rescan does not resurrect the retired file as a source.
+            inv = _scan(root)
+            self.assertNotIn("STUDY_SOLUTIONS.md", inv["files"])
+
+    def test_d22_never_deletes_unowned_student_file(self) -> None:
+        from scripts import updates
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "subj"
+            root.mkdir()
+            self._solutions_subject(root, owned=False)
+            res = updates.disable_solutions(root)
+            self.assertFalse(res["ok"])
+            self.assertEqual(res["code"], "not_owned_never_deleted")
+            self.assertTrue((root / "STUDY_SOLUTIONS.md").is_file())
+            tasks = json.loads((root / ".exam-prep" / "tasks.json").read_text(encoding="utf-8"))
+            self.assertEqual(len(tasks["tasks"][0]["answer_refs"]), 1)
+
+    def test_d22_mock_answer_refs_entry_is_rejected(self) -> None:
+        from scripts import mock_isolation
+
+        res = mock_isolation.validate_answer_refs(
+            [{"file": "STUDY_SOLUTIONS.md"}], task_kind="mock", task_id="T09",
+        )
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["violations"][0]["code"], "answer_refs_forbidden_on_mock")
+
+
+class TestCompactHandoff(unittest.TestCase):
+    def test_handoff_is_compact_self_contained_and_free_of_secrets_and_raw_reports(self) -> None:
+        from scripts import updates
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "subj"
+            root.mkdir()
+            state = _write_subject(root)
+            _init_gated_state(root)
+            profile = json.loads((state / "student-profile.json").read_text(encoding="utf-8"))
+            profile["held"] = ["Q-HELD-1"]
+            profile["weak_topics"] = ["TOP01"]
+            profile["strategy"] = "strict_8020"
+            (state / "student-profile.json").write_text(json.dumps(profile) + "\n", encoding="utf-8")
+
+            res = updates.build_handoff(
+                root,
+                next_action="Attempt T02 timed drill.",
+                gaps=["Unreadable scan page 4 of exam-2024."] + [f"gap-{i}" for i in range(60)],
+                approved_settings={"strategy": "strict_8020", "api_token": "sk-live-secret-value"},
+                pending_decisions=["Approve revised priorities?"],
+                priorities=["TOP01 matrices (high)"],
+                correction_issues=["Verified: sign error in 2024 key Q2, official convention preserved."],
+                changes=["Added first past paper exam-2025."],
+                lookup_references=[".exam-prep/course-map.json", ".exam-prep/synthesis/topic-priorities.json"],
+                private_reasoning="chain-of-thought dump that must never persist",
+                raw_worker_report="FULL WORKER REPORT BODY with every subpart",
+            )
+            self.assertTrue(res["ok"], res)
+            text = res["text"]
+            on_disk = (root / ".exam-prep" / "HANDOFF.md").read_text(encoding="utf-8")
+            self.assertEqual(text, on_disk)
+            for token in (
+                "Linear Algebra", "95", "Attempt T02 timed drill.",
+                "strict_8020", "Approve revised priorities?",
+                "TOP01 matrices (high)", "sign error in 2024 key Q2",
+                "Added first past paper exam-2025.", ".exam-prep/course-map.json",
+                "Q-HELD-1", "TOP01", "T01",
+            ):
+                self.assertIn(token, text)
+            for forbidden in (
+                "sk-live-secret-value", "chain-of-thought dump",
+                "FULL WORKER REPORT BODY", "api_token",
+            ):
+                self.assertNotIn(forbidden, text)
+            # Compact: long lists are truncated with a visible remainder marker.
+            self.assertIn("more", text)
+            self.assertLess(len(text.splitlines()), 120)
+
+    def test_handoff_remaining_time_unavailable_when_unknown(self) -> None:
+        from scripts import updates
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "subj"
+            root.mkdir()
+            (root / ".exam-prep").mkdir()
+            res = updates.build_handoff(root, next_action="Supply course material.")
+            self.assertIn("unavailable", res["text"])
+            self.assertIn("Supply course material.", res["text"])
+
+
+class TestDisposableRendersE04(unittest.TestCase):
+    def _renders_subject(self, root: Path) -> Path:
+        _write_subject(root)
+        renders = root / ".exam-prep" / "renders"
+        renders.mkdir(parents=True, exist_ok=True)
+        (renders / "unrelated-user-file.txt").write_text("mine\n", encoding="utf-8")
+        (root / "my-notes.txt").write_text("student notes\n", encoding="utf-8")
+        return renders
+
+    def test_e04_cleanup_removes_only_manifest_owned_renders_after_validation(self) -> None:
+        from scripts import updates
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "subj"
+            root.mkdir()
+            renders = self._renders_subject(root)
+            reg = updates.register_disposable_render(
+                root, render_id="page-001", filename="page-001.png", content=b"sensitive-pixels",
+            )
+            self.assertTrue(reg["ok"], reg)
+            render_path = root / reg["locator"]
+            self.assertTrue(render_path.is_file())
+            # Before validation, cleanup is refused.
+            early = updates.cleanup_disposable_renders(root, validated=False)
+            self.assertFalse(early["ok"])
+            self.assertTrue(render_path.is_file())
+            # Simulated interruption: a fresh call still cleans from the on-disk manifest.
+            res = updates.cleanup_disposable_renders(root, retention="remove", validated=True)
+            self.assertTrue(res["ok"], res)
+            self.assertFalse(render_path.exists())
+            self.assertEqual(res["removed"], ["page-001"])
+            self.assertTrue((renders / "unrelated-user-file.txt").is_file())
+            self.assertEqual((root / "my-notes.txt").read_text(encoding="utf-8"), "student notes\n")
+
+    def test_e04_keep_retention_preserves_renders_for_debugging(self) -> None:
+        from scripts import updates
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "subj"
+            root.mkdir()
+            self._renders_subject(root)
+            reg = updates.register_disposable_render(
+                root, render_id="page-002", filename="page-002.png", content=b"pixels",
+            )
+            res = updates.cleanup_disposable_renders(root, retention="keep", validated=True)
+            self.assertTrue(res["ok"], res)
+            self.assertTrue(res["retained_for_debugging"])
+            self.assertTrue((root / reg["locator"]).is_file())
+
+    def test_e04_tampered_manifest_cannot_delete_outside_renders_dir(self) -> None:
+        from scripts import updates
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "subj"
+            root.mkdir()
+            self._renders_subject(root)
+            reg = updates.register_disposable_render(
+                root, render_id="evil", filename="evil.png", content=b"x",
+            )
+            manifest_path = root / ".exam-prep" / "renders" / "manifest.json"
+            doc = json.loads(manifest_path.read_text(encoding="utf-8"))
+            doc["renders"]["evil"]["locator"] = "my-notes.txt"
+            manifest_path.write_text(json.dumps(doc) + "\n", encoding="utf-8")
+            res = updates.cleanup_disposable_renders(root, retention="remove", validated=True)
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(res["removed"], [])
+            self.assertTrue((root / "my-notes.txt").is_file())
+            self.assertIn("unsafe_locator", {s["reason"] for s in res["skipped"]})
+
+
+class TestRunReport(unittest.TestCase):
+    def test_report_distinguishes_wall_from_worker_time_and_labels_missing_usage(self) -> None:
+        from scripts import updates
+
+        report = updates.build_run_report(
+            wall_seconds=100,
+            attempts=[
+                {"attempt_id": "a1", "role": "exam_reader", "duration_s": 30, "status": "completed"},
+                {"attempt_id": "a2", "role": "exam_reader", "duration_s": 40, "status": "completed"},
+                {"attempt_id": "a3", "role": "exam_reader", "duration_s": 12, "status": "failed"},
+            ],
+            user_wait_seconds=10,
+            queue_delay_seconds=5,
+            peak_concurrency=2,
+            retries=1,
+            skipped_duplicates=3,
+            gaps=["page 4 unreadable"],
+            cache_reuse={"source": "inventory_sha256", "reused_sources": 4},
+            role_models=[
+                {"role": "fresh_matching_planner",
+                 "requested": {"provider": "alpha", "model_id": "alpha-core", "effort": "high"},
+                 "effective": {"provider": "alpha", "model_id": "alpha-core", "effort": None}},
+            ],
+            provider_usage=[{"subscription_percent": 80, "quota_reset": "weekly"}],
+        )
+        self.assertEqual(report["wall_time_s"], 100)
+        self.assertEqual(report["summed_worker_time_s"], 82)
+        self.assertEqual(report["active_processing_s"], 82)
+        self.assertEqual(report["user_wait_s"], 10)
+        self.assertEqual(report["queue_delay_s"], 5)
+        self.assertEqual(report["peak_concurrency"], 2)
+        self.assertEqual(report["retries"], 1)
+        self.assertEqual(report["skipped_duplicates"], 3)
+        self.assertEqual(report["gaps"], ["page 4 unreadable"])
+        self.assertEqual(report["cache_reuse"]["reused_sources"], 4)
+        role = report["roles"][0]
+        self.assertEqual(role["requested"]["effort"], "high")
+        self.assertIsNone(role["effective"]["effort"])
+        self.assertEqual(role["effective_effort_status"], "unavailable")
+        for field in ("input_tokens", "output_tokens", "cached_tokens", "cost"):
+            self.assertEqual(report["usage"][field]["status"], "unavailable", field)
+            self.assertIsNone(report["usage"][field]["value"], field)
+        self.assertIn("never inferred", report["usage"]["note"])
+        self.assertIn("Wall time", report["summary_text"])
+        self.assertIn("Summed worker time", report["summary_text"])
+        self.assertIn("unavailable", report["summary_text"])
+
+    def test_report_keeps_provider_reported_counters_with_units(self) -> None:
+        from scripts import updates
+
+        report = updates.build_run_report(
+            wall_seconds=20,
+            attempts=[{"attempt_id": "a1", "duration_s": 15, "status": "completed"}],
+            provider_usage=[{
+                "provider": "alpha", "input_tokens": 1200, "output_tokens": 300,
+                "cached_tokens": 50, "cost": 0.42, "cost_unit": "USD",
+            }],
+        )
+        self.assertEqual(report["usage"]["input_tokens"]["value"], 1200)
+        self.assertEqual(report["usage"]["input_tokens"]["unit"], "tokens")
+        self.assertEqual(report["usage"]["input_tokens"]["status"], "provider_reported")
+        self.assertEqual(report["usage"]["cost"]["value"], 0.42)
+        self.assertEqual(report["usage"]["cost"]["unit"], "USD")
+
+    def test_e04_host_run_report_from_simulated_host_events(self) -> None:
+        from scripts import updates
+        from tests.sim_host import FakeClock, SimulatedHost
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "subj"
+            root.mkdir()
+            _write_subject(root)
+            reg = updates.register_disposable_render(
+                root, render_id="scan-1", filename="scan-1.png", content=b"pixels",
+            )
+            clock = FakeClock()
+            host = SimulatedHost(_host_caps(), clock=clock)
+            host.spawn("w1", role="exam_reader", provider="alpha", model_id="alpha-core", effort="medium")
+            host.spawn("w2", role="exam_reader", provider="alpha", model_id="alpha-core", effort="medium")
+            clock.advance(30)
+            host.complete("w1", {"questions": 2})
+            host.poll_events()
+            clock.advance(20)
+            host.complete("w2", {"questions": 1})
+            host.poll_events()
+            attempts = [
+                {"attempt_id": d["attempt_id"], "role": d["role"],
+                 "started_at": d["started_at"], "finished_at": d["finished_at"], "status": d["status"]}
+                for d in host.dispatches
+            ]
+            report = updates.build_run_report(
+                wall_seconds=clock.now, attempts=attempts,
+                peak_concurrency=host.peak_concurrency, root=root,
+            )
+            self.assertEqual(report["wall_time_s"], 50)
+            self.assertEqual(report["summed_worker_time_s"], 80)
+            self.assertEqual(report["peak_concurrency"], 2)
+            self.assertEqual(report["usage"]["cost"]["status"], "unavailable")
+            self.assertTrue((root / ".exam-prep" / "run-report.json").is_file())
+            self.assertTrue((root / ".exam-prep" / "run-summary.md").is_file())
+            cleanup = updates.cleanup_disposable_renders(root, retention="remove", validated=True)
+            self.assertTrue(cleanup["ok"], cleanup)
+            self.assertFalse((root / reg["locator"]).exists())
+
+
+class TestUpdatesCli(unittest.TestCase):
+    def test_cli_plan_classify_and_handoff(self) -> None:
+        import subprocess
+
+        script = ROOT / "scripts" / "updates.py"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "subj"
+            root.mkdir()
+            _write_subject(root)
+            for args in (
+                ["classify", "--change", "scope"],
+                ["plan", "--root", str(root)],
+                ["plan", "--root", str(root)],
+                ["handoff", "--root", str(root), "--next-action", "Attempt T02."],
+            ):
+                proc = subprocess.run(
+                    [sys.executable, str(script), *args], cwd=tmp,
+                    capture_output=True, text=True, encoding="utf-8", check=False,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertTrue((root / ".exam-prep" / "update-plan.json").is_file())
+            plan_doc = json.loads((root / ".exam-prep" / "update-plan.json").read_text(encoding="utf-8"))
+            # Second identical plan run is a no-change validation.
+            self.assertEqual(plan_doc["classification"], "no_change")
+            self.assertIn("Attempt T02.", (root / ".exam-prep" / "HANDOFF.md").read_text(encoding="utf-8"))
+
+
+if __name__ == "__main__":
+    unittest.main()

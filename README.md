@@ -169,7 +169,7 @@ $study-plan
 $study-plan update
 ```
 
-On update, the skill reads your checked boxes from `STUDY_CHECKLIST.md` and `STUDY_CHECKLIST_MOBILE.txt` before regenerating anything, reuses unchanged file hashes from `.exam-prep/inventory.json`, preserves completed work, and replans only what remains.
+On update, the skill reads your checked boxes from `STUDY_CHECKLIST.md` and `STUDY_CHECKLIST_MOBILE.txt` before regenerating anything, reuses unchanged file hashes from `.exam-prep/inventory.json`, preserves completed work, and replans only what remains. `scripts/updates.py plan` makes this deterministic: identical reruns validate with no new agent work, renames relink references, added/changed sources refresh only their spans, and a first past paper transitions a course-only plan to mixed evidence while keeping the course map and completed tasks. Material changes (scope, priorities, held set, core tasks, answers) reopen only affected approvals and require a fresh planner/reviewer; lightweight changes (checkboxes, renames, layout, disabling solutions) do not. Disabling answers archives the old solutions file privately instead of leaving it in your folder, temporary renders are cleaned up only when manifest-owned, and the run report separates wall time from worker time and never invents token or cost figures. See [references/outputs.md](references/outputs.md).
 
 See [examples/synthetic-linear-algebra/README.md](examples/synthetic-linear-algebra/README.md) for a complete, verified walkthrough using synthetic data.
 
@@ -210,6 +210,7 @@ Durable internal state in `.exam-prep/` (local agent mode; never modifies your o
 - `inventory.json` — SHA-256 content fingerprints, PDF page counts, duplicates, and update deltas.
 - `student-profile.json` and `tasks.json` — Single source of truth for deterministic checklist rendering.
 - `validation.json` and `history/` — Automated verification reports and timestamped backups before updates.
+- `update-plan.json`, `run-report.json`, `run-summary.md`, `renders/`, and `archive/` — Latest incremental classification/refresh plan, honest run report and summary, manifest-owned disposable renders, and privately archived retired outputs.
 
 ---
 

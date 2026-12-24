@@ -26,6 +26,11 @@ When you run `$study-plan` inside a subject directory (for example `linear-algeb
     ├── exams/                    # Worker batch reports, findings, grading rules
     ├── planning/                 # Planner brief, draft, independent review, decisions
     ├── timers/                   # Per-attempt deadline records managed by timer.py
+    ├── update-plan.json          # Latest incremental classification, refresh spans, and retired claims (updates.py)
+    ├── run-report.json           # Detailed run report: wall vs worker time, usage, gaps (updates.py)
+    ├── run-summary.md            # Concise end-of-run summary (updates.py)
+    ├── renders/                  # Manifest-owned disposable renders, cleaned after validation
+    ├── archive/                  # Privately archived retired owned artifacts (e.g. disabled STUDY_SOLUTIONS.md)
     └── history/                  # Timestamped backups created before checklist updates
 ```
 
@@ -48,6 +53,13 @@ All scripts live in `scripts/` inside the installed skill folder and require onl
    - `build`: Validates `student-profile.json`, `inventory.json`, `tasks.json`, and `STUDY_PLAN.md`; refuses to silently drop previously checked IDs; archives unimported inline notes visibly before replacement; backs up existing checklists to `.exam-prep/history/<UTC>/`; and atomically writes synchronized `STUDY_CHECKLIST.md` and `STUDY_CHECKLIST_MOBILE.txt`.
    - `verify`: Non-destructive structure/parity validation against `tasks.json`; reports unimported checkmarks and inline notes separately instead of failing on raw byte mismatch.
    - `scripts/progress.py migrate`: Backs up and migrates v1.1.0 state to v1.2.0 legacy validation mode, detaching legacy generated deliverables from the source inventory without executing old scratch scripts.
+4. **`scripts/updates.py`** (incremental updates, retirement, handoff, renders, run reports)
+   - `classify --change <kind>`: Records material vs. lightweight vs. no-change with reasons; material kinds (scope, priorities, held set, answers, core membership/method/duration, deadline squeeze dropping core, generated solutions, source add/change/remove, first past paper) require a fresh matching planner, independent reviewer, and the selected final-check policy, while lightweight kinds (checkbox sync, renames, feasible window moves, layout refreshes, disabling solutions) run deterministic checks only. Coverage/exposure/feasibility/academic-claim effects escalate lightweight changes to material.
+   - `plan`: Rescans sources, computes the smallest refresh from the inventory delta (identical reruns validate with no new agent work; unchanged-content renames relink task references keeping the source ID; added/changed sources refresh only their spans; removed sources retire claims), detects the course-only → mixed transition when the first past paper arrives while preserving the course map and completed tasks, reopens only affected approvals on material changes, and writes `.exam-prep/update-plan.json`.
+   - `disable-solutions` / `retire`: Archives the manifest-owned file privately under `.exam-prep/archive/`, removes the student-facing copy, marks the artifact retired, and strips its `answer_refs` in the same transition. Unowned (student-owned) files are never deleted.
+   - `handoff`: Atomically writes a compact, spoiler-safe `.exam-prep/HANDOFF.md` from whitelisted fields (subject, remaining time, approved settings, next action, gaps, active jobs, pending decisions, priorities, verified correction issues, weaknesses, exposure by canonical ID, changes, lookup references), scrubbing credentials/tokens/private reasoning and never dumping raw worker reports.
+   - `register-render` / `cleanup-renders`: Tracks disposable renders in `.exam-prep/renders/manifest.json`, separate from durable evidence; post-validation cleanup removes only manifest-owned copies inside that directory (unrelated files untouched, `--retention keep` for debugging, resumable after interruption).
+   - `report --input <json>`: Writes `.exam-prep/run-report.json` and `run-summary.md` distinguishing wall time from summed worker time, active processing from user wait/queue delay, with peak concurrency, retries, skipped duplicates, gaps, cache reuse, and requested vs. effective models/efforts. Token/cost counters appear only when provider-reported, with units; missing fields are labeled unavailable, never inferred.
 
 ## Validation Rules Enforced by `checklist.py`
 
