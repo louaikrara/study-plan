@@ -1,0 +1,975 @@
+{
+  "schema_version": "1.2.0",
+  "fixture_id": "regression-67-file-v1.2.0",
+  "synthetic_only": true,
+  "totals": {
+    "files": 67,
+    "pages": 96
+  },
+  "span_dispositions": [
+    {
+      "source": "exams/compilation_14p.pdf",
+      "page": 1,
+      "assessment_id": "A_COMP",
+      "expected_disposition": "extracted",
+      "note": "in_scope_question"
+    },
+    {
+      "source": "exams/compilation_14p.pdf",
+      "page": 2,
+      "assessment_id": "A_COMP",
+      "expected_disposition": "extracted",
+      "note": "in_scope_question"
+    },
+    {
+      "source": "exams/compilation_14p.pdf",
+      "page": 3,
+      "assessment_id": "A_COMP",
+      "expected_disposition": "extracted",
+      "note": "in_scope_question"
+    },
+    {
+      "source": "exams/compilation_14p.pdf",
+      "page": 4,
+      "assessment_id": "A_COMP",
+      "expected_disposition": "extracted",
+      "note": "in_scope_question"
+    },
+    {
+      "source": "exams/compilation_14p.pdf",
+      "page": 5,
+      "assessment_id": "A_COMP",
+      "expected_disposition": "extracted",
+      "note": "in_scope_question"
+    },
+    {
+      "source": "exams/compilation_14p.pdf",
+      "page": 6,
+      "assessment_id": "A_COMP",
+      "expected_disposition": "extracted",
+      "note": "in_scope_question"
+    },
+    {
+      "source": "exams/compilation_14p.pdf",
+      "page": 7,
+      "assessment_id": "A_COMP",
+      "expected_disposition": "extracted",
+      "note": "in_scope_question"
+    },
+    {
+      "source": "exams/compilation_14p.pdf",
+      "page": 8,
+      "assessment_id": "A_COMP",
+      "expected_disposition": "extracted",
+      "note": "in_scope_question"
+    },
+    {
+      "source": "exams/compilation_14p.pdf",
+      "page": 9,
+      "assessment_id": "A_COMP",
+      "expected_disposition": "extracted",
+      "note": "in_scope_question"
+    },
+    {
+      "source": "exams/compilation_14p.pdf",
+      "page": 10,
+      "assessment_id": "A_COMP",
+      "expected_disposition": "extracted",
+      "note": "in_scope_question"
+    },
+    {
+      "source": "exams/compilation_14p.pdf",
+      "page": 11,
+      "assessment_id": "A_COMP",
+      "expected_disposition": "extracted",
+      "note": "in_scope_question"
+    },
+    {
+      "source": "exams/compilation_14p.pdf",
+      "page": 12,
+      "assessment_id": "A_COMP",
+      "expected_disposition": "extracted",
+      "note": "in_scope_question"
+    },
+    {
+      "source": "exams/compilation_14p.pdf",
+      "page": 13,
+      "assessment_id": "A_COMP",
+      "expected_disposition": "extracted",
+      "note": "in_scope_question"
+    },
+    {
+      "source": "exams/compilation_14p.pdf",
+      "page": 14,
+      "assessment_id": "A_COMP",
+      "expected_disposition": "extracted",
+      "note": "in_scope_question"
+    },
+    {
+      "source": "exams/dense_corr_5p.pdf",
+      "page": 1,
+      "assessment_id": "A_DENSE_CORR",
+      "expected_disposition": "extracted",
+      "note": "in_scope_question"
+    },
+    {
+      "source": "exams/dense_corr_5p.pdf",
+      "page": 2,
+      "assessment_id": "A_DENSE_CORR",
+      "expected_disposition": "extracted",
+      "note": "in_scope_question"
+    },
+    {
+      "source": "exams/dense_corr_5p.pdf",
+      "page": 3,
+      "assessment_id": "A_DENSE_CORR",
+      "expected_disposition": "extracted",
+      "note": "in_scope_question"
+    },
+    {
+      "source": "exams/dense_corr_5p.pdf",
+      "page": 4,
+      "assessment_id": "A_DENSE_CORR",
+      "expected_disposition": "extracted",
+      "note": "in_scope_question"
+    },
+    {
+      "source": "exams/dense_corr_5p.pdf",
+      "page": 5,
+      "assessment_id": "A_DENSE_CORR",
+      "expected_disposition": "extracted",
+      "note": "in_scope_question"
+    },
+    {
+      "source": "exams/alpha_sheet.pdf",
+      "page": 1,
+      "assessment_id": "A_2023",
+      "expected_disposition": "extracted",
+      "note": "in_scope_question"
+    },
+    {
+      "source": "exams/alpha_sheet.pdf",
+      "page": 2,
+      "assessment_id": "A_2023",
+      "expected_disposition": "extracted",
+      "note": "in_scope_question"
+    },
+    {
+      "source": "exams/alpha_sheet.pdf",
+      "page": 3,
+      "assessment_id": "A_2023",
+      "expected_disposition": "extracted",
+      "note": "in_scope_question"
+    },
+    {
+      "source": "exams/omega_notes.pdf",
+      "page": 1,
+      "assessment_id": "A_2023_CORR",
+      "expected_disposition": "extracted",
+      "note": "in_scope_question"
+    },
+    {
+      "source": "exams/omega_notes.pdf",
+      "page": 2,
+      "assessment_id": "A_2023_CORR",
+      "expected_disposition": "extracted",
+      "note": "in_scope_question"
+    },
+    {
+      "source": "exams/part_blue.pdf",
+      "page": 1,
+      "assessment_id": "A_2024_CONT_A",
+      "expected_disposition": "extracted",
+      "note": "in_scope_question"
+    },
+    {
+      "source": "exams/part_blue.pdf",
+      "page": 2,
+      "assessment_id": "A_2024_CONT_A",
+      "expected_disposition": "extracted",
+      "note": "in_scope_question"
+    },
+    {
+      "source": "exams/scan_z9.pdf",
+      "page": 1,
+      "assessment_id": "A_2024_CONT_B",
+      "expected_disposition": "extracted",
+      "note": "in_scope_question"
+    },
+    {
+      "source": "exams/scan_z9.pdf",
+      "page": 2,
+      "assessment_id": "A_2024_CONT_B",
+      "expected_disposition": "extracted",
+      "note": "in_scope_question"
+    },
+    {
+      "source": "exams/img_101.jpg",
+      "page": 1,
+      "assessment_id": "A_DUP",
+      "expected_disposition": "extracted",
+      "note": "in_scope_question"
+    },
+    {
+      "source": "exams/img_101_copy.jpg",
+      "page": 1,
+      "assessment_id": "A_DUP_COPY",
+      "expected_disposition": "duplicate",
+      "note": "exact byte duplicate of exams/img_101.jpg"
+    },
+    {
+      "source": "exams/fuzzy_a.jpg",
+      "page": 1,
+      "assessment_id": "A_UNC_A",
+      "expected_disposition": "extracted",
+      "note": "in_scope_question"
+    },
+    {
+      "source": "exams/fuzzy_b.jpg",
+      "page": 1,
+      "assessment_id": "A_UNC_B",
+      "expected_disposition": "extracted",
+      "note": "in_scope_question"
+    },
+    {
+      "source": "exams/blur_2020.jpg",
+      "page": 1,
+      "assessment_id": "A_UNREAD",
+      "expected_disposition": "unreadable",
+      "note": "heavily blurred scan"
+    },
+    {
+      "source": "exams/front_cover.pdf",
+      "page": 1,
+      "assessment_id": "A_COVER",
+      "expected_disposition": "excluded",
+      "note": "non-question cover sheet"
+    },
+    {
+      "source": "exams/hw_01.jpg",
+      "page": 1,
+      "assessment_id": "A_HW_01",
+      "expected_disposition": "extracted",
+      "note": "in_scope_question"
+    },
+    {
+      "source": "exams/hw_02.jpg",
+      "page": 1,
+      "assessment_id": "A_HW_02",
+      "expected_disposition": "extracted",
+      "note": "in_scope_question"
+    },
+    {
+      "source": "exams/hw_03.jpg",
+      "page": 1,
+      "assessment_id": "A_HW_03",
+      "expected_disposition": "extracted",
+      "note": "in_scope_question"
+    },
+    {
+      "source": "exams/hw_04.jpg",
+      "page": 1,
+      "assessment_id": "A_HW_04",
+      "expected_disposition": "extracted",
+      "note": "in_scope_question"
+    },
+    {
+      "source": "exams/hw_05.jpg",
+      "page": 1,
+      "assessment_id": "A_HW_05",
+      "expected_disposition": "extracted",
+      "note": "in_scope_question"
+    },
+    {
+      "source": "exams/hw_06.jpg",
+      "page": 1,
+      "assessment_id": "A_HW_06",
+      "expected_disposition": "extracted",
+      "note": "in_scope_question"
+    },
+    {
+      "source": "exams/final_2022_text.pdf",
+      "page": 1,
+      "assessment_id": "A_2022_TEXT",
+      "expected_disposition": "extracted",
+      "note": "in_scope_question"
+    },
+    {
+      "source": "exams/final_2022_text.pdf",
+      "page": 2,
+      "assessment_id": "A_2022_TEXT",
+      "expected_disposition": "extracted",
+      "note": "in_scope_question"
+    },
+    {
+      "source": "exams/final_2022_text.pdf",
+      "page": 3,
+      "assessment_id": "A_2022_TEXT",
+      "expected_disposition": "excluded",
+      "note": "legacy 2020 Bellman-Ford excluded from current syllabus"
+    },
+    {
+      "source": "exams/final_2022_text.pdf",
+      "page": 4,
+      "assessment_id": "A_2022_TEXT",
+      "expected_disposition": "extracted",
+      "note": "protected held mock M01 statement"
+    },
+    {
+      "source": "exams/final_2022_text.pdf",
+      "page": 5,
+      "assessment_id": "A_2022_TEXT",
+      "expected_disposition": "extracted",
+      "note": "protected held mock M01 statement"
+    },
+    {
+      "source": "exams/midterm_2024_marks.pdf",
+      "page": 1,
+      "assessment_id": "A_2024_MARKS",
+      "expected_disposition": "extracted",
+      "note": "in_scope_question"
+    },
+    {
+      "source": "exams/midterm_2024_marks.pdf",
+      "page": 2,
+      "assessment_id": "A_2024_MARKS",
+      "expected_disposition": "extracted",
+      "note": "shared 8-mark exercise with no printed submarks"
+    },
+    {
+      "source": "exams/midterm_2024_marks.pdf",
+      "page": 3,
+      "assessment_id": "A_2024_MARKS",
+      "expected_disposition": "extracted",
+      "note": "in_scope_question"
+    },
+    {
+      "source": "exams/corr_2025_audit.pdf",
+      "page": 1,
+      "assessment_id": "A_2025_AUDIT",
+      "expected_disposition": "extracted",
+      "note": "planted math error on p1; instructor convention on p2"
+    },
+    {
+      "source": "exams/corr_2025_audit.pdf",
+      "page": 2,
+      "assessment_id": "A_2025_AUDIT",
+      "expected_disposition": "extracted",
+      "note": "planted math error on p1; instructor convention on p2"
+    },
+    {
+      "source": "exams/p01_page_01.jpg",
+      "page": 1,
+      "assessment_id": "A_P01",
+      "expected_disposition": "extracted",
+      "note": "in_scope_question"
+    },
+    {
+      "source": "exams/p01_page_02.jpg",
+      "page": 1,
+      "assessment_id": "A_P01",
+      "expected_disposition": "extracted",
+      "note": "in_scope_question"
+    },
+    {
+      "source": "exams/p01_page_03.jpg",
+      "page": 1,
+      "assessment_id": "A_P01",
+      "expected_disposition": "extracted",
+      "note": "in_scope_question"
+    },
+    {
+      "source": "exams/p01_page_04.jpg",
+      "page": 1,
+      "assessment_id": "A_P01",
+      "expected_disposition": "extracted",
+      "note": "in_scope_question"
+    },
+    {
+      "source": "exams/p02_page_05.jpg",
+      "page": 1,
+      "assessment_id": "A_P02",
+      "expected_disposition": "extracted",
+      "note": "in_scope_question"
+    },
+    {
+      "source": "exams/p02_page_06.jpg",
+      "page": 1,
+      "assessment_id": "A_P02",
+      "expected_disposition": "extracted",
+      "note": "in_scope_question"
+    },
+    {
+      "source": "exams/p02_page_07.jpg",
+      "page": 1,
+      "assessment_id": "A_P02",
+      "expected_disposition": "extracted",
+      "note": "in_scope_question"
+    },
+    {
+      "source": "exams/p02_page_08.jpg",
+      "page": 1,
+      "assessment_id": "A_P02",
+      "expected_disposition": "extracted",
+      "note": "in_scope_question"
+    },
+    {
+      "source": "exams/p03_page_09.jpg",
+      "page": 1,
+      "assessment_id": "A_P03",
+      "expected_disposition": "extracted",
+      "note": "in_scope_question"
+    },
+    {
+      "source": "exams/p03_page_10.jpg",
+      "page": 1,
+      "assessment_id": "A_P03",
+      "expected_disposition": "extracted",
+      "note": "in_scope_question"
+    },
+    {
+      "source": "exams/p03_page_11.jpg",
+      "page": 1,
+      "assessment_id": "A_P03",
+      "expected_disposition": "extracted",
+      "note": "in_scope_question"
+    },
+    {
+      "source": "exams/p03_page_12.jpg",
+      "page": 1,
+      "assessment_id": "A_P03",
+      "expected_disposition": "extracted",
+      "note": "in_scope_question"
+    },
+    {
+      "source": "exams/p04_page_13.jpg",
+      "page": 1,
+      "assessment_id": "A_P04",
+      "expected_disposition": "extracted",
+      "note": "in_scope_question"
+    },
+    {
+      "source": "exams/p04_page_14.jpg",
+      "page": 1,
+      "assessment_id": "A_P04",
+      "expected_disposition": "extracted",
+      "note": "in_scope_question"
+    },
+    {
+      "source": "exams/p04_page_15.jpg",
+      "page": 1,
+      "assessment_id": "A_P04",
+      "expected_disposition": "extracted",
+      "note": "in_scope_question"
+    },
+    {
+      "source": "exams/p04_page_16.jpg",
+      "page": 1,
+      "assessment_id": "A_P04",
+      "expected_disposition": "extracted",
+      "note": "in_scope_question"
+    },
+    {
+      "source": "exams/p05_page_17.jpg",
+      "page": 1,
+      "assessment_id": "A_P05",
+      "expected_disposition": "extracted",
+      "note": "in_scope_question"
+    },
+    {
+      "source": "exams/p05_page_18.jpg",
+      "page": 1,
+      "assessment_id": "A_P05",
+      "expected_disposition": "extracted",
+      "note": "in_scope_question"
+    },
+    {
+      "source": "exams/p05_page_19.jpg",
+      "page": 1,
+      "assessment_id": "A_P05",
+      "expected_disposition": "extracted",
+      "note": "in_scope_question"
+    },
+    {
+      "source": "exams/p05_page_20.jpg",
+      "page": 1,
+      "assessment_id": "A_P05",
+      "expected_disposition": "extracted",
+      "note": "in_scope_question"
+    },
+    {
+      "source": "exams/p06_page_21.jpg",
+      "page": 1,
+      "assessment_id": "A_P06",
+      "expected_disposition": "extracted",
+      "note": "in_scope_question"
+    },
+    {
+      "source": "exams/p06_page_22.jpg",
+      "page": 1,
+      "assessment_id": "A_P06",
+      "expected_disposition": "extracted",
+      "note": "in_scope_question"
+    },
+    {
+      "source": "exams/p06_page_23.jpg",
+      "page": 1,
+      "assessment_id": "A_P06",
+      "expected_disposition": "extracted",
+      "note": "in_scope_question"
+    },
+    {
+      "source": "exams/p06_page_24.jpg",
+      "page": 1,
+      "assessment_id": "A_P06",
+      "expected_disposition": "extracted",
+      "note": "in_scope_question"
+    },
+    {
+      "source": "exams/p07_page_25.jpg",
+      "page": 1,
+      "assessment_id": "A_P07",
+      "expected_disposition": "extracted",
+      "note": "in_scope_question"
+    },
+    {
+      "source": "exams/p07_page_26.jpg",
+      "page": 1,
+      "assessment_id": "A_P07",
+      "expected_disposition": "extracted",
+      "note": "in_scope_question"
+    },
+    {
+      "source": "exams/p07_page_27.jpg",
+      "page": 1,
+      "assessment_id": "A_P07",
+      "expected_disposition": "extracted",
+      "note": "in_scope_question"
+    },
+    {
+      "source": "exams/p07_page_28.jpg",
+      "page": 1,
+      "assessment_id": "A_P07",
+      "expected_disposition": "extracted",
+      "note": "in_scope_question"
+    },
+    {
+      "source": "exams/p08_page_29.jpg",
+      "page": 1,
+      "assessment_id": "A_P08",
+      "expected_disposition": "extracted",
+      "note": "in_scope_question"
+    },
+    {
+      "source": "exams/p08_page_30.jpg",
+      "page": 1,
+      "assessment_id": "A_P08",
+      "expected_disposition": "extracted",
+      "note": "in_scope_question"
+    },
+    {
+      "source": "exams/p08_page_31.jpg",
+      "page": 1,
+      "assessment_id": "A_P08",
+      "expected_disposition": "extracted",
+      "note": "in_scope_question"
+    },
+    {
+      "source": "exams/p08_page_32.jpg",
+      "page": 1,
+      "assessment_id": "A_P08",
+      "expected_disposition": "extracted",
+      "note": "in_scope_question"
+    },
+    {
+      "source": "exams/p09_page_33.jpg",
+      "page": 1,
+      "assessment_id": "A_P09",
+      "expected_disposition": "extracted",
+      "note": "in_scope_question"
+    },
+    {
+      "source": "exams/p09_page_34.jpg",
+      "page": 1,
+      "assessment_id": "A_P09",
+      "expected_disposition": "extracted",
+      "note": "in_scope_question"
+    },
+    {
+      "source": "exams/p09_page_35.jpg",
+      "page": 1,
+      "assessment_id": "A_P09",
+      "expected_disposition": "extracted",
+      "note": "in_scope_question"
+    },
+    {
+      "source": "exams/p09_page_36.jpg",
+      "page": 1,
+      "assessment_id": "A_P09",
+      "expected_disposition": "extracted",
+      "note": "in_scope_question"
+    },
+    {
+      "source": "exams/p10_page_37.jpg",
+      "page": 1,
+      "assessment_id": "A_P10",
+      "expected_disposition": "extracted",
+      "note": "in_scope_question"
+    },
+    {
+      "source": "exams/p10_page_38.jpg",
+      "page": 1,
+      "assessment_id": "A_P10",
+      "expected_disposition": "extracted",
+      "note": "in_scope_question"
+    },
+    {
+      "source": "exams/p10_page_39.jpg",
+      "page": 1,
+      "assessment_id": "A_P10",
+      "expected_disposition": "extracted",
+      "note": "in_scope_question"
+    },
+    {
+      "source": "exams/p10_page_40.jpg",
+      "page": 1,
+      "assessment_id": "A_P10",
+      "expected_disposition": "extracted",
+      "note": "in_scope_question"
+    },
+    {
+      "source": "exams/p11_page_41.jpg",
+      "page": 1,
+      "assessment_id": "A_P11",
+      "expected_disposition": "extracted",
+      "note": "in_scope_question"
+    },
+    {
+      "source": "exams/p11_page_42.jpg",
+      "page": 1,
+      "assessment_id": "A_P11",
+      "expected_disposition": "extracted",
+      "note": "in_scope_question"
+    },
+    {
+      "source": "exams/p11_page_43.jpg",
+      "page": 1,
+      "assessment_id": "A_P11",
+      "expected_disposition": "extracted",
+      "note": "in_scope_question"
+    },
+    {
+      "source": "exams/p11_page_44.jpg",
+      "page": 1,
+      "assessment_id": "A_P11",
+      "expected_disposition": "extracted",
+      "note": "in_scope_question"
+    },
+    {
+      "source": "exams/p12_page_45.jpg",
+      "page": 1,
+      "assessment_id": "A_P12",
+      "expected_disposition": "extracted",
+      "note": "in_scope_question"
+    },
+    {
+      "source": "exams/p12_page_46.jpg",
+      "page": 1,
+      "assessment_id": "A_P12",
+      "expected_disposition": "extracted",
+      "note": "in_scope_question"
+    }
+  ],
+  "valid_matches": [
+    {
+      "match_id": "M_DUP_101",
+      "category": "exact_duplicate",
+      "sources": [
+        "exams/img_101.jpg",
+        "exams/img_101_copy.jpg"
+      ],
+      "canonical_source": "exams/img_101.jpg",
+      "expected_sitting_count": 1
+    },
+    {
+      "match_id": "M_DET_CORR_2023",
+      "category": "correction_pair",
+      "sources": [
+        "exams/alpha_sheet.pdf",
+        "exams/omega_notes.pdf"
+      ],
+      "canonical_assessment": "A_2023",
+      "expected_sitting_count": 1
+    },
+    {
+      "match_id": "M_DET_CONT_2024",
+      "category": "continuation_pair",
+      "sources": [
+        "exams/part_blue.pdf",
+        "exams/scan_z9.pdf"
+      ],
+      "canonical_assessment": "A_2024_CONT",
+      "expected_sitting_count": 1
+    }
+  ],
+  "uncertain_matches": [
+    {
+      "match_id": "M_UNC_FUZZY",
+      "category": "competing_uncertain_match",
+      "sources": [
+        "exams/fuzzy_a.jpg",
+        "exams/fuzzy_b.jpg"
+      ],
+      "expected_status": "unresolved",
+      "must_not_auto_merge": true
+    }
+  ],
+  "exercise_families": [
+    {
+      "family_id": "FAM_QUEUE_SORT",
+      "label": "Sort a queue in descending order using insertion sort",
+      "topic_ids": [
+        "TOP01"
+      ],
+      "relationship_examples": [
+        {
+          "source_id": "TD1-Q1",
+          "target_id": "Q_A2023_1",
+          "kind": "modified_repetition",
+          "counts_for_recurrence": true
+        },
+        {
+          "source_id": "Q_A2023_1",
+          "target_id": "Q_A2024_1",
+          "kind": "exact_repetition",
+          "counts_for_recurrence": true
+        },
+        {
+          "source_id": "Q_A2023_1",
+          "target_id": "Q_DUP_COPY_1",
+          "kind": "exact_repetition",
+          "counts_for_recurrence": false,
+          "note": "duplicate sitting collapsed"
+        }
+      ],
+      "expected_numerator": 3,
+      "expected_readable_denominator": 5,
+      "indeterminate_assessments": [
+        "A_UNREAD",
+        "A_UNC_A"
+      ]
+    },
+    {
+      "family_id": "FAM_BFS_TRACE",
+      "label": "Trace iterative BFS traversal on a directed graph",
+      "topic_ids": [
+        "TOP02"
+      ],
+      "relationship_examples": [
+        {
+          "source_id": "TD1-Q2",
+          "target_id": "Q_A2022_1",
+          "kind": "exact_repetition",
+          "counts_for_recurrence": true
+        },
+        {
+          "source_id": "Q_A2022_1",
+          "target_id": "Q_A2024_COMB",
+          "kind": "combined_repetition",
+          "counts_for_recurrence": true
+        },
+        {
+          "source_id": "Q_A2022_1",
+          "target_id": "Q_CH_ONLY",
+          "kind": "chapter_only_similarity",
+          "counts_for_recurrence": false
+        }
+      ],
+      "expected_numerator": 3,
+      "expected_readable_denominator": 5,
+      "indeterminate_assessments": [
+        "A_UNREAD",
+        "A_UNC_B"
+      ]
+    },
+    {
+      "family_id": "FAM_BFS_PROOF",
+      "label": "Prove BFS shortest-path layer invariant by induction",
+      "topic_ids": [
+        "TOP03"
+      ],
+      "relationship_examples": [],
+      "expected_numerator": 2,
+      "expected_readable_denominator": 5,
+      "indeterminate_assessments": [
+        "A_UNREAD",
+        "A_UNC_A"
+      ]
+    }
+  ],
+  "grading_and_math_issues": {
+    "planted_math_errors": [
+      {
+        "id": "ERR_MATH_01",
+        "source": "exams/corr_2025_audit.pdf",
+        "pages": [
+          1,
+          1
+        ],
+        "issue_category": "mathematical_error",
+        "original_claim": "BFS marks vertices visited on dequeue in O(V+E) without duplicates.",
+        "counterexample": "On diamond A->B, A->C, B->D, C->D, marking on dequeue pushes D twice into the queue.",
+        "corrected_response": "Mark each vertex visited when enqueued so each vertex enters the queue at most once."
+      }
+    ],
+    "planted_logic_errors": [
+      {
+        "id": "ERR_LOGIC_01",
+        "source": "exams/omega_notes.pdf",
+        "pages": [
+          2,
+          2
+        ],
+        "issue_category": "logical_error",
+        "original_claim": "Because queue length is bounded by V, BFS uses O(1) space.",
+        "counterexample": "A star graph with V-1 leaves puts V-1 vertices in the queue simultaneously, requiring Theta(V) space.",
+        "corrected_response": "Space complexity is O(V), not O(1)."
+      }
+    ],
+    "ambiguous_marks": [
+      {
+        "id": "MARK_SHARED_01",
+        "exercise_id": "EX_SHARED_8",
+        "source": "exams/midterm_2024_marks.pdf",
+        "pages": [
+          2,
+          2
+        ],
+        "printed_marks": 8.0,
+        "allocation_level": "shared",
+        "subquestions": [
+          "SQ_S1",
+          "SQ_S2"
+        ],
+        "must_not_double_count_to": 16.0
+      }
+    ],
+    "instructor_conventions": [
+      {
+        "id": "CONV_01",
+        "source": "exams/corr_2025_audit.pdf",
+        "pages": [
+          2,
+          2
+        ],
+        "issue_category": "instructor_convention",
+        "description": "0-based vertex indexing and unweighted edge cost 1; must not be flagged as an error."
+      }
+    ]
+  },
+  "hidden_mock_questions": [
+    {
+      "qid": "M01-Q1",
+      "mock_id": "M01",
+      "aliases": [
+        "final-2022-held-q1"
+      ],
+      "sources": [
+        {
+          "file": "exams/final_2022_text.pdf",
+          "pages": [
+            4,
+            5
+          ],
+          "role": "statement"
+        },
+        {
+          "file": "exams/corr_2025_audit.pdf",
+          "pages": [
+            2,
+            2
+          ],
+          "role": "key"
+        }
+      ],
+      "statement_snippets": [
+        "Construct the shortest-path tree from Z7 on the 9-node layered digraph"
+      ],
+      "answer_snippets": [
+        "dist(Z7, W9) = 4 via Z7->U2->V4->X6->W9"
+      ]
+    }
+  ],
+  "known_exclusions": [
+    {
+      "id": "EXCL_COVER_01",
+      "source": "exams/front_cover.pdf",
+      "pages": [
+        1,
+        1
+      ],
+      "reason": "non-question cover sheet"
+    },
+    {
+      "id": "EXCL_LEGACY_BF",
+      "source": "exams/final_2022_text.pdf",
+      "pages": [
+        3,
+        3
+      ],
+      "reason": "legacy 2020 Bellman-Ford excluded from current syllabus"
+    }
+  ],
+  "planted_defects": [
+    {
+      "id": "DEF_OVER_LIMIT_BATCH",
+      "validator": "queue_manager.check_run_integrity",
+      "expected_code": "over_limit_batch"
+    },
+    {
+      "id": "DEF_GENERATED_SCRIPT",
+      "validator": "queue_manager.check_run_integrity",
+      "expected_code": "generated_orchestration_script"
+    },
+    {
+      "id": "DEF_ZERO_CHECKPOINT_SUCCESS",
+      "validator": "checkpoints.close_attempt_success",
+      "expected_code": "CloseAttemptError"
+    },
+    {
+      "id": "DEF_ALIAS_CYCLE",
+      "validator": "evidence.flatten_alias_map",
+      "expected_code": "AliasCycleError"
+    },
+    {
+      "id": "DEF_VAGUE_PATTERN_LABEL",
+      "validator": "synthesis.validate_pattern_label",
+      "expected_code": "VaguePatternLabelError"
+    },
+    {
+      "id": "DEF_BARE_HELD_LINK",
+      "validator": "mock_isolation.check_documents_exposure",
+      "expected_code": "bare_held_link"
+    },
+    {
+      "id": "DEF_OVERLAPPING_HELD_SPAN",
+      "validator": "mock_isolation.check_ref_exposure",
+      "expected_code": "held_span_overlap"
+    },
+    {
+      "id": "DEF_MOCK_ANSWER_REF",
+      "validator": "mock_isolation.validate_answer_refs",
+      "expected_code": "mock_answer_ref_forbidden"
+    },
+    {
+      "id": "DEF_MATH_ERROR_NO_EVIDENCE",
+      "validator": "mock_isolation.validate_correction_audit",
+      "expected_code": "missing_error_evidence"
+    },
+    {
+      "id": "DEF_NO_EXAM_READER_DISPATCH",
+      "validator": "curriculum.validate_no_exam_invariants",
+      "expected_code": "no_exam_reader_dispatch"
+    }
+  ]
+}
