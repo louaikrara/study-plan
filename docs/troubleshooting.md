@@ -28,7 +28,7 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 Or run the direct release command in a PowerShell window without changing global system policies:
 
 ```powershell
-irm https://raw.githubusercontent.com/louaikrara/study-plan/v1.0.0/install.ps1 | iex
+irm https://raw.githubusercontent.com/louaikrara/study-plan/v1.1.0/install.ps1 | iex
 ```
 
 ## Paths with Spaces or Non-ASCII Filenames
@@ -51,4 +51,4 @@ This is a data-loss protection check: one or more checkboxes are marked `[x]` in
 ## Host Without Timers or Subagent Delegation
 
 - `scripts/timer.py` only computes and persists deadlines; it cannot wake an agent or cancel provider runs on its own.
-- If your host runtime does not support subagents, timed callbacks, or task cancellation, either accept the reduced automation noted during intake or use the standalone [`STUDY_PLAN_GEMINI.md`](../assets/STUDY_PLAN_GEMINI.md) workflow with manual fresh-chat review.
+- If your host runtime does not support subagents, timed callbacks, or task cancellation, either accept the reduced automation noted during intake or use the browser guides ([Gemini Web](gemini-web-guide.md), [Claude Web](claude-web-guide.md), [ChatGPT Web](chatgpt-web-guide.md), or [Basic Chat](basic-chat-guide.md)) with manual fresh-chat review.

@@ -10,7 +10,7 @@
   License: Study-Plan Source-Available Attribution and No-Sale License (v1.0)
 
 .EXAMPLE
-  irm https://raw.githubusercontent.com/louaikrara/study-plan/v1.0.0/install.ps1 | iex
+  irm https://raw.githubusercontent.com/louaikrara/study-plan/v1.1.0/install.ps1 | iex
 
 .EXAMPLE
   .\install.ps1 -Agent codex
@@ -28,7 +28,7 @@ param(
     [string]$Agent = "agents",
     [string]$SkillsDir = "",
     [string]$Target = "",
-    [string]$Ref = "v1.0.0",
+    [string]$Ref = "v1.1.0",
     [string]$Source = "",
     [string]$BackupDir = "",
     [switch]$Uninstall,
@@ -52,6 +52,8 @@ $SkillFiles = @(
     "NOTICE",
     "agents/openai.yaml",
     "assets/STUDY_PLAN_GEMINI.md",
+    "assets/STUDY_PLAN_BASIC_CHAT.md",
+    "assets/web-skill/SKILL.md",
     "references/delegation.md",
     "references/intake.md",
     "references/outputs.md",
@@ -75,7 +77,7 @@ Options:
                       antigravity  -> `$HOME\.gemini\antigravity\skills\study-plan
   -SkillsDir DIR    Parent skills directory (installs to DIR\study-plan)
   -Target DIR       Exact destination directory for the skill
-  -Ref REF          Git tag or branch to download (default: v1.0.0)
+  -Ref REF          Git tag or branch to download (default: v1.1.0)
   -Source PATH      Install from a local repo directory or portable .zip file
   -BackupDir DIR    Directory where backups of previous installs are stored
   -NoBackup         Skip creating a backup before update or uninstall

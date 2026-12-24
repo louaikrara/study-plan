@@ -16,6 +16,7 @@ FORBIDDEN_PATTERNS = [
     (re.compile(r"AKIA[0-9A-Z]{16}"), "AWS access key"),
     (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"), "Private key"),
     (re.compile(r"asd exam prep", re.I), "Reference to unrelated local exam folder"),
+    (re.compile(r"\.t3/userdata/attachments/", re.I), "Private T3 attachment path"),
     (re.compile(r"\.exam-prep/exams/batches/"), None),  # allowed in docs/references; not forbidden
 ]
 
@@ -33,6 +34,12 @@ REQUIRED_FILES = [
     "install.ps1",
     "agents/openai.yaml",
     "assets/STUDY_PLAN_GEMINI.md",
+    "assets/STUDY_PLAN_BASIC_CHAT.md",
+    "assets/web-skill/SKILL.md",
+    "docs/gemini-web-guide.md",
+    "docs/claude-web-guide.md",
+    "docs/chatgpt-web-guide.md",
+    "docs/basic-chat-guide.md",
     "references/delegation.md",
     "references/intake.md",
     "references/outputs.md",

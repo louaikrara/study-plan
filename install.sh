@@ -8,7 +8,7 @@ set -euo pipefail
 REPO_OWNER="louaikrara"
 REPO_NAME="study-plan"
 SKILL_NAME="study-plan"
-DEFAULT_REF="v1.0.0"
+DEFAULT_REF="v1.1.0"
 
 ACTION="install"
 AGENT="agents"
@@ -28,6 +28,8 @@ SKILL_FILES=(
   "NOTICE"
   "agents/openai.yaml"
   "assets/STUDY_PLAN_GEMINI.md"
+  "assets/STUDY_PLAN_BASIC_CHAT.md"
+  "assets/web-skill/SKILL.md"
   "references/delegation.md"
   "references/intake.md"
   "references/outputs.md"
@@ -51,7 +53,7 @@ Options:
                         antigravity  -> ~/.gemini/antigravity/skills/study-plan
   --skills-dir DIR    Parent skills directory (installs to DIR/study-plan)
   --target DIR        Exact destination directory for the skill
-  --ref REF           Git tag or branch to download (default: v1.0.0)
+  --ref REF           Git tag or branch to download (default: v1.1.0)
   --source PATH       Install from a local repo directory or portable .zip file
   --backup-dir DIR    Directory where backups of previous installs are stored
   --no-backup         Skip creating a backup before update or uninstall
@@ -61,8 +63,8 @@ Options:
   -h, --help          Show this help message and exit
 
 Examples:
-  curl -fsSL https://raw.githubusercontent.com/louaikrara/study-plan/v1.0.0/install.sh | bash
-  curl -fsSL https://raw.githubusercontent.com/louaikrara/study-plan/v1.0.0/install.sh | bash -s -- --agent codex
+  curl -fsSL https://raw.githubusercontent.com/louaikrara/study-plan/v1.1.0/install.sh | bash
+  curl -fsSL https://raw.githubusercontent.com/louaikrara/study-plan/v1.1.0/install.sh | bash -s -- --agent codex
   ./install.sh --source . --target "$HOME/.agents/skills/study-plan"
   ./install.sh --uninstall --agent agents
 EOF

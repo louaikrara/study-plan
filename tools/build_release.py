@@ -17,6 +17,8 @@ SKILL_FILES = [
     "NOTICE",
     "agents/openai.yaml",
     "assets/STUDY_PLAN_GEMINI.md",
+    "assets/STUDY_PLAN_BASIC_CHAT.md",
+    "assets/web-skill/SKILL.md",
     "references/delegation.md",
     "references/intake.md",
     "references/outputs.md",
@@ -24,6 +26,15 @@ SKILL_FILES = [
     "scripts/checklist.py",
     "scripts/inventory.py",
     "scripts/timer.py",
+]
+
+# Web-compatible Skill ZIP (for Claude.ai and compatible Agent Skills ZIP uploaders):
+# Root folder matches skill name (`study-plan/`), plain-text `.md`/`.txt` files only,
+# zero local scripts or hidden files.
+WEB_SKILL_ZIP_ENTRIES = [
+    ("study-plan/SKILL.md", "assets/web-skill/SKILL.md"),
+    ("study-plan/LICENSE.txt", "LICENSE"),
+    ("study-plan/NOTICE.txt", "NOTICE"),
 ]
 
 
@@ -35,36 +46,52 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def _write_deterministic_zip(zip_path: Path, entries: list[tuple[str, Path]]) -> None:
+    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+        for arcname, src in sorted(entries, key=lambda item: item[0]):
+            if not src.is_file():
+                raise FileNotFoundError(f"Missing required release file: {src}")
+            info = zipfile.ZipInfo(filename=arcname, date_time=(2026, 1, 1, 0, 0, 0))
+            info.compress_type = zipfile.ZIP_DEFLATED
+            info.external_attr = 0o644 << 16
+            zf.writestr(info, src.read_bytes())
+
+
 def build_release(out_dir: Path, version: str | None = None) -> dict[str, Path]:
     ver = (version or (ROOT / "VERSION").read_text(encoding="utf-8").strip()).lstrip("v")
     tag = f"v{ver}"
     out_dir.mkdir(parents=True, exist_ok=True)
 
     zip_path = out_dir / f"study-plan-{tag}.zip"
+    web_zip_path = out_dir / f"study-plan-web-skill-{tag}.zip"
     gemini_path = out_dir / "STUDY_PLAN_GEMINI.md"
+    basic_chat_path = out_dir / "STUDY_PLAN_BASIC_CHAT.md"
     sums_path = out_dir / "SHA256SUMS.txt"
 
-    # Build deterministic ZIP archive (fixed timestamp & sorted entries)
-    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
-        for rel in sorted(SKILL_FILES):
-            src = ROOT / rel
-            if not src.is_file():
-                raise FileNotFoundError(f"Missing required release file: {rel}")
-            info = zipfile.ZipInfo(filename=f"study-plan/{rel}", date_time=(2026, 1, 1, 0, 0, 0))
-            info.compress_type = zipfile.ZIP_DEFLATED
-            info.external_attr = 0o644 << 16
-            zf.writestr(info, src.read_bytes())
+    _write_deterministic_zip(
+        zip_path,
+        [(f"study-plan/{rel}", ROOT / rel) for rel in SKILL_FILES],
+    )
+    _write_deterministic_zip(
+        web_zip_path,
+        [(arcname, ROOT / src_rel) for arcname, src_rel in WEB_SKILL_ZIP_ENTRIES],
+    )
 
     shutil.copyfile(ROOT / "assets" / "STUDY_PLAN_GEMINI.md", gemini_path)
+    shutil.copyfile(ROOT / "assets" / "STUDY_PLAN_BASIC_CHAT.md", basic_chat_path)
 
-    lines = [
-        f"{sha256_file(zip_path)}  {zip_path.name}",
-        f"{sha256_file(gemini_path)}  {gemini_path.name}",
-    ]
+    artifact_list = [zip_path, web_zip_path, gemini_path, basic_chat_path]
+    lines = [f"{sha256_file(p)}  {p.name}" for p in artifact_list]
     with sums_path.open("w", encoding="utf-8", newline="\n") as f:
         f.write("\n".join(lines) + "\n")
 
-    return {"zip": zip_path, "gemini": gemini_path, "checksums": sums_path}
+    return {
+        "zip": zip_path,
+        "web_zip": web_zip_path,
+        "gemini": gemini_path,
+        "basic_chat": basic_chat_path,
+        "checksums": sums_path,
+    }
 
 
 def main() -> int:
