@@ -6,7 +6,35 @@ The inventory indexes non-hidden regular files, skipping symlinks, generated roo
 
 Create exams/assignments.json under .exam-prep with path, content hash, page span, predicted assessment ID, owner, units, attempt and status. Group statements, continuation photos and solutions. Exact duplicates share a report. Compare near duplicates by year, question text, numbers and diagrams before counting. Track question aliases even across differently cropped scans. Keep uncertain matches separate and flag them.
 
-Estimate one unit per text page, two per photo or scan, three per dense handwritten or diagram-heavy page. Add half a unit for a correction page. Sample the slowest type early. Give the heaviest group to the least-loaded eligible reader first. Target 6–12 units per batch. Split huge scans by logical pages and reconcile overlapping questions once. Cap live workers at agreed concurrency and host capacity. Let fast workers take the next queued batch. Use small page renders for triage, higher resolution crops for ambiguous detail. Never discard unreadable formulas or diagrams silently.
+## Workload estimation and rolling dispatch
+
+Use the reusable queue helper (`scripts/queue_manager.py`) and persist queue state at `.exam-prep/queue.json` (parent is the sole writer). Never generate subject-specific orchestration scripts for routine batching or dispatch; keep student-provided practical (TP) code registered in `.exam-prep/inventory.json` distinct from runner-created helper scripts.
+
+### Batch sizing and workload estimation
+
+- Score **1.0** unit per text page, **2.0** per ordinary scan or photo, **3.0** per dense or handwritten page, and **+0.5** per correction page.
+- Count shared context once per unique context ID; reference it by ID on later batches rather than repeatedly sending unrelated pages.
+- Initial targets: 3–5 ordinary photographed files, 2–3 dense handwritten pages (including corrections), 6–10 ordinary text PDF pages (up to 8 correction pages), or 4–6 ordinary scan pages (3–4 correction pages).
+- **Hard ceilings override page-count targets:** keep every batch `<= 12.0` units and `<= 5` files (aiming for 6–12 units, allowing smaller tails). Five dense correction pages cost 17.5 units and split into 3 pages (10.5) and 2 pages (7.0).
+- Reject any batch over either limit unless it carries an explicit `indivisible_exception` with non-empty `reason`, `coverage_boundary`, and `checkpoint_plan`.
+- Group strongly matching statements and corrections before dispatch, split large compilations at coherent boundaries (assessment or exercise ranges), and do not split tiny archives merely to occupy five slots.
+- Sample uncertain scans early, prioritize relevant recent papers and long eligible batches to avoid a slow tail, avoid starving older papers (aging promotes skipped older batches), and retain `original_units` alongside measured elapsed time for tuning.
+
+### Rolling five-slot dispatch
+
+- Enforce one global concurrency cap across readers, solution specialists, and retries: `min(5, student_limit, host_capacity, resource_limit)`. The parent never occupies a child slot, and workers cannot delegate further.
+- Count `claimed`, `starting`, `running`, `active`, `cancellation_pending`, and `timed_out_unconfirmed` attempts against the cap until host termination is confirmed.
+- Before launching, atomically claim the next eligible batch with a unique per-attempt `idempotency_key` and persist `.exam-prep/queue.json`. Reconcile crashes between claim and launch against the host without reusing a spent `idempotency_key`.
+- On every per-child terminal event, validate the return, record coverage, queue expensive semantic reconciliation separately (so it never holds a reader slot), release the slot exactly once, and immediately dispatch the next eligible batch within the same event-handling cycle. On simultaneous completions, refill all freed slots exactly once. Ignore duplicate, replayed, and delayed returns without double-releasing or overwriting accepted evidence.
+- Do not dispatch while required approvals are pending, data-sharing grants are missing, provider quota is exhausted, or spending/runtime ceilings are reached. Record explicit `idle_reasons` whenever eligible work waits behind idle slots, and preserve accepted outcomes and pending spans durably.
+- Use `check_run_integrity` to reject undocumented over-limit batches and generated orchestration scripts.
+
+### Group-only hosts and zero-slot fallback
+
+- On `group_only` hosts (results delivered only per whole group), disclose the limitation before dispatch, form small matched-duration groups within the global cap, refill only at the first available group return, and report `execution_mode: "group_only"` with `per_worker_refill_claimed: false`.
+- On zero-slot hosts (`effective_cap == 0`), never spawn delegated children or fail silently; record `idle_reasons` with `zero_slot_manual_fallback` and offer the guided manual route.
+
+Use small page renders for triage, higher resolution crops for ambiguous detail. Never discard unreadable formulas or diagrams silently.
 
 ## Timer protocol
 
