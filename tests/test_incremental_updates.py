@@ -350,6 +350,68 @@ class TestSolutionRetirementD22(unittest.TestCase):
             tasks = json.loads((root / ".exam-prep" / "tasks.json").read_text(encoding="utf-8"))
             self.assertEqual(len(tasks["tasks"][0]["answer_refs"]), 1)
 
+    def test_d22_refuses_retirement_of_symlinked_targets_without_side_effects(self) -> None:
+        import os
+        from scripts import subject_state, updates
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            outside = base / "outside.md"
+            outside.write_text("student secret\n", encoding="utf-8")
+
+            # Valid symlink at STUDY_SOLUTIONS.md
+            root = base / "subj-valid"
+            root.mkdir()
+            self._solutions_subject(root, owned=True)
+            sol = root / "STUDY_SOLUTIONS.md"
+            sol.unlink()
+            os.symlink(outside, sol)
+            res = updates.disable_solutions(root)
+            self.assertFalse(res["ok"], res)
+            self.assertEqual(res["code"], "unsafe_symlink")
+            self.assertTrue(sol.is_symlink())
+            self.assertEqual(outside.read_text(encoding="utf-8"), "student secret\n")
+            self.assertFalse((root / ".exam-prep" / "archive").exists())
+            self.assertEqual(subject_state.ArtifactRegistry(root).get("A-SOL")["status"], "active")
+            tasks = json.loads((root / ".exam-prep" / "tasks.json").read_text(encoding="utf-8"))
+            self.assertEqual(len(tasks["tasks"][0]["answer_refs"]), 1)
+
+            # Broken symlink at STUDY_SOLUTIONS.md
+            broken_root = base / "subj-broken"
+            broken_root.mkdir()
+            self._solutions_subject(broken_root, owned=True)
+            broken_sol = broken_root / "STUDY_SOLUTIONS.md"
+            broken_sol.unlink()
+            os.symlink(base / "does-not-exist.md", broken_sol)
+            res_broken = updates.disable_solutions(broken_root)
+            self.assertFalse(res_broken["ok"], res_broken)
+            self.assertEqual(res_broken["code"], "unsafe_symlink")
+            self.assertTrue(broken_sol.is_symlink())
+            self.assertEqual(subject_state.ArtifactRegistry(broken_root).get("A-SOL")["status"], "active")
+            tasks_broken = json.loads((broken_root / ".exam-prep" / "tasks.json").read_text(encoding="utf-8"))
+            self.assertEqual(len(tasks_broken["tasks"][0]["answer_refs"]), 1)
+
+            # Symlinked parent directory for an owned artifact
+            dir_root = base / "subj-parent"
+            dir_root.mkdir()
+            _write_subject(dir_root)
+            outside_dir = base / "outside-dir"
+            outside_dir.mkdir()
+            outside_target = outside_dir / "STUDY_SOLUTIONS.md"
+            outside_target.write_text("do not touch\n", encoding="utf-8")
+            os.symlink(outside_dir, dir_root / "linked")
+            subject_state.ArtifactRegistry(dir_root).register(
+                artifact_id="A-LINKED", kind="STUDY_SOLUTIONS.md", revision=1,
+                locator="linked/STUDY_SOLUTIONS.md", exposure_rule="post_attempt",
+            )
+            res_parent = updates.retire_owned_artifact(dir_root, artifact_id="A-LINKED", reason="test")
+            self.assertFalse(res_parent["ok"], res_parent)
+            self.assertEqual(res_parent["code"], "unsafe_symlink")
+            self.assertTrue((dir_root / "linked").is_symlink())
+            self.assertEqual(outside_target.read_text(encoding="utf-8"), "do not touch\n")
+            self.assertFalse((dir_root / ".exam-prep" / "archive").exists())
+            self.assertEqual(subject_state.ArtifactRegistry(dir_root).get("A-LINKED")["status"], "active")
+
     def test_d22_mock_answer_refs_entry_is_rejected(self) -> None:
         from scripts import mock_isolation
 
@@ -455,6 +517,48 @@ class TestDisposableRendersE04(unittest.TestCase):
             self.assertTrue((renders / "unrelated-user-file.txt").is_file())
             self.assertEqual((root / "my-notes.txt").read_text(encoding="utf-8"), "student notes\n")
 
+    def test_e04_reregistering_render_id_with_new_filename_does_not_orphan_old_file(self) -> None:
+        from scripts import updates
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "subj"
+            root.mkdir()
+            self._renders_subject(root)
+            first = updates.register_disposable_render(
+                root, render_id="page-001", filename="page-old.png", content=b"old-pixels",
+            )
+            old_path = root / first["locator"]
+            self.assertTrue(old_path.is_file())
+            second = updates.register_disposable_render(
+                root, render_id="page-001", filename="page-new.png", content=b"new-pixels",
+            )
+            self.assertTrue(second["ok"], second)
+            self.assertFalse(old_path.exists())
+            self.assertEqual((root / second["locator"]).read_bytes(), b"new-pixels")
+            manifest = json.loads(
+                (root / ".exam-prep" / "renders" / "manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(manifest["renders"]["page-001"]["locator"], second["locator"])
+
+    def test_e04_repeat_cleanup_does_not_report_already_cleaned_as_retained(self) -> None:
+        from scripts import updates
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "subj"
+            root.mkdir()
+            self._renders_subject(root)
+            updates.register_disposable_render(
+                root, render_id="page-001", filename="page-001.png", content=b"pixels",
+            )
+            first = updates.cleanup_disposable_renders(root, retention="remove", validated=True)
+            self.assertTrue(first["ok"], first)
+            self.assertEqual(first["removed"], ["page-001"])
+            self.assertEqual(first["retained"], [])
+            second = updates.cleanup_disposable_renders(root, retention="remove", validated=True)
+            self.assertTrue(second["ok"], second)
+            self.assertEqual(second["removed"], [])
+            self.assertEqual(second["retained"], [])
+            self.assertEqual(second["already_cleaned"], ["page-001"])
+
     def test_e04_keep_retention_preserves_renders_for_debugging(self) -> None:
         from scripts import updates
 
@@ -489,6 +593,513 @@ class TestDisposableRendersE04(unittest.TestCase):
             self.assertEqual(res["removed"], [])
             self.assertTrue((root / "my-notes.txt").is_file())
             self.assertIn("unsafe_locator", {s["reason"] for s in res["skipped"]})
+
+    def test_e04_cleanup_rejects_symlinked_and_traversal_entries_before_resolving(self) -> None:
+        import os
+        from scripts import updates
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            outside_dir = base / "outside-dir"
+            outside_dir.mkdir()
+            outside_file = outside_dir / "secret.txt"
+            outside_file.write_text("outside secret\n", encoding="utf-8")
+
+            root = base / "subj"
+            root.mkdir()
+            renders = self._renders_subject(root)
+            in_root_target = renders / "unrelated-user-file.txt"
+            valid_reg = updates.register_disposable_render(
+                root, render_id="valid-01", filename="ok.png", content=b"ok-bytes",
+            )
+            self.assertTrue(valid_reg["ok"], valid_reg)
+
+            # Destination symlink pointing to an unrelated file inside renders/
+            dest_in = renders / "dest-in"
+            dest_in.mkdir()
+            dest_in_link = dest_in / "alias.png"
+            os.symlink(in_root_target, dest_in_link)
+
+            # Destination symlink pointing outside the subject root
+            dest_out = renders / "dest-out"
+            dest_out.mkdir()
+            dest_out_link = dest_out / "alias.png"
+            os.symlink(outside_file, dest_out_link)
+
+            # Dangling destination symlink pointing inside and outside
+            dest_dangling = renders / "dest-dangling"
+            dest_dangling.mkdir()
+            dangling_in = dest_dangling / "in.png"
+            dangling_out = dest_dangling / "out.png"
+            os.symlink(renders / "never-existed.png", dangling_in)
+            os.symlink(outside_dir / "never-existed.png", dangling_out)
+
+            # Parent directory symlink pointing to renders/ (in-root target) and outside dir
+            parent_in_link = renders / "parent-in"
+            os.symlink(renders, parent_in_link)
+            parent_out_link = renders / "parent-out"
+            os.symlink(outside_dir, parent_out_link)
+            parent_dangling_link = renders / "parent-dangling"
+            os.symlink(outside_dir / "missing-dir", parent_dangling_link)
+
+            manifest_path = renders / "manifest.json"
+            doc = json.loads(manifest_path.read_text(encoding="utf-8"))
+            unsafe_entries = {
+                "dest-in": ".exam-prep/renders/dest-in/alias.png",
+                "dest-out": ".exam-prep/renders/dest-out/alias.png",
+                "dangling-in": ".exam-prep/renders/dest-dangling/in.png",
+                "dangling-out": ".exam-prep/renders/dest-dangling/out.png",
+                "parent-in": ".exam-prep/renders/parent-in/unrelated-user-file.txt",
+                "parent-out": ".exam-prep/renders/parent-out/secret.txt",
+                "parent-dangling": ".exam-prep/renders/parent-dangling/file.png",
+                "dotdot": ".exam-prep/renders/dest-in/../unrelated-user-file.txt",
+            }
+            for rid, loc in unsafe_entries.items():
+                doc["renders"][rid] = {"locator": loc, "status": "disposable"}
+            manifest_path.write_text(json.dumps(doc) + "\n", encoding="utf-8")
+
+            res = updates.cleanup_disposable_renders(root, retention="remove", validated=True)
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(res["removed"], ["valid-01"])
+            self.assertFalse((root / valid_reg["locator"]).exists())
+            self.assertEqual(sorted(res["retained"]), sorted(unsafe_entries.keys()))
+            skipped = {s["render_id"]: s["reason"] for s in res["skipped"]}
+            for rid in unsafe_entries:
+                self.assertEqual(skipped.get(rid), "unsafe_locator", f"{rid}: {skipped}")
+
+            # Every unrelated target and symlink must remain untouched.
+            self.assertEqual(in_root_target.read_text(encoding="utf-8"), "mine\n")
+            self.assertEqual(outside_file.read_text(encoding="utf-8"), "outside secret\n")
+            self.assertEqual((root / "my-notes.txt").read_text(encoding="utf-8"), "student notes\n")
+            for link in (
+                dest_in_link, dest_out_link, dangling_in, dangling_out,
+                parent_in_link, parent_out_link, parent_dangling_link,
+            ):
+                self.assertTrue(link.is_symlink(), f"Expected symlink preserved: {link}")
+
+            # Manifest entries for skipped unsafe items must not be marked cleaned.
+            after_doc = json.loads(manifest_path.read_text(encoding="utf-8"))
+            for rid in unsafe_entries:
+                self.assertEqual(after_doc["renders"][rid]["status"], "disposable", rid)
+
+    def test_e04_cleanup_rejects_state_render_root_and_manifest_symlinks(self) -> None:
+        import os
+        from scripts import updates
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            outside_dir = base / "outside-renders"
+            outside_dir.mkdir()
+            outside_file = outside_dir / "real.png"
+            outside_file.write_text("keep\n", encoding="utf-8")
+            outside_manifest = outside_dir / "manifest.json"
+            outside_manifest.write_text(
+                json.dumps({
+                    "schema_version": "1.2.0",
+                    "renders": {
+                        "trap": {"locator": ".exam-prep/renders/trap/real.png", "status": "disposable"},
+                    },
+                }) + "\n",
+                encoding="utf-8",
+            )
+
+            cases = [
+                ("manifest-in", "manifest", "inside"),
+                ("manifest-out", "manifest", "outside"),
+                ("manifest-dangling", "manifest", "dangling"),
+                ("renders-in", "renders", "inside"),
+                ("renders-out", "renders", "outside"),
+                ("renders-dangling", "renders", "dangling"),
+                ("state-in", "state", "inside"),
+                ("state-out", "state", "outside"),
+                ("state-dangling", "state", "dangling"),
+            ]
+            for label, component, mode in cases:
+                with self.subTest(case=label):
+                    root = base / label
+                    root.mkdir()
+                    (root / "my-notes.txt").write_text("student notes\n", encoding="utf-8")
+                    if component == "state":
+                        link = root / ".exam-prep"
+                        if mode == "inside":
+                            target = root / "in-state"
+                            (target / "renders" / "trap").mkdir(parents=True)
+                            (target / "renders" / "trap" / "real.png").write_text("keep\n", encoding="utf-8")
+                            (target / "renders" / "manifest.json").write_text(
+                                outside_manifest.read_text(encoding="utf-8"), encoding="utf-8",
+                            )
+                            os.symlink(target, link)
+                        elif mode == "outside":
+                            ext_state = base / f"{label}-ext"
+                            (ext_state / "renders" / "trap").mkdir(parents=True)
+                            (ext_state / "renders" / "trap" / "real.png").write_text("keep\n", encoding="utf-8")
+                            (ext_state / "renders" / "manifest.json").write_text(
+                                outside_manifest.read_text(encoding="utf-8"), encoding="utf-8",
+                            )
+                            os.symlink(ext_state, link)
+                        else:
+                            os.symlink(base / f"{label}-missing", link)
+                    elif component == "renders":
+                        state = root / ".exam-prep"
+                        state.mkdir()
+                        link = state / "renders"
+                        if mode == "inside":
+                            target = root / "in-renders"
+                            (target / "trap").mkdir(parents=True)
+                            (target / "trap" / "real.png").write_text("keep\n", encoding="utf-8")
+                            (target / "manifest.json").write_text(
+                                outside_manifest.read_text(encoding="utf-8"), encoding="utf-8",
+                            )
+                            os.symlink(target, link)
+                        elif mode == "outside":
+                            ext_renders = base / f"{label}-ext"
+                            (ext_renders / "trap").mkdir(parents=True)
+                            (ext_renders / "trap" / "real.png").write_text("keep\n", encoding="utf-8")
+                            (ext_renders / "manifest.json").write_text(
+                                outside_manifest.read_text(encoding="utf-8"), encoding="utf-8",
+                            )
+                            os.symlink(ext_renders, link)
+                        else:
+                            os.symlink(base / f"{label}-missing", link)
+                    else:
+                        renders = root / ".exam-prep" / "renders"
+                        (renders / "trap").mkdir(parents=True)
+                        (renders / "trap" / "real.png").write_text("keep\n", encoding="utf-8")
+                        link = renders / "manifest.json"
+                        if mode == "inside":
+                            in_manifest = root / "in-manifest.json"
+                            in_manifest.write_text(
+                                outside_manifest.read_text(encoding="utf-8"), encoding="utf-8",
+                            )
+                            os.symlink(in_manifest, link)
+                        elif mode == "outside":
+                            os.symlink(outside_manifest, link)
+                        else:
+                            os.symlink(base / f"{label}-missing.json", link)
+
+                    manifest_before = link.read_bytes() if (component == "manifest" and mode != "dangling") else None
+                    res = updates.cleanup_disposable_renders(root, retention="remove", validated=True)
+                    self.assertFalse(res["ok"], res)
+                    self.assertEqual(res["code"], "unsafe_symlink", res)
+                    self.assertEqual(res["removed"], [])
+                    self.assertTrue(link.is_symlink())
+                    if manifest_before is not None:
+                        self.assertEqual(link.read_bytes(), manifest_before)
+                    if component == "manifest":
+                        self.assertEqual((renders / "trap" / "real.png").read_text(encoding="utf-8"), "keep\n")
+                    elif component == "renders" and mode != "dangling":
+                        self.assertEqual((link / "trap" / "real.png").read_text(encoding="utf-8"), "keep\n")
+                    elif component == "state" and mode != "dangling":
+                        self.assertEqual((link / "renders" / "trap" / "real.png").read_text(encoding="utf-8"), "keep\n")
+                    self.assertEqual((root / "my-notes.txt").read_text(encoding="utf-8"), "student notes\n")
+
+    def test_e04_register_rejects_state_render_root_parent_dest_and_manifest_symlinks(self) -> None:
+        import os
+        import stat
+        import subprocess
+        from scripts import updates
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            outside_dir = base / "outside"
+            outside_dir.mkdir()
+            outside_dir.chmod(0o755)
+            outside_mode = stat.S_IMODE(outside_dir.stat().st_mode)
+            outside_file = outside_dir / "secret.png"
+            outside_file.write_bytes(b"original-outside")
+            outside_manifest = outside_dir / "manifest.json"
+            outside_manifest.write_text('{"schema_version": "1.2.0", "renders": {}}\n', encoding="utf-8")
+
+            cases = [
+                ("dest-in", "dest", "inside"),
+                ("dest-out", "dest", "outside"),
+                ("dest-dangling-in", "dest", "dangling_in"),
+                ("dest-dangling-out", "dest", "dangling_out"),
+                ("parent-in", "parent", "inside"),
+                ("parent-out", "parent", "outside"),
+                ("parent-dangling-out", "parent", "dangling_out"),
+                ("renders-in", "renders", "inside"),
+                ("renders-out", "renders", "outside"),
+                ("renders-dangling-out", "renders", "dangling_out"),
+                ("state-in", "state", "inside"),
+                ("state-out", "state", "outside"),
+                ("state-dangling-out", "state", "dangling_out"),
+                ("manifest-in", "manifest", "inside"),
+                ("manifest-out", "manifest", "outside"),
+                ("manifest-dangling-out", "manifest", "dangling_out"),
+            ]
+            for label, component, mode in cases:
+                with self.subTest(case=label):
+                    root = base / label
+                    root.mkdir()
+                    (root / "my-notes.txt").write_text("student notes\n", encoding="utf-8")
+                    missing_file = base / f"{label}-should-not-exist.png"
+                    missing_dir = base / f"{label}-should-not-exist-dir"
+                    in_dir = root / "in-dir"
+                    in_file = root / "in-target.png"
+                    if component == "state":
+                        link = root / ".exam-prep"
+                        if mode == "inside":
+                            in_dir.mkdir()
+                            in_dir.chmod(0o755)
+                            os.symlink(in_dir, link)
+                        elif mode == "outside":
+                            os.symlink(outside_dir, link)
+                        else:
+                            os.symlink(missing_dir, link)
+                    elif component == "renders":
+                        (root / ".exam-prep").mkdir()
+                        link = root / ".exam-prep" / "renders"
+                        if mode == "inside":
+                            in_dir.mkdir()
+                            in_dir.chmod(0o755)
+                            os.symlink(in_dir, link)
+                        elif mode == "outside":
+                            os.symlink(outside_dir, link)
+                        else:
+                            os.symlink(missing_dir, link)
+                    elif component == "parent":
+                        renders = root / ".exam-prep" / "renders"
+                        renders.mkdir(parents=True)
+                        link = renders / "page-001"
+                        if mode == "inside":
+                            in_dir.mkdir()
+                            in_dir.chmod(0o755)
+                            os.symlink(in_dir, link)
+                        elif mode == "outside":
+                            os.symlink(outside_dir, link)
+                        else:
+                            os.symlink(missing_dir, link)
+                    elif component == "manifest":
+                        renders = root / ".exam-prep" / "renders"
+                        renders.mkdir(parents=True)
+                        link = renders / "manifest.json"
+                        if mode == "inside":
+                            in_file.write_text('{"schema_version": "1.2.0", "renders": {}}\n', encoding="utf-8")
+                            os.symlink(in_file, link)
+                        elif mode == "outside":
+                            os.symlink(outside_manifest, link)
+                        else:
+                            os.symlink(missing_file, link)
+                    else:
+                        parent = root / ".exam-prep" / "renders" / "page-001"
+                        parent.mkdir(parents=True)
+                        link = parent / "page-001.png"
+                        if mode == "inside":
+                            in_file.write_bytes(b"original-inside")
+                            os.symlink(in_file, link)
+                        elif mode == "outside":
+                            os.symlink(outside_file, link)
+                        elif mode == "dangling_in":
+                            missing_file = root / f"{label}-missing-in.png"
+                            os.symlink(missing_file, link)
+                        else:
+                            os.symlink(missing_file, link)
+
+                    in_dir_mode = stat.S_IMODE(in_dir.stat().st_mode) if in_dir.exists() else None
+                    manifest_path_case = root / ".exam-prep" / "renders" / "manifest.json"
+                    manifest_before_case = (
+                        manifest_path_case.read_bytes()
+                        if component != "manifest" and manifest_path_case.exists()
+                        else None
+                    )
+                    res = updates.register_disposable_render(
+                        root, render_id="page-001", filename="page-001.png", content=b"overwrite!",
+                    )
+                    self.assertFalse(res["ok"], res)
+                    self.assertEqual(res["code"], "unsafe_symlink", res)
+                    self.assertTrue(link.is_symlink())
+                    self.assertFalse(missing_file.exists())
+                    self.assertFalse(missing_dir.exists())
+                    self.assertEqual(outside_file.read_bytes(), b"original-outside")
+                    self.assertEqual(
+                        outside_manifest.read_text(encoding="utf-8"),
+                        '{"schema_version": "1.2.0", "renders": {}}\n',
+                    )
+                    self.assertEqual(stat.S_IMODE(outside_dir.stat().st_mode), outside_mode)
+                    if in_dir_mode is not None:
+                        self.assertEqual(stat.S_IMODE(in_dir.stat().st_mode), in_dir_mode)
+                    if component == "dest" and mode == "inside":
+                        self.assertEqual(in_file.read_bytes(), b"original-inside")
+                    if component == "manifest" and mode == "inside":
+                        self.assertEqual(
+                            in_file.read_text(encoding="utf-8"),
+                            '{"schema_version": "1.2.0", "renders": {}}\n',
+                        )
+                    if component != "manifest":
+                        if manifest_before_case is None:
+                            self.assertFalse(
+                                manifest_path_case.exists(),
+                                f"manifest should not be created on rejected case {label}",
+                            )
+                        else:
+                            self.assertEqual(manifest_path_case.read_bytes(), manifest_before_case)
+                    self.assertEqual((root / "my-notes.txt").read_text(encoding="utf-8"), "student notes\n")
+
+            # Re-registering when old_locator points to a symlink leaves symlink and in-root target intact.
+            re_root = base / "reregister"
+            re_root.mkdir()
+            re_renders = self._renders_subject(re_root)
+            victim = re_renders / "unrelated-user-file.txt"
+            old_dir = re_renders / "page-001"
+            old_dir.mkdir()
+            old_link = old_dir / "old.png"
+            os.symlink(victim, old_link)
+            manifest_path = re_renders / "manifest.json"
+            manifest_path.write_text(
+                json.dumps({
+                    "schema_version": "1.2.0",
+                    "renders": {
+                        "page-001": {"locator": ".exam-prep/renders/page-001/old.png", "status": "disposable"},
+                    },
+                }) + "\n",
+                encoding="utf-8",
+            )
+            re_res = updates.register_disposable_render(
+                re_root, render_id="page-001", filename="new.png", content=b"new-bytes",
+            )
+            self.assertTrue(re_res["ok"], re_res)
+            self.assertTrue(old_link.is_symlink())
+            self.assertEqual(victim.read_text(encoding="utf-8"), "mine\n")
+            self.assertEqual((re_root / re_res["locator"]).read_bytes(), b"new-bytes")
+
+            # CLI exits non-zero when refusing a symlinked destination.
+            src = base / "page-001.png"
+            src.write_bytes(b"cli-bytes")
+            proc = subprocess.run(
+                [sys.executable, str(ROOT / "scripts" / "updates.py"),
+                 "register-render", "--root", str(base / "dest-out"),
+                 "--id", "page-001", "--file", str(src)],
+                capture_output=True, text=True, encoding="utf-8", check=False,
+            )
+            self.assertNotEqual(proc.returncode, 0, proc.stdout)
+            payload = json.loads(proc.stdout)
+            self.assertFalse(payload["ok"])
+            self.assertEqual(payload["code"], "unsafe_symlink")
+            self.assertEqual(outside_file.read_bytes(), b"original-outside")
+
+    def test_e04_register_rejects_reserved_backslash_and_invalid_filenames_without_writes(self) -> None:
+        from scripts import updates
+
+        invalid_names = [
+            "manifest.json",
+            "manifest.json ",
+            "page-001.png ",
+            "page-001.png\n",
+            "",
+            "   ",
+            ".",
+            "..",
+            "a\x00b.png",
+            r"a\b.png",
+            r"..\evil.png",
+            r"C:\tmp\page-001.png",
+            "C:page-001.png",
+            "sub/page-001.png",
+            "sub/manifest.json",
+            "/tmp/page-001.png",
+            "../evil.png",
+            "page-001.png/",
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            # Fresh subject: no .exam-prep/renders directory or manifest created on rejection.
+            fresh = base / "fresh"
+            fresh.mkdir()
+            for bad in invalid_names:
+                with self.subTest(phase="fresh", filename=bad):
+                    with self.assertRaises(ValueError):
+                        updates.register_disposable_render(
+                            fresh, render_id="page-001", filename=bad, content=b"bad",
+                        )
+                    self.assertFalse((fresh / ".exam-prep").exists())
+
+            # Existing render + manifest: invalid re-registration leaves both untouched.
+            existing = base / "existing"
+            existing.mkdir()
+            self._renders_subject(existing)
+            good = updates.register_disposable_render(
+                existing, render_id="page-001", filename="page-001.png", content=b"keep-me",
+            )
+            self.assertTrue(good["ok"], good)
+            manifest_path = existing / ".exam-prep" / "renders" / "manifest.json"
+            manifest_before = manifest_path.read_bytes()
+            good_path = existing / good["locator"]
+            for bad in invalid_names:
+                with self.subTest(phase="reregister", filename=bad):
+                    with self.assertRaises(ValueError):
+                        updates.register_disposable_render(
+                            existing, render_id="page-001", filename=bad, content=b"overwrite",
+                        )
+                    self.assertEqual(good_path.read_bytes(), b"keep-me")
+                    self.assertEqual(manifest_path.read_bytes(), manifest_before)
+
+    def test_e04_register_preserves_valid_filenames_and_cli_rejects_bad_filenames(self) -> None:
+        import os
+        import subprocess
+        from scripts import updates
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            root = base / "subj"
+            root.mkdir()
+            self._renders_subject(root)
+
+            # Valid filenames (including Unicode, brackets, spaces, dots) register and clean up.
+            valid_cases = [
+                ("u1", "examen-été [1].png"),
+                ("u2", "page 1.png"),
+                ("u3", "a.b.c.png"),
+                ("u4", ".hidden.png"),
+            ]
+            for rid, fname in valid_cases:
+                with self.subTest(valid_filename=fname):
+                    reg = updates.register_disposable_render(
+                        root, render_id=rid, filename=fname, content=b"ok",
+                    )
+                    self.assertTrue(reg["ok"], reg)
+                    self.assertEqual(reg["locator"], f".exam-prep/renders/{rid}/{fname}")
+                    self.assertTrue((root / reg["locator"]).is_file())
+            cleaned = updates.cleanup_disposable_renders(root, retention="remove", validated=True)
+            self.assertTrue(cleaned["ok"], cleaned)
+            self.assertEqual(sorted(cleaned["removed"]), [rid for rid, _ in valid_cases])
+            self.assertEqual(cleaned["skipped"], [])
+
+            # CLI accepts a path to a valid basename and rejects reserved/backslash basenames.
+            src_dir = base / "src"
+            src_dir.mkdir()
+            valid_src = src_dir / "page-001.png"
+            valid_src.write_bytes(b"cli-ok")
+            ok_proc = subprocess.run(
+                [sys.executable, str(ROOT / "scripts" / "updates.py"),
+                 "register-render", "--root", str(root),
+                 "--id", "cli-ok", "--file", str(valid_src)],
+                capture_output=True, text=True, encoding="utf-8", check=False,
+            )
+            self.assertEqual(ok_proc.returncode, 0, ok_proc.stdout + ok_proc.stderr)
+            ok_payload = json.loads(ok_proc.stdout)
+            self.assertTrue(ok_payload["ok"], ok_payload)
+            self.assertEqual(ok_payload["locator"], ".exam-prep/renders/cli-ok/page-001.png")
+
+            cli_fresh = base / "cli-fresh"
+            cli_fresh.mkdir()
+            bad_cli_names = ["manifest.json"]
+            if os.name != "nt":
+                bad_cli_names.append(r"a\b.png")
+            for bad_name in bad_cli_names:
+                with self.subTest(cli_bad=bad_name):
+                    bad_src = src_dir / bad_name
+                    bad_src.write_bytes(b"cli-bad")
+                    proc = subprocess.run(
+                        [sys.executable, str(ROOT / "scripts" / "updates.py"),
+                         "register-render", "--root", str(cli_fresh),
+                         "--id", "cli-bad", "--file", str(bad_src)],
+                        capture_output=True, text=True, encoding="utf-8", check=False,
+                    )
+                    self.assertNotEqual(proc.returncode, 0, proc.stdout)
+                    payload = json.loads(proc.stdout)
+                    self.assertFalse(payload["ok"], payload)
+                    self.assertFalse((cli_fresh / ".exam-prep").exists())
 
 
 class TestRunReport(unittest.TestCase):
@@ -554,6 +1165,29 @@ class TestRunReport(unittest.TestCase):
         self.assertEqual(report["usage"]["input_tokens"]["status"], "provider_reported")
         self.assertEqual(report["usage"]["cost"]["value"], 0.42)
         self.assertEqual(report["usage"]["cost"]["unit"], "USD")
+
+    def test_report_distinguishes_absent_timing_from_measured_zero(self) -> None:
+        from scripts import updates
+
+        empty = updates.build_run_report(wall_seconds=10, attempts=[])
+        self.assertIsNone(empty["summed_worker_time_s"])
+        self.assertIsNone(empty["active_processing_s"])
+        self.assertIn("- Summed worker time: unavailable", empty["summary_text"])
+        self.assertIn("- Active processing: unavailable", empty["summary_text"])
+
+        untimed = updates.build_run_report(
+            attempts=[{"attempt_id": "a1", "status": "completed"}],
+        )
+        self.assertIsNone(untimed["summed_worker_time_s"])
+        self.assertIsNone(untimed["active_processing_s"])
+
+        zero = updates.build_run_report(
+            attempts=[{"attempt_id": "a1", "duration_s": 0, "status": "completed"}],
+        )
+        self.assertEqual(zero["summed_worker_time_s"], 0)
+        self.assertEqual(zero["active_processing_s"], 0)
+        self.assertIn("- Summed worker time: 0s", zero["summary_text"])
+        self.assertIn("- Active processing: 0s", zero["summary_text"])
 
     def test_e04_host_run_report_from_simulated_host_events(self) -> None:
         from scripts import updates
