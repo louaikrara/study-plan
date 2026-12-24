@@ -423,6 +423,71 @@ class TestBaselineAndRollingComparison(unittest.TestCase):
         self.assertEqual(res_obs["ground_truth_evaluation"]["categories"]["exercise_families"]["matched"], 0)
         self.assertEqual(res_obs["ground_truth_evaluation"]["categories"]["exercise_families"]["missed"], 3)
 
+    def test_uncertain_scan_signal_controls_readability_without_filename_special_case(self) -> None:
+        import copy
+        from tools import benchmark_harness as bh
+
+        manifest, truth = bh.load_fixture()
+
+        # 1. Rename exams/fuzzy_a.jpg while keeping uncertain_scan=True and truth unchanged.
+        renamed_manifest = copy.deepcopy(manifest)
+        renamed_loc = "exams/renamed_uncertain_scan.jpg"
+        for it in renamed_manifest["items"]:
+            if it["locator"] == "exams/fuzzy_a.jpg":
+                it["locator"] = renamed_loc
+                break
+        obs_renamed = bh._run_v120_rolling_once(
+            renamed_manifest["items"], phase="cold", seed=42, concurrency_cap=5, mode="standard",
+        )
+        emitted_renamed = [
+            u
+            for ret in obs_renamed["stage1_returns"]
+            for u in ret["batch"]["uncertainty"]
+            if isinstance(u, dict) and u.get("source") == renamed_loc and u.get("kind") == "uncertain_scan"
+        ]
+        self.assertEqual(len(emitted_renamed), 1)
+        res_renamed = bh.run_quality_suite(
+            renamed_manifest, truth, stage1_returns=obs_renamed["stage1_returns"],
+        )
+        for fid in ("FAM_QUEUE_SORT", "FAM_BFS_TRACE", "FAM_BFS_PROOF"):
+            fd = res_renamed["ground_truth_evaluation"]["family_details"][fid]
+            self.assertEqual(fd["indeterminate_sittings"], ["A_UNC_A", "A_UNREAD"])
+            self.assertEqual(fd["indeterminate_count"], 2)
+            self.assertEqual(fd["readable_denominator"], 5)
+            self.assertTrue(fd["indeterminate_ids_exact_match"])
+            self.assertTrue(fd["matched"])
+
+        # 2. Keep exams/fuzzy_a.jpg filename, clear uncertain_scan=False, truth unchanged.
+        clear_manifest = copy.deepcopy(manifest)
+        for it in clear_manifest["items"]:
+            if it["locator"] == "exams/fuzzy_a.jpg":
+                it["uncertain_scan"] = False
+                break
+        obs_clear = bh._run_v120_rolling_once(
+            clear_manifest["items"], phase="cold", seed=42, concurrency_cap=5, mode="standard",
+        )
+        emitted_clear = [
+            u
+            for ret in obs_clear["stage1_returns"]
+            for u in ret["batch"]["uncertainty"]
+            if isinstance(u, dict) and u.get("source") == "exams/fuzzy_a.jpg" and u.get("kind") == "uncertain_scan"
+        ]
+        self.assertEqual(emitted_clear, [])
+        res_clear = bh.run_quality_suite(
+            clear_manifest, truth, stage1_returns=obs_clear["stage1_returns"],
+        )
+        for fid in ("FAM_QUEUE_SORT", "FAM_BFS_TRACE", "FAM_BFS_PROOF"):
+            fd = res_clear["ground_truth_evaluation"]["family_details"][fid]
+            self.assertEqual(fd["indeterminate_sittings"], ["A_UNREAD"])
+            self.assertEqual(fd["indeterminate_count"], 1)
+            self.assertEqual(fd["readable_denominator"], 6)
+            self.assertFalse(fd["indeterminate_ids_exact_match"])
+            self.assertFalse(fd["matched"])
+        self.assertEqual(
+            res_clear["ground_truth_evaluation"]["categories"]["exercise_families"]["missed"],
+            3,
+        )
+
     def test_cli_reproducible_json_and_markdown_output(self) -> None:
         import subprocess
         import sys

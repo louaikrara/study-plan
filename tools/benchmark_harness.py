@@ -182,6 +182,7 @@ def _build_chunk_and_stage1_for_batch(
     answers: list[dict[str, Any]] = []
     relationships: list[dict[str, Any]] = []
     gaps: list[dict[str, Any]] = []
+    uncertainty: list[dict[str, Any]] = []
 
     for sp in spans:
         loc = str(sp["source"])
@@ -229,6 +230,14 @@ def _build_chunk_and_stage1_for_batch(
                 "target_scope": "external",
                 "evidence": str(it.get("pair_evidence") or "matching assessment cues"),
                 "confidence": "high",
+            })
+
+        if it.get("uncertain_scan"):
+            uncertainty.append({
+                "source": loc,
+                "pages": [lo, hi],
+                "kind": "uncertain_scan",
+                "readability": "indeterminate",
             })
 
         sim_pages = it.get("sim_pages") or {}
@@ -374,7 +383,7 @@ def _build_chunk_and_stage1_for_batch(
             "completed_spans": [dict(cs) for cs in chunk_spans],
             "gaps": gaps,
             "duplicates": [],
-            "uncertainty": [],
+            "uncertainty": uncertainty,
             "elapsed_seconds": round(float(elapsed_seconds), 3),
             "return_location": f".exam-prep/evidence/raw/{batch['batch_id']}.json",
         },
@@ -1516,7 +1525,16 @@ def run_quality_suite(
                 )
         qbank_for_freq.append(qc)
 
-    # Derive assessment readability from reconciled ambiguous matches + unreadable spans.
+    # Derive assessment readability from reconciled ambiguous matches, unreadable spans,
+    # and observed worker uncertain_scan signals (no filename special cases).
+    uncertain_sources = {
+        str(u["source"])
+        for ret in stage1_returns
+        for u in (ret.get("batch", {}).get("uncertainty") or ())
+        if isinstance(u, dict)
+        and u.get("source")
+        and (u.get("kind") == "uncertain_scan" or u.get("readability") == "indeterminate")
+    }
     readability_by_assessment: dict[str, str] = {}
     ambig_sources = {str(am.get("source") or "") for am in ambiguous}
     for am in ambiguous:
@@ -1533,7 +1551,7 @@ def run_quality_suite(
             readability_by_assessment[aid] = "indeterminate"
         elif any(observed_dispositions.get((s, 1)) == "unreadable" for s in a_srcs):
             readability_by_assessment[aid] = "unreadable"
-        elif any(s == "exams/fuzzy_a.jpg" for s in a_srcs):
+        elif any(s in uncertain_sources for s in a_srcs):
             readability_by_assessment[aid] = "indeterminate"
         elif a_srcs:
             # Ensure A_P01 (readable 4-page exam referenced by fuzzy_b) stays readable.
