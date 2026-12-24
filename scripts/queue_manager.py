@@ -1431,16 +1431,19 @@ class DispatchQueue:
         self.processed_event_keys.add(dedup_key)
 
         if ev_outcome == "completed":
-            batch["status"] = "accepted"
-            batch["coverage"] = ev["coverage"] if ev["coverage"] is not None else ev["result"]
-            batch["measured_elapsed"] = attempt.get("measured_elapsed")
-            self.reconciliation_queue.append({
-                "attempt_id": attempt_id,
-                "batch_id": batch_id,
-                "status": "pending",
-                "enqueued_at": now,
-            })
-        else:
+            if attempt.get("user_abandoned"):
+                attempt["late_archived"] = True
+            else:
+                batch["status"] = "accepted"
+                batch["coverage"] = ev["coverage"] if ev["coverage"] is not None else ev["result"]
+                batch["measured_elapsed"] = attempt.get("measured_elapsed")
+                self.reconciliation_queue.append({
+                    "attempt_id": attempt_id,
+                    "batch_id": batch_id,
+                    "status": "pending",
+                    "enqueued_at": now,
+                })
+        elif not attempt.get("user_abandoned"):
             batch["status"] = "retryable"
         batch["active_attempt_id"] = None
         if self._active_group_id and not self._active_group_still_open():
@@ -1552,8 +1555,90 @@ class DispatchQueue:
         self.save()
         return {"action": "released_unlaunched", "attempt_id": attempt_id, "batch_id": batch["batch_id"]}
 
+    def mark_timed_out_unconfirmed(
+        self,
+        attempt_id: str,
+        *,
+        quarantined_spans: list[Any] | None = None,
+        now: float | None = None,
+        requester_role: str = "parent",
+    ) -> dict[str, Any]:
+        """Quarantine an expired attempt while keeping its slot reservation intact."""
+        self._require_parent_writer(requester_role=requester_role)
+        if attempt_id not in self.attempts:
+            raise KeyError(f"Unknown attempt_id: {attempt_id!r}")
+        attempt = self.attempts[attempt_id]
+        if attempt.get("outcome") is not None:
+            raise QueueStateError(f"Attempt {attempt_id!r} already has terminal outcome {attempt['outcome']!r}")
+        attempt["status"] = "timed_out_unconfirmed"
+        attempt["outcome"] = None
+        attempt["timed_out_at"] = now
+        attempt["quarantined_spans"] = copy.deepcopy(quarantined_spans or [])
+        batch = self.batches[attempt["batch_id"]]
+        batch["status"] = "blocked"
+        batch["quarantined_spans"] = copy.deepcopy(quarantined_spans or [])
+        self._refresh_idle_reasons()
+        self.save()
+        return copy.deepcopy(attempt)
+
+    def mark_unconfirmed_abandoned(
+        self,
+        attempt_id: str,
+        *,
+        gaps: list[Any] | None = None,
+        now: float | None = None,
+        requester_role: str = "parent",
+    ) -> dict[str, Any]:
+        """Mark a timed_out_unconfirmed attempt user-abandoned with gaps while holding its slot."""
+        self._require_parent_writer(requester_role=requester_role)
+        if attempt_id not in self.attempts:
+            raise KeyError(f"Unknown attempt_id: {attempt_id!r}")
+        attempt = self.attempts[attempt_id]
+        if attempt.get("status") != "timed_out_unconfirmed":
+            raise QueueStateError(
+                f"Only timed_out_unconfirmed attempts can be abandoned (got {attempt.get('status')!r})"
+            )
+        attempt["user_abandoned"] = True
+        attempt["abandoned_at"] = now
+        recorded_gaps = copy.deepcopy(gaps if gaps is not None else (attempt.get("quarantined_spans") or []))
+        batch = self.batches[attempt["batch_id"]]
+        batch["status"] = "exhausted"
+        batch["gaps"] = recorded_gaps
+        batch["active_attempt_id"] = None
+        self._refresh_idle_reasons()
+        self.save()
+        return copy.deepcopy(attempt)
+
+    def release_unconfirmed_attempt(
+        self,
+        attempt_id: str,
+        *,
+        outcome: str = "timed_out",
+        now: float | None = None,
+        requester_role: str = "parent",
+    ) -> dict[str, Any]:
+        """Release a quarantined slot ONLY after confirmed host termination."""
+        self._require_parent_writer(requester_role=requester_role)
+        if attempt_id not in self.attempts:
+            raise KeyError(f"Unknown attempt_id: {attempt_id!r}")
+        if outcome not in TERMINAL_OUTCOMES:
+            raise ValueError(f"Unsupported terminal outcome: {outcome!r}")
+        attempt = self.attempts[attempt_id]
+        attempt["status"] = outcome
+        attempt["outcome"] = outcome
+        attempt["finished_at"] = now
+        batch = self.batches[attempt["batch_id"]]
+        if not attempt.get("user_abandoned") and batch.get("status") == "blocked":
+            batch["status"] = "retryable"
+            batch["active_attempt_id"] = None
+        self._refresh_idle_reasons()
+        self.save()
+        return copy.deepcopy(attempt)
+
     def is_complete(self) -> bool:
-        if self.active_count > 0:
+        for att in self.active_attempts():
+            if att.get("status") == "timed_out_unconfirmed" and att.get("user_abandoned") is True:
+                continue
             return False
         return all(
             self.batches[bid].get("status") in _DONE_BATCH_STATES
