@@ -43,8 +43,11 @@ All scripts live in `scripts/` inside the installed skill folder and require onl
    - Does **not** run background daemons or cancel tasks itself; the host runtime owns wakeups and cancellation.
 3. **`scripts/checklist.py`**
    - `progress`: Reads checked task IDs (`[x]` / `[X]`) from both `STUDY_CHECKLIST.md` and `STUDY_CHECKLIST_MOBILE.txt`.
-   - `build`: Validates `student-profile.json`, `inventory.json`, `tasks.json`, and `STUDY_PLAN.md`; refuses to silently drop previously checked IDs; backs up existing checklists to `.exam-prep/history/<UTC>/`; and atomically writes synchronized `STUDY_CHECKLIST.md` and `STUDY_CHECKLIST_MOBILE.txt`.
-   - `verify`: Re-validates all constraints and asserts both rendered checklists match `tasks.json` byte-for-byte.
+   - `import-progress`: Merges checked IDs from desktop and phone as a positive union against the last exported revision in `.exam-prep/progress.json`, applies revisioned undo rules, and preserves inline notes by task ID (rendered back on build and archived in `.exam-prep/student-notes.md`).
+   - `undo --task <id>`: Marks a task incomplete at a new `Revision: <n>`, persists `undo_revisions`, and keeps exposure and attempt history intact.
+   - `build`: Validates `student-profile.json`, `inventory.json`, `tasks.json`, and `STUDY_PLAN.md`; refuses to silently drop previously checked IDs; archives unimported inline notes visibly before replacement; backs up existing checklists to `.exam-prep/history/<UTC>/`; and atomically writes synchronized `STUDY_CHECKLIST.md` and `STUDY_CHECKLIST_MOBILE.txt`.
+   - `verify`: Non-destructive structure/parity validation against `tasks.json`; reports unimported checkmarks and inline notes separately instead of failing on raw byte mismatch.
+   - `scripts/progress.py migrate`: Backs up and migrates v1.1.0 state to v1.2.0 legacy validation mode, detaching legacy generated deliverables from the source inventory without executing old scratch scripts.
 
 ## Validation Rules Enforced by `checklist.py`
 

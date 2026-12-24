@@ -1,11 +1,28 @@
 {
+  "schema_version": "1.2.0",
+  "subject": "Linear algebra",
   "strategy": "A",
   "execution": "autonomous",
-  "days": {
-    "D1": 60,
-    "D2": 60
-  },
   "diagnostic": false,
+  "availability": {
+    "timezone": "UTC",
+    "days": [
+      {
+        "day_id": "D1",
+        "timezone": "UTC",
+        "windows": [
+          {"window_id": "W1", "net_min": 60, "start": "09:00", "end": "10:00", "timezone": "UTC"}
+        ]
+      },
+      {
+        "day_id": "D2",
+        "timezone": "UTC",
+        "windows": [
+          {"window_id": "W1", "net_min": 60, "start": "09:00", "end": "10:00", "timezone": "UTC"}
+        ]
+      }
+    ]
+  },
   "topics": [
     "vectors",
     "matrices"

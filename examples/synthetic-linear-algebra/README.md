@@ -1,15 +1,18 @@
-# Synthetic Example: Introductory Linear Algebra
+# Synthetic Example: Introductory Linear Algebra (v1.2.0)
 
-This folder contains a **100% synthetic** subject workspace demonstrating how `study-plan` indexes source files (including spaces, parentheses, and UTF-8 characters in filenames), enforces unseen mock-question isolation, and builds synchronized desktop and mobile checklists.
+This folder contains a **100% synthetic** v1.2.0 subject workspace demonstrating how `study-plan` indexes source files (including spaces, parentheses, and UTF-8 characters in filenames), enforces unseen mock-question isolation, and builds synchronized desktop and mobile checklists with window coordinates and a schedule index.
 
 ## Contents
 
 - `notes/ch 1 (vectors).md` — Synthetic lecture notes on linear independence and span.
 - `notes/ch 2 — matrices.md` — Synthetic lecture notes on Gaussian elimination and determinants.
-- `exams/exam-2025.md` — Synthetic past exam with two questions (`ex2025-q1` for practice, `ex2025-q2` reserved as an unseen mock).
-- `sample-state/student-profile.json` — Example intake profile (Strategy A, two study days `D1` and `D2`, one held question `ex2025-q2` with an alias).
-- `sample-state/tasks.json` — Single source of truth used by `scripts/checklist.py`.
-- `expected-outputs/` — Verified `STUDY_PLAN.md`, `STUDY_CHECKLIST.md`, and `STUDY_CHECKLIST_MOBILE.txt`.
+- `exams/exam-2025.md` — Synthetic past paper holding only Question 1 (`ex2025-q1`, used for practice).
+- `exams/exam-2025-question-2.md` — Held Question 2 (`ex2025-q2`) in its own file, reserved for the Day 2 timed mock (`T04`) and its correction (`T05`); it is not linked from `STUDY_PLAN.md`.
+- `sample-state/student-profile.json` — v1.2.0 intake profile with availability windows (D1/D2, 09:00–10:00 UTC), one held question `ex2025-q2` with an alias.
+- `sample-state/tasks.json` — Single source of truth used by `scripts/checklist.py`, with window/start/end coordinates, recovery hints (`stuck`), and a mock pacing rule.
+- `expected-outputs/` — Verified `STUDY_PLAN.md` (with schedule-index and study-window lines), `STUDY_CHECKLIST.md`, and `STUDY_CHECKLIST_MOBILE.txt`.
+
+A frozen clean v1.1.0 copy of this subject is preserved separately under `tests/fixtures/v1.1.0-synthetic-linear-algebra/` for migration tests; do not edit that fixture.
 
 ## Try It Locally (Without Modifying This Folder)
 

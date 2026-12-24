@@ -1,14 +1,20 @@
 {
   "title": "Linear Algebra Exam Plan",
+  "revision": 1,
   "labels": {
     "extra": "If time remains",
     "done": "Done when",
-    "help": "If stuck"
+    "help": "If stuck",
+    "pacing": "Pacing",
+    "answers": "Answers"
   },
   "tasks": [
     {
       "id": "T01",
       "day": "D1",
+      "window": "W1",
+      "start": 0,
+      "end": 25,
       "min": 25,
       "kind": "learn",
       "topics": ["vectors"],
@@ -22,11 +28,14 @@
         }
       ],
       "done": "You set up the homogeneous system and justify dependence or independence without looking at notes.",
-      "stuck": "Translate c1*v1 + c2*v2 + c3*v3 = 0 into three scalar equations first."
+      "stuck": "After 5 min, translate c1*v1 + c2*v2 + c3*v3 = 0 into three scalar equations first."
     },
     {
       "id": "T02",
       "day": "D1",
+      "window": "W1",
+      "start": 25,
+      "end": 55,
       "min": 30,
       "kind": "practice",
       "topics": ["vectors"],
@@ -39,11 +48,15 @@
           "qid": "ex2025-q1"
         }
       ],
-      "done": "Basis decision and coordinate vector are both verified by direct substitution."
+      "done": "Basis decision and coordinate vector are both verified by direct substitution.",
+      "stuck": "After 5 min, substitute your coordinate vector back into the basis equations."
     },
     {
       "id": "T03",
       "day": "D2",
+      "window": "W1",
+      "start": 0,
+      "end": 20,
       "min": 20,
       "kind": "practice",
       "topics": ["matrices"],
@@ -56,11 +69,15 @@
           "qid": "ch2-ex2.1-2.2"
         }
       ],
-      "done": "Row-echelon form and determinant sign both match an independent check."
+      "done": "Row-echelon form and determinant sign both match an independent check.",
+      "stuck": "After 5 min, redo one row operation slowly and recheck the determinant sign."
     },
     {
       "id": "T04",
       "day": "D2",
+      "window": "W1",
+      "start": 20,
+      "end": 45,
       "min": 25,
       "kind": "mock",
       "topics": ["matrices"],
@@ -68,16 +85,20 @@
       "action": "Timed unseen exam problem under closed-book conditions.",
       "refs": [
         {
-          "file": "exams/exam-2025.md",
+          "file": "exams/exam-2025-question-2.md",
           "part": "Question 2",
           "qid": "ex2025-q2"
         }
       ],
-      "done": "Complete written solution produced within 25 minutes without peeking at notes."
+      "done": "Complete written solution produced within 25 minutes without peeking at notes.",
+      "pacing": "Spend 20 min solving the system and 5 min checking invertibility; do not open notes."
     },
     {
       "id": "T05",
       "day": "D2",
+      "window": "W1",
+      "start": 45,
+      "end": 60,
       "min": 15,
       "kind": "correction",
       "topics": ["matrices"],
@@ -85,12 +106,13 @@
       "action": "Audit your timed Question 2 solution for row-operation or determinant errors.",
       "refs": [
         {
-          "file": "exams/exam-2025.md",
+          "file": "exams/exam-2025-question-2.md",
           "part": "Question 2",
           "qid": "ex2025-q2"
         }
       ],
-      "done": "Every mistake is logged with the exact step where it occurred."
+      "done": "Every mistake is logged with the exact step where it occurred.",
+      "stuck": "After 5 min, compare the first step where your result diverged from the key."
     },
     {
       "id": "T06",
@@ -102,7 +124,8 @@
       "action": "Construct a fresh 3-vector independence check from scratch on a blank sheet.",
       "refs": [],
       "self_test": true,
-      "done": "You verify your own constructed example in under 15 minutes."
+      "done": "You verify your own constructed example in under 15 minutes.",
+      "stuck": "After 5 min, pick three small vectors and test dependence directly."
     }
   ]
 }
