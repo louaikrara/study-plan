@@ -4,12 +4,21 @@ In the subject root keep the student-facing files. Save structured inputs under 
 
 ## Plan
 
-STUDY_PLAN.md is the reviewed stand-alone plan in the student's language. Include scope, target, time and assumptions, ranked topics with evidence, prerequisites, drills with locators, gates, daily schedule, corrections, contingency, omissions and ranked extras. Keep held questions anonymous until scheduled. Use UTF-8 headings, bullets, balanced inline code, Unicode math and relative percent-encoded file links. No HTML, LaTeX, raw dollar signs, backslashes, triple emphasis or code fences. Avoid complex tables and nested markup. In prose spell out currency when necessary. Test Markdown structure and link targets. Only claim a Zed preview test if actually run.
+STUDY_PLAN.md is the reviewed stand-alone plan in the student's language. Include scope, target, time and assumptions, ranked topics with evidence, prerequisites, drills with locators, gates, daily schedule, corrections, contingency, omissions and ranked extras. Keep held questions anonymous until scheduled. Use UTF-8 headings, bullets, Unicode math and relative percent-encoded file links. Validate Markdown with `scripts/markdown_lint.py`, which parses balanced fenced code blocks first (excluding them from inline-code, prose and link checks), then balanced inline code spans (preserving literal syntax such as `#include <stdio.h>`, `List<T>`, `\n` and `$HOME`), then prose linting and link validation. No HTML, raw LaTeX, raw dollar signs, backslashes or triple emphasis outside code. Reject unbalanced fence or inline-code delimiters and never execute code examples. Permit balanced fenced code in `STUDY_SOLUTIONS.md`, `STUDY_MOCK_<id>.md`, `STUDY_MARKING_<id>.md`, `EXAM_PATTERNS.md` and practical/TP sections (H2+ headings) of `STUDY_PLAN.md`; disallow fenced code in `STUDY_CHECKLIST.md`. Disallow Markdown tables in `STUDY_CHECKLIST.md`, and reject prose tables wider than 4 columns or 100 characters per line elsewhere. In prose spell out currency when necessary. Test Markdown structure and link targets. Only claim a Zed preview test if actually run.
 
-Use an exact budget summary in the plan, one bullet per ordered day ID even when zero, then total optional minutes. The numerator is scheduled study including mocks and corrections. Denominator is net capacity after breaks and buffer. Label the last bullet as extra time in surrounding prose.
+Use an exact budget summary in the plan, one bullet per ordered day ID even when zero, then total optional minutes. The numerator is scheduled study including mocks and corrections. Denominator is net capacity after breaks and buffer. Label the last bullet as extra time in surrounding prose. In v1.2.0 plans also include per-task schedule index lines (`- T01 | D1/W1 | 0–25 | 25 min`).
 
 - D1 | 25/30 min
 - +10 min
+
+## Checklists and mobile layouts (v1.2.0)
+
+Both `STUDY_CHECKLIST.md` and `STUDY_CHECKLIST_MOBILE.txt` emit a visible plain-text `Revision: <n>` line directly below the title to support deterministic progress-sync and undo checks.
+
+- **Bracketed filenames**: Do not rename originals or create alias files. For source or artifact filenames containing literal `[` or `]`, replace `[` and `]` in Markdown display labels with `(` and `)` (zero backslashes), encode the link target with `%5B` and `%5D` (standard percent-encoding), and keep intact literal brackets in plain-text mobile output. The original file resolves unchanged.
+- **Phone layout (`phone_layout`)**: Supports `detailed` (default; intact source names and locators inline under each task) and `compact` (aims for 54 columns in ordinary prose without splitting identifiers or filenames, uses stable short labels like `R1`, and places the source key after the task list). Keep both phone layouts completely free of Markdown links.
+- **Persistent label map (`.exam-prep/source-labels.json`)**: Allocates the next unused label on addition, preserves existing labels across renames, reordering, alphabetically earlier additions, and layout switches, and never recycles retired labels. A rendered compact checklist includes only labels actually referenced by tasks in that revision (never dumping unreferenced held sources or keys from the persistent map). Any referenced `STUDY_MARKING_<id>.md` entry is isolated in a separate post-attempt footer (`Post-attempt marking guides`) and appears only when a permitted `correction` or `retry` task in that revision references it.
+- **Parity check**: `checklist.py` validates desktop-to-mobile parity after expanding compact source labels, verifying identical title, `Revision: <n>`, task IDs, order, completion states, durations, actions, `refs`, `answer_refs`, gates (`Done when`), recovery hints (`If stuck`), and mock pacing rules (`Pacing`), including Unicode and bracketed paths.
 
 ## Structured data
 
@@ -38,16 +47,17 @@ Example tasks.json. Use stable IDs that never change meaning. Labels can be loca
 
 - Kinds are learn, practice, review, diagnostic, mock, correction and retry. Every exercise reference needs part and qid. For a PDF include pages as [first,last]. Other sources need a filename and useful locator. Only original recall, practice or reflection with no source may use self_test. Supply needs for all actual prerequisites. Put extras last, never required for core.
 - Use held only for scheduled unseen questions. For mocks and corrections give one reference per question, including qid. Use self_test only for original items with no source. A held ID first appears in a mock reference, then only in correction or retry. Do not leak its content through reading ranges, answer keys, aliases, adjacent photos, draft summaries or the plan. Check these semantically.
-- inventory.py reports missing page counts if pdfinfo is absent. Verify those and authorized locked documents with a reader before supplying status indexed and pages in inventory.json. Never invent coverage. For unusual Markdown filenames use a safe local alias in the subject folder and record the original path. Do not rename originals.
+- inventory.py reports missing page counts if pdfinfo is absent. Verify those and authorized locked documents with a reader before supplying status indexed and pages in inventory.json. Never invent coverage. Keep original filenames intact (including literal brackets and Unicode): Markdown links use `(` and `)` display labels with `%5B`/`%5D` percent-encoded targets, and plain-text mobile output keeps intact brackets without creating alias files.
 
 ## Validation sequence
 
-Run in the subject directory.
+Run in the subject directory (or pass `--root <dir>`).
 
 ```sh
 python3 "$S/scripts/checklist.py" progress
 python3 "$S/scripts/checklist.py" build
 python3 "$S/scripts/checklist.py" verify
+python3 "$S/scripts/markdown_lint.py" STUDY_PLAN.md --root .
 ```
 
 Before any update, merge checked IDs from either existing file with tasks.json and reported progress. On a same-schedule refresh retain rows with checked true. For replanning, archive completed rows with evidence and dates, list IDs in profile.completed, and schedule only the remainder. Do not count completed work against remaining time or treat an attempted mock as unseen. Preserve manual notes separately. The renderer refuses to drop checked IDs silently and backs up existing checklists.
