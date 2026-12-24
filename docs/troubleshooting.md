@@ -42,7 +42,8 @@ irm https://raw.githubusercontent.com/louaikrara/study-plan/v1.1.0/install.ps1 |
 This is a data-loss protection check: one or more checkboxes are marked `[x]` in `STUDY_CHECKLIST.md` or `STUDY_CHECKLIST_MOBILE.txt`, but those task IDs are missing from `tasks.json` (`"checked": true`) and `student-profile.json` (`"completed"`).
 
 1. Run `python3 "$S/scripts/checklist.py" progress` (or `py -3` on Windows) to inspect checked IDs.
-2. Merge those IDs into `tasks.json` or `student-profile.json` (`completed`), then rerun `build`.
+2. Merge them with `python3 "$S/scripts/checklist.py" import-progress` (add `--md <file>` / `--txt <file>` for copies from another device), then rerun `build`.
+3. If a checkmark belongs to a task you explicitly undid (`undo --task <id>`), a stale older-revision copy is ignored automatically; an unversioned copy is held as a conflict in `.exam-prep/progress.json` until you confirm it with `import-progress --confirm-conflicts`.
 
 ## Locked / Password-Protected PDFs
 

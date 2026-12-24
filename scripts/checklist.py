@@ -13,10 +13,11 @@ from typing import Any
 from urllib.parse import quote, unquote
 
 try:
-    from scripts import markdown_lint, mock_isolation, schedule, subject_state
+    from scripts import markdown_lint, mock_isolation, progress, schedule, subject_state
 except ImportError:
     import markdown_lint
     import mock_isolation
+    import progress
     import schedule
     import subject_state
 
@@ -120,8 +121,24 @@ def plain(s: Any) -> str:
     return s
 
 
-def is_v12_mode(profile: dict[str, Any]) -> bool:
-    """Return True when profile opts into v1.2.0 scheduling rules."""
+def is_v12_mode(profile: dict[str, Any], tasks_doc: dict[str, Any] | None = None) -> bool:
+    """Return True when profile/tasks opt into v1.2.0 scheduling rules.
+
+    A migrated legacy subject records ``validation_mode: v1.1.0`` and stays on
+    the legacy shapes until its tasks gain window coordinates (the first
+    schedule rebuild), at which point the full v1.2.0 index is required.
+    """
+    tasks = tasks_doc.get("tasks") if isinstance(tasks_doc, dict) else None
+    if isinstance(tasks, list) and any(
+        isinstance(t, dict)
+        and t.get("day") != "extra"
+        and any(t.get(k) is not None for k in ("window", "start", "end"))
+        for t in tasks
+    ):
+        return True
+    mode = str(profile.get("validation_mode") or "").strip()
+    if mode in {"v1.1.0", "legacy_v1.1.0", "1.1.0"}:
+        return False
     return (
         profile.get("schema_version") == "1.2.0"
         or "windows" in profile
@@ -371,12 +388,15 @@ def _parse_desktop_checklist(
                 "done": "",
                 "help": "",
                 "pacing": "",
+                "notes": [],
             }
             tasks.append(cur)
             continue
         if cur is not None and line.startswith("  - "):
             body = line[4:]
-            if body.startswith(ans_prefix):
+            if body.startswith("Note — "):
+                cur.setdefault("notes", []).append(_norm_ws(body[len("Note — ") :]))
+            elif body.startswith(ans_prefix):
                 rest = body[len(ans_prefix) :]
                 for chunk in rest.split("; "):
                     parsed = _parse_md_sub_link(chunk)
@@ -428,7 +448,8 @@ def _parse_mobile_checklist(
     done_prefix = f"{labels['done']} — "
     help_prefix = f"{labels['help']} — "
     pacing_prefix = f"{labels['pacing']} — "
-    sub_prefixes = (ans_prefix, done_prefix, help_prefix, pacing_prefix)
+    note_prefix = "Note — "
+    sub_prefixes = (ans_prefix, done_prefix, help_prefix, pacing_prefix, note_prefix)
 
     # Pre-scan footer headings so task-block parsing knows the exact allocated compact label set.
     pre_labels: set[str] = set()
@@ -470,6 +491,9 @@ def _parse_mobile_checklist(
             joined = _norm_ws(" ".join(field_buf))
             if active_field == "answers":
                 cur["answer_raw"].extend(part.strip() for part in joined.split(";") if part.strip())
+            elif active_field == "notes":
+                if joined:
+                    cur.setdefault("notes", []).append(joined)
             else:
                 cur[active_field] = joined
             active_field = None
@@ -539,6 +563,7 @@ def _parse_mobile_checklist(
                 "done": "",
                 "help": "",
                 "pacing": "",
+                "notes": [],
             }
             tasks.append(cur)
             in_action = True
@@ -559,7 +584,10 @@ def _parse_mobile_checklist(
             if any(body.startswith(p) for p in sub_prefixes):
                 _flush_pending()
                 in_action = False
-                if body.startswith(ans_prefix):
+                if body.startswith(note_prefix):
+                    active_field = "notes"
+                    field_buf = [body[len(note_prefix) :].strip()]
+                elif body.startswith(ans_prefix):
                     active_field = "answers"
                     field_buf = [body[len(ans_prefix) :].strip()]
                 elif body.startswith(done_prefix):
@@ -676,6 +704,10 @@ def validate_checklist_parity(
                     violations.append(
                         f"{tid} {field} mismatch: desktop={d_task[field]!r} mobile={m_task[field]!r}"
                     )
+            if d_task.get("notes", []) != m_task.get("notes", []):
+                violations.append(
+                    f"{tid} notes mismatch: desktop={d_task.get('notes', [])!r} mobile={m_task.get('notes', [])!r}"
+                )
 
             # Compare refs after expanding compact labels.
             mob_refs: list[tuple[str, str]] = []
@@ -795,7 +827,7 @@ def _render_and_check_refs(
         )
     )
     require(t["refs"] or t.get("self_test") is True, f"{i} needs sources or self_test")
-    all_artifacts = dict((artifacts_doc or {}).get("artifacts") or {}) if v12_isolation else {}
+    all_artifacts = dict((artifacts_doc or {}).get("artifacts") or {}) if (v12_isolation or artifacts_doc) else {}
     pending_released_q: set[str] = set()
     for r in t["refs"]:
         path = r["file"]
@@ -829,9 +861,19 @@ def _render_and_check_refs(
             else:
                 require(False, f"{i} missing file {path}")
         else:
-            require(in_inv, f"{i} missing file {path}")
-            require(entry is not None and entry.get("status") == "indexed", f"{i} inaccessible source")
-            source_is_artifact = False
+            active_arts = [
+                a for a in (all_artifacts.values() if artifacts_doc else [])
+                if isinstance(a, dict)
+                and a.get("locator") == path
+                and a.get("status") in subject_state.ACTIVE_ARTIFACT_STATUSES
+            ]
+            if active_arts:
+                require(len(active_arts) <= 1, f"{i} ambiguous artifact reference {path}")
+                source_is_artifact = True
+            else:
+                require(in_inv, f"{i} missing file {path}")
+                require(entry is not None and entry.get("status") == "indexed", f"{i} inaccessible source")
+                source_is_artifact = False
         desc = ""
         if (not source_is_artifact) and ("pages" in r or path.lower().endswith(".pdf")):
             lo, hi = r["pages"]
@@ -955,6 +997,22 @@ def _render_and_check_refs(
             phone.append(
                 textwrap.fill(
                     line,
+                    width=54,
+                    initial_indent="  ",
+                    subsequent_indent="    ",
+                    break_long_words=False,
+                    break_on_hyphens=False,
+                )
+            )
+    task_notes = t.get("notes")
+    if task_notes:
+        require(isinstance(task_notes, list), f"{i} notes must be a list")
+        for note in task_notes:
+            note_text = plain(note)
+            md.append(f"  - Note — {note_text}")
+            phone.append(
+                textwrap.fill(
+                    f"Note — {note_text}",
                     width=54,
                     initial_indent="  ",
                     subsequent_indent="    ",
@@ -1228,7 +1286,7 @@ def make(
     profile = read("student-profile.json", base=base)
     files = read("inventory.json", base=base)["files"]
     data = read("tasks.json", base=base)
-    if is_v12_mode(profile):
+    if is_v12_mode(profile, data):
         return _make_v12(
             root=root,
             base=base,
@@ -1299,6 +1357,9 @@ def make(
             md=md,
             phone=phone,
             labels=labels,
+            artifacts_doc=subject_state.ArtifactRegistry(root if root is not None else Path.cwd()).load()
+            if (root if root is not None else Path.cwd()).is_dir()
+            else None,
         )
         seen.add(i)
     require(held == released, "unscheduled held questions " + str(held - released))
@@ -1314,7 +1375,11 @@ def make(
         ROW.findall(body) == ROW.findall(mobile) and len(ROW.findall(body)) == len(rows),
         "checklist ID mismatch",
     )
+    legacy_mode = str(profile.get("validation_mode") or "v1.1.0").strip()
     return {md_path: body, txt_path: mobile}, dict(
+        mode="1.1.0",
+        validation_mode=legacy_mode,
+        unverified_intervals=True,
         count=len(rows),
         days=totals,
         minutes=sum(totals.values()),
@@ -1323,12 +1388,136 @@ def make(
     )
 
 
+def _tasks_labels(base: Path) -> dict[str, Any]:
+    try:
+        doc = read("tasks.json", base=base)
+    except (OSError, KeyError, ValueError, TypeError):
+        return {}
+    labels = doc.get("labels") if isinstance(doc, dict) else None
+    return labels if isinstance(labels, dict) else {}
+
+
+def _on_disk_imports(root: Path, labels: dict[str, Any]) -> list[dict[str, Any]]:
+    _base_dir, _plan, md_path, txt_path = _paths(root)
+    imports: list[dict[str, Any]] = []
+    for path in (md_path, txt_path):
+        if path.is_file():
+            parsed = progress.parse_checklist_progress(
+                path.read_text(encoding="utf-8-sig"), labels=labels
+            )
+            parsed["source"] = path.name
+            imports.append(parsed)
+    return imports
+
+
+def _verify_only(root: Path, outputs: dict[Path, str]) -> dict[str, Any]:
+    """Validate structure/parity against tasks without rebuilding or stripping edits."""
+    base, _plan, _md, _txt = _paths(root)
+    labels = _tasks_labels(base)
+    failures: list[str] = []
+    unimported_checked: set[str] = set()
+    unimported_notes: dict[str, list[str]] = {}
+    for path, expected in outputs.items():
+        if not path.is_file():
+            failures.append(f"{path.name} missing")
+            continue
+        actual = path.read_text(encoding="utf-8-sig")
+        parsed_actual = progress.parse_checklist_progress(actual, labels=labels)
+        parsed_expected = progress.parse_checklist_progress(expected, labels=labels)
+        unimported_checked.update(set(parsed_actual["checked"]) - set(parsed_expected["checked"]))
+        for tid, notes in (parsed_actual.get("notes") or {}).items():
+            known = set((parsed_expected.get("notes") or {}).get(tid, []))
+            new_notes = [n for n in notes if n not in known]
+            if new_notes:
+                bucket = unimported_notes.setdefault(tid, [])
+                for note in new_notes:
+                    if note not in bucket:
+                        bucket.append(note)
+        norm_actual = progress.strip_student_edits(actual, labels=labels)
+        norm_expected = progress.strip_student_edits(expected, labels=labels)
+        if norm_actual != norm_expected:
+            actual_lines = norm_actual.splitlines()
+            expected_lines = norm_expected.splitlines()
+            diff_line = next(
+                (
+                    idx + 1
+                    for idx, pair in enumerate(zip(actual_lines, expected_lines))
+                    if pair[0] != pair[1]
+                ),
+                min(len(actual_lines), len(expected_lines)) + 1,
+            )
+            failures.append(f"{path.name} differs from tasks.json at line {diff_line}")
+        if path.suffix.lower() == ".md":
+            lint_res = markdown_lint.lint_markdown(
+                norm_actual, doc_name="STUDY_CHECKLIST.md", root=root
+            )
+            if not lint_res["ok"]:
+                for violation in lint_res["violations"]:
+                    failures.append(f"{path.name}: {violation.get('message') or violation.get('code')}")
+    return {
+        "ok": not failures,
+        "verify_only": True,
+        "unimported_checkmarks": sorted(unimported_checked),
+        "unimported_notes": unimported_notes,
+        "failures": failures,
+    }
+
+
+def _record_exported(root: Path, base: Path, stats: dict[str, Any]) -> None:
+    try:
+        tasks_doc = read("tasks.json", base=base)
+        profile = read("student-profile.json", base=base)
+    except (OSError, KeyError, ValueError, TypeError):
+        return
+    if not isinstance(tasks_doc, dict) or not isinstance(profile, dict):
+        return
+    doc = progress.load_progress(base)
+    revision = stats.get("revision") if type(stats.get("revision")) is int else None
+    if revision is None and type(tasks_doc.get("revision")) is int:
+        revision = int(tasks_doc["revision"])
+    completed: set[str] = set()
+    task_order: list[str] = []
+    notes_by_id: dict[str, list[str]] = {
+        str(k): [str(x) for x in v if isinstance(x, str)]
+        for k, v in (doc.get("notes") or {}).items()
+        if isinstance(v, list)
+    }
+    for task in tasks_doc.get("tasks") or ():
+        if isinstance(task, dict) and isinstance(task.get("id"), str):
+            tid = task["id"].strip()
+            task_order.append(tid)
+            if task.get("checked") is True:
+                completed.add(tid)
+            task_notes = task.get("notes")
+            if isinstance(task_notes, list) and task_notes:
+                notes_by_id[tid] = [str(x) for x in task_notes if isinstance(x, str)]
+    completed.update(x for x in profile.get("completed") or () if isinstance(x, str))
+    for rec in profile.get("completed_records") or ():
+        if isinstance(rec, dict) and isinstance(rec.get("id"), str):
+            completed.add(rec["id"].strip())
+    ordered = [tid for tid in task_order if tid in completed]
+    ordered += [tid for tid in completed if tid not in set(ordered)]
+    doc["exported_revision"] = revision
+    doc["exported_checked"] = ordered
+    doc["notes"] = notes_by_id
+    progress.save_progress(base, doc)
+    if notes_by_id:
+        progress.write_notes_archive(base, notes_by_id, task_order)
+
+
 def main(argv: list[str] | None = None) -> int:
     configure_stdio()
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("operation", choices=["progress", "build", "verify"])
+    p.add_argument(
+        "operation",
+        choices=["progress", "build", "verify", "import-progress", "undo"],
+    )
     p.add_argument("--root", default=None, help="Explicit subject root directory.")
     p.add_argument("--phone-layout", choices=["detailed", "compact"], default=None, help="Override v1.2.0 mobile checklist layout.")
+    p.add_argument("--task", default=None, help="Task ID for the undo operation.")
+    p.add_argument("--md", default=None, help="Desktop checklist file to import progress from.")
+    p.add_argument("--txt", default=None, help="Mobile checklist file to import progress from.")
+    p.add_argument("--confirm-conflicts", action="store_true", help="Accept unversioned checks on undone tasks.")
     args = p.parse_args(argv)
     try:
         root = subject_state.resolve_subject_root(args.root)
@@ -1340,17 +1529,89 @@ def main(argv: list[str] | None = None) -> int:
     if args.operation == "progress":
         print(json.dumps(sorted(checked(root=root)), ensure_ascii=False))
         return 0
+    if args.operation == "import-progress":
+        try:
+            report = progress.apply_import(
+                root,
+                md_path=Path(args.md) if args.md else None,
+                txt_path=Path(args.txt) if args.txt else None,
+                confirm_conflicts=bool(args.confirm_conflicts),
+            )
+        except (OSError, KeyError, ValueError, TypeError, AttributeError) as exc:
+            print(json.dumps({"ok": False, "failure": str(exc)}, ensure_ascii=False))
+            return 1
+        print(json.dumps(report, ensure_ascii=False))
+        return 0 if report.get("ok") else 1
+    if args.operation == "undo":
+        if not args.task:
+            print(json.dumps({"ok": False, "failure": "--task is required for undo"}, ensure_ascii=False))
+            return 1
+        try:
+            report = progress.undo_task(root, args.task)
+        except (OSError, KeyError, ValueError, TypeError, AttributeError) as exc:
+            print(json.dumps({"ok": False, "failure": str(exc)}, ensure_ascii=False))
+            return 1
+        print(json.dumps(report, ensure_ascii=False))
+        return 0 if report.get("ok") else 1
+
     base.mkdir(exist_ok=True)
     report: dict[str, Any] = {"ok": False}
     try:
         out_meta: dict[str, Any] = {}
         outputs, stats = make(root=root, phone_layout=args.phone_layout, out_meta=out_meta)
         report.update(stats)
-        if args.operation == "build":
-            retained = set(read("student-profile.json", base=base).get("completed", []))
+        if args.operation == "verify":
+            verify_res = _verify_only(root, outputs)
+            report["verify_only"] = True
+            report["unimported_checkmarks"] = verify_res["unimported_checkmarks"]
+            report["unimported_notes"] = verify_res["unimported_notes"]
+            require(
+                verify_res["ok"],
+                "; ".join(verify_res["failures"]) or "verify failed",
+            )
+        elif args.operation == "build":
+            profile = read("student-profile.json", base=base)
+            retained = {str(x) for x in (profile.get("completed") or ()) if isinstance(x, str)}
+            for rec in profile.get("completed_records") or ():
+                if isinstance(rec, dict) and isinstance(rec.get("id"), str):
+                    retained.add(rec["id"].strip())
             retained.update(i for m, i in ROW.findall(outputs[md_path]) if m.strip())
-            cur_checked = checked(root=root)
-            require(cur_checked <= retained, "import progress first " + str(cur_checked - retained))
+            labels = _tasks_labels(base)
+            disk_imports = _on_disk_imports(root, labels)
+            merge_res = progress.merge_progress(
+                disk_imports,
+                base_checked=retained,
+                undo_revisions=progress.load_progress(base)["undo_revisions"],
+            )
+            unimported = (set(merge_res["accepted"]) - retained) | {
+                c["task_id"] for c in merge_res["conflicts"]
+            }
+            require(not unimported, "import progress first " + str(sorted(unimported)))
+
+            tasks_doc = read("tasks.json", base=base)
+            tasks_notes: dict[str, list[str]] = {}
+            if isinstance(tasks_doc, dict):
+                for task in tasks_doc.get("tasks") or ():
+                    if isinstance(task, dict) and isinstance(task.get("id"), str):
+                        raw_notes = task.get("notes")
+                        if isinstance(raw_notes, list):
+                            tasks_notes[task["id"].strip()] = [str(x) for x in raw_notes]
+            disk_notes: dict[str, list[str]] = {}
+            for parsed in disk_imports:
+                for tid, notes in (parsed.get("notes") or {}).items():
+                    bucket = disk_notes.setdefault(tid, [])
+                    for note in notes:
+                        if note not in bucket:
+                            bucket.append(note)
+            archived_candidate: dict[str, list[str]] = {}
+            for tid, notes in disk_notes.items():
+                new_notes = [n for n in notes if n not in set(tasks_notes.get(tid, []))]
+                if new_notes:
+                    archived_candidate[tid] = new_notes
+            if archived_candidate:
+                progress.archive_notes(root, archived_candidate)
+                report["archived_notes"] = archived_candidate
+
             backup = base / "history" / datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
             for file in outputs:
                 if file.exists():
@@ -1360,8 +1621,9 @@ def main(argv: list[str] | None = None) -> int:
                 save(file, content)
             if "label_doc" in out_meta:
                 save_source_labels(base, out_meta["label_doc"])
-        for file, content in outputs.items():
-            require(file.read_text(encoding="utf-8") == content, f"{file} differs from tasks.json")
+            for file, content in outputs.items():
+                require(file.read_text(encoding="utf-8") == content, f"{file} differs from tasks.json")
+            _record_exported(root, base, stats)
         report["ok"] = True
     except (OSError, KeyError, ValueError, TypeError, AttributeError) as e:
         report["failure"] = str(e)
