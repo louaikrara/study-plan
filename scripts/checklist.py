@@ -13,8 +13,9 @@ from typing import Any
 from urllib.parse import quote, unquote
 
 try:
-    from scripts import schedule, subject_state
+    from scripts import mock_isolation, schedule, subject_state
 except ImportError:
+    import mock_isolation
     import schedule
     import subject_state
 
@@ -131,6 +132,12 @@ def _render_and_check_refs(
     md: list[str],
     phone: list[str],
     labels: dict[str, str],
+    hold_index: dict[str, Any] | None = None,
+    released_mocks: set[str] | None = None,
+    artifacts_doc: dict[str, Any] | None = None,
+    candidate_revision: int | None = None,
+    answer_visibility: str | None = None,
+    v12_isolation: bool = False,
 ) -> None:
     i, n, kind = t["id"], t["min"], t["kind"]
     act, gate = plain(t["action"]), plain(t["done"])
@@ -150,22 +157,62 @@ def _render_and_check_refs(
         )
     )
     require(t["refs"] or t.get("self_test") is True, f"{i} needs sources or self_test")
+    all_artifacts = dict((artifacts_doc or {}).get("artifacts") or {}) if v12_isolation else {}
+    pending_released_q: set[str] = set()
     for r in t["refs"]:
         path = r["file"]
-        require(path in files and local(path, root=root), f"{i} missing file {path}")
-        entry = files[path]
-        require(entry.get("status") == "indexed", f"{i} inaccessible source")
+        require(local(path, root=root), f"{i} missing file {path}")
         require(not re.search(r"[\[\]\n]", path), f"{i} use a safe local alias")
+        in_inv = path in files
+        entry: dict[str, Any] | None = files.get(path) if in_inv else None
+        if v12_isolation:
+            active_arts = [
+                a for a in all_artifacts.values()
+                if isinstance(a, dict)
+                and a.get("locator") == path
+                and a.get("status") in subject_state.ACTIVE_ARTIFACT_STATUSES
+            ]
+            require(not (in_inv and active_arts), f"{i} ambiguous reference {path}")
+            require(len(active_arts) <= 1, f"{i} ambiguous artifact reference {path}")
+            if active_arts:
+                art = active_arts[0]
+                if art.get("status") == "staged" and candidate_revision is not None:
+                    require(
+                        art.get("revision") == candidate_revision,
+                        f"{i} stale staged artifact {art.get('id')} for {path}",
+                    )
+                source_is_artifact = True
+            elif in_inv:
+                source_is_artifact = False
+                require(entry is not None and entry.get("status") == "indexed", f"{i} inaccessible source")
+            else:
+                require(False, f"{i} missing file {path}")
+        else:
+            require(in_inv, f"{i} missing file {path}")
+            require(entry is not None and entry.get("status") == "indexed", f"{i} inaccessible source")
+            source_is_artifact = False
         desc = ""
-        if "pages" in r or path.lower().endswith(".pdf"):
+        if (not source_is_artifact) and ("pages" in r or path.lower().endswith(".pdf")):
             lo, hi = r["pages"]
             require(
-                type(lo) is int and type(hi) is int and 1 <= lo <= hi <= entry.get("pages", 0),
+                type(lo) is int and type(hi) is int and 1 <= lo <= hi <= (entry or {}).get("pages", 0),
                 f"{i} invalid pages {path}",
             )
             desc = f"p. {lo}" if lo == hi else f"pp. {lo}–{hi}"
         if r.get("part"):
             desc = (desc + " " + plain(r["part"])).strip()
+        if v12_isolation and hold_index is not None:
+            exp = mock_isolation.check_ref_exposure(
+                r,
+                hold_index=hold_index,
+                task_kind=kind,
+                task_id=i,
+                released_qids=released,
+                released_mocks=released_mocks,
+                is_answer_ref=False,
+            )
+            if not exp["ok"]:
+                raise mock_isolation.MockIsolationError(exp["violations"])
         if kind in {"mock", "correction"}:
             require(r.get("qid"), f"{i} missing canonical question ID")
         if r.get("qid"):
@@ -174,11 +221,58 @@ def _render_and_check_refs(
             if q in held:
                 if kind == "mock":
                     require(q not in released, f"{i} reused unseen question {q}")
-                    released.add(q)
+                    pending_released_q.add(q)
                 else:
                     require(kind in {"correction", "retry"} and q in released, f"{i} exposes held question {q}")
         md.append(f"  - [{path}]({link(path)}) {desc}".rstrip())
         phone.extend(["  " + path] + (["    " + desc] if desc else []))
+    answer_refs = t.get("answer_refs")
+    if v12_isolation:
+        ans_res = mock_isolation.validate_answer_refs(
+            answer_refs,
+            task_kind=kind,
+            task_id=i,
+            root=root if root is not None else Path.cwd(),
+            inventory_files=files,
+            artifacts_doc=artifacts_doc,
+            hold_index=hold_index,
+            released_qids=released,
+            released_mocks=released_mocks,
+            candidate_revision=candidate_revision,
+            answer_visibility=answer_visibility,
+            raise_on_error=True,
+        )
+        if answer_refs:
+            ans_md_parts: list[str] = []
+            ans_txt_parts: list[str] = []
+            for ar in answer_refs:
+                apath = ar["file"]
+                require(not re.search(r"[\[\]\n]", apath), f"{i} use a safe local alias")
+                adesc = ""
+                if "pages" in ar:
+                    alo, ahi = ar["pages"]
+                    adesc = f"p. {alo}" if alo == ahi else f"pp. {alo}–{ahi}"
+                if ar.get("part"):
+                    adesc = (adesc + " " + plain(ar["part"])).strip()
+                ans_md_parts.append(f"[{apath}]({link(apath)}) {adesc}".rstrip())
+                ans_txt_parts.append(f"{apath} {adesc}".rstrip())
+            ans_label = plain(labels.get("answers", "Answers"))
+            md.append(f"  - {ans_label} — " + "; ".join(ans_md_parts))
+            phone.append(
+                textwrap.fill(
+                    f"{ans_label} — " + "; ".join(ans_txt_parts),
+                    width=54,
+                    initial_indent="  ",
+                    subsequent_indent="    ",
+                    break_long_words=False,
+                    break_on_hyphens=False,
+                )
+            )
+            _ = ans_res
+    if kind == "mock":
+        released.update(pending_released_q)
+        if released_mocks is not None and t.get("mock_id"):
+            released_mocks.add(str(t["mock_id"]).strip())
     sub_fields: list[tuple[str, Any]] = [("done", gate)]
     if kind == "mock":
         pacing = t.get("pacing") if t.get("pacing") is not None else t.get("time_rule")
@@ -235,11 +329,99 @@ def _make_v12(
         raise_on_error=True,
     )
 
-    labels = {"extra": "If time remains", "done": "Done when", "help": "If stuck", "pacing": "Pacing"}
+    subject_root = root if root is not None else Path.cwd()
+    sol_depth = profile.get("solution_depth")
+    ans_vis = profile.get("answer_visibility")
+    if sol_depth is not None or ans_vis is not None:
+        mock_isolation.validate_solution_config(
+            sol_depth or "balanced",
+            ans_vis or "hints",
+            model_setup=profile.get("model_setup"),
+            raise_on_error=True,
+        )
+    if ans_vis is not None and str(ans_vis).strip().casefold() == "none":
+        require(
+            not (subject_root / "STUDY_SOLUTIONS.md").is_file(),
+            "STUDY_SOLUTIONS.md must be omitted or retired when answer_visibility is 'none'",
+        )
+
+    mocks_doc = _read_optional("mocks.json", base=base)
+    state_doc = _read_optional("state.json", base=base)
+    artifacts_doc = subject_state.ArtifactRegistry(subject_root).load()
+    if type(data.get("revision")) is int and data["revision"] >= 1:
+        candidate_revision: int | None = data["revision"]
+    elif isinstance(state_doc, dict) and type(state_doc.get("output_revision")) is int and state_doc["output_revision"] >= 1:
+        candidate_revision = state_doc["output_revision"]
+    else:
+        candidate_revision = None
+
+    holds, mocks_by_id = mock_isolation.collect_holds_from_state(
+        profile=profile,
+        tasks_doc=data,
+        mocks_doc=mocks_doc,
+        inventory_files=files,
+    )
+    hold_index = mock_isolation.build_hold_index(
+        holds=holds,
+        inventory_files=files,
+        profile=profile,
+    )
+
+    protected_docs: dict[str, str] = {"STUDY_PLAN.md": plan}
+    for doc_name in ("EXAM_PATTERNS.md", "STUDY_SOLUTIONS.md", "STUDY_HANDOFF.md"):
+        doc_path = subject_root / doc_name
+        if doc_path.is_file():
+            protected_docs[doc_name] = doc_path.read_text(encoding="utf-8")
+    mock_isolation.check_documents_exposure(
+        protected_docs,
+        hold_index=hold_index,
+        raise_on_error=True,
+    )
+
+    for mid, meta in mocks_by_id.items():
+        meta_qids = {
+            hold_index["qid_aliases"].get(str(q).strip(), str(q).strip())
+            for q in (meta.get("question_ids") or ())
+            if isinstance(q, str) and str(q).strip()
+        }
+        task_claims_mock = any(
+            t.get("kind") == "mock"
+            and (
+                t.get("mock_id") == mid
+                or any(
+                    hold_index["qid_aliases"].get(str(r.get("qid") or "").strip(), str(r.get("qid") or "").strip()) in meta_qids
+                    for r in (t.get("refs") or ())
+                    if isinstance(r, dict) and r.get("qid")
+                )
+            )
+            for t in data.get("tasks", [])
+        )
+        mock_isolation.validate_mock_metadata(
+            meta,
+            exposed_qids=hold_index["exposed_qids"],
+            aliases=hold_index["qid_aliases"],
+            claimed_kind="mock" if task_claims_mock else None,
+            raise_on_error=True,
+        )
+        mf_path = subject_root / str(meta.get("mock_file") or f"STUDY_MOCK_{mid}.md")
+        kf_path = subject_root / str(meta.get("marking_file") or f"STUDY_MARKING_{mid}.md")
+        if mf_path.is_file() and kf_path.is_file():
+            mock_isolation.validate_mock_and_marking_docs(
+                mock_id=mid,
+                mock_text=mf_path.read_text(encoding="utf-8"),
+                marking_text=kf_path.read_text(encoding="utf-8"),
+                mock_file=mf_path.name,
+                marking_file=kf_path.name,
+                answer_snippets=meta.get("answer_snippets") or (),
+                raise_on_error=True,
+            )
+
+    labels = {"extra": "If time remains", "done": "Done when", "help": "If stuck", "pacing": "Pacing", "answers": "Answers"}
     labels.update(data.get("labels", {}))
     title = plain(data["title"])
     md, phone = ["# " + title, ""], [title, ""]
     released: set[str] = set()
+    released_mocks: set[str] = set()
     signatures: set[tuple[str, str]] = set()
     rows = data.get("tasks", [])
     last_day: str | None = None
@@ -267,6 +449,12 @@ def _make_v12(
             md=md,
             phone=phone,
             labels=labels,
+            hold_index=hold_index,
+            released_mocks=released_mocks,
+            artifacts_doc=artifacts_doc,
+            candidate_revision=candidate_revision,
+            answer_visibility=ans_vis,
+            v12_isolation=True,
         )
 
     if sched_report["reference_only"]:
@@ -275,6 +463,11 @@ def _make_v12(
         require(held == released, "unscheduled held questions " + str(held - released))
 
     body, mobile = "\n".join(md) + "\n", "\n".join(phone) + "\n"
+    for snip in hold_index["snippets"]:
+        if snip["role"] != "answer":
+            continue
+        needle = snip["text"].casefold()
+        require(needle not in body.casefold() and needle not in mobile.casefold(), f"checklist leaks protected answer text for {snip['qid'] or snip['mock_id']}")
     check_md(body, root=root)
     require(
         ROW.findall(body) == ROW.findall(mobile) and len(ROW.findall(body)) == len(rows),
@@ -282,6 +475,7 @@ def _make_v12(
     )
     stats = {
         "mode": "1.2.0",
+        "isolation_checked": True,
         "reference_only": sched_report["reference_only"],
         "count": sched_report["count"],
         "days": sched_report["days"],
