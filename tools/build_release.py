@@ -87,7 +87,6 @@ def _write_deterministic_zip(zip_path: Path, entries: list[tuple[str, Path]]) ->
 def build_release(out_dir: Path, version: str | None = None, root: Path = ROOT) -> dict[str, Path]:
     manifest = load_manifest(root)
     ver = (version or (root / "VERSION").read_text(encoding="utf-8").strip()).lstrip("v")
-    tag = f"v{ver}"
     out_dir.mkdir(parents=True, exist_ok=True)
 
     release_cfg = manifest.get("release", {})

@@ -519,6 +519,64 @@ class TestModelValidationAndConsent(unittest.TestCase):
         self.assertFalse(inc_res["ok"])
         self.assertTrue(any(b["code"] == "missing_manual_role" for b in inc_res["blockers"]))
 
+    def test_validate_model_and_consent_accepts_parse_intake_reply_model_setup(self) -> None:
+        caps = make_base_capabilities()
+        inv = make_exam_inventory(needs_visual=True)
+        form = intake.build_intake_form("quick", {"subject": "Math"}, inv, caps)
+
+        # Feeding parse_intake_reply output directly for Manual must enforce missing_manual_role
+        parsed_manual = intake.parse_intake_reply(
+            form,
+            "1 D, 2 Mon 9-11 net, 3 none, 4 A, 5 A, 6 A, 7 A",
+            {"subject": "Math"},
+            caps,
+        )
+        self.assertEqual(parsed_manual["answers"]["model_setup"], "manual")
+        manual_res = intake.validate_model_and_consent(
+            parsed_manual["answers"],
+            caps,
+            parsed_manual["grants"],
+            consent=parsed_manual["consent"],
+            has_exams=parsed_manual["has_exams"],
+        )
+        self.assertFalse(manual_res["ok"])
+        self.assertEqual(manual_res["effective_settings"]["preset"], "manual")
+        missing_roles = {b["role"] for b in manual_res["blockers"] if b["code"] == "missing_manual_role"}
+        self.assertEqual(missing_roles, set(intake.ROLES))
+
+        # Feeding parse_intake_reply output for Maximum quality (and raw "maximum_quality") normalizes to "max_quality"
+        parsed_max = intake.parse_intake_reply(
+            form,
+            "1 C, 2 Mon 9-11 net, 3 none, 4 A, 5 A, 6 A, 7 A",
+            {"subject": "Math"},
+            caps,
+        )
+        max_payload = dict(parsed_max["answers"], roles=parsed_max["role_selections"])
+        max_res = intake.validate_model_and_consent(
+            max_payload,
+            caps,
+            parsed_max["grants"],
+            consent=parsed_max["consent"],
+            has_exams=parsed_max["has_exams"],
+        )
+        self.assertEqual(max_res["effective_settings"]["preset"], "max_quality")
+
+        raw_max_res = intake.validate_model_and_consent(
+            {
+                "model_setup": "maximum_quality",
+                "roles": {
+                    "solution_specialist": {"provider": "alpha", "model_id": "alpha-deep", "effort": "high"},
+                    "reviewer": {"provider": "alpha", "model_id": "alpha-core", "effort": "medium"},
+                    "final_checker": {"provider": "alpha", "model_id": "alpha-core", "effort": "medium"},
+                },
+            },
+            caps,
+            {},
+            has_exams=False,
+        )
+        self.assertTrue(raw_max_res["ok"], raw_max_res["blockers"])
+        self.assertEqual(raw_max_res["effective_settings"]["preset"], "max_quality")
+
     def test_unsupported_effort_unavailable_provider_and_inheritance_modes(self) -> None:
         # Scenarios A04 & A11
         caps = make_base_capabilities()

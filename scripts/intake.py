@@ -1958,7 +1958,12 @@ def validate_model_and_consent(
         })
 
     roles_input = dict(selections.get("roles") or {})
-    preset = selections.get("preset")
+    raw_preset = selections.get("preset") or selections.get("model_setup")
+    if isinstance(raw_preset, str):
+        preset_norm = raw_preset.strip().lower().replace("-", "_").replace(" ", "_")
+        preset: Any = "max_quality" if preset_norm == "maximum_quality" else preset_norm
+    else:
+        preset = raw_preset
     if has_exams:
         active_roles: list[str] = list(ROLES)
         if selections.get("needs_visual_escalation") is False:

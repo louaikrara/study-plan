@@ -10,14 +10,14 @@ This document separates **actually executed verification** (CI, Host simulation,
 
 ### Deterministic Double Build & Cross-Runtime SHA-256 Comparison
 
-Two independent builds per runtime (`python3 tools/build_release.py --out-dir <dir>`) across Linux Python `3.10.22` (`zlib 1.3.2`), `3.12.16` (`zlib 1.4`), and system `3.14.10` (`1.3.1.zlib-ng` / `zlib-ng 2.3.3`)—6 builds total—produced byte-for-byte identical artifacts and identical `SHA256SUMS.txt` using `ZIP_STORED` and pinned ZIP 2.0 metadata (`create_system=3`, `create_version=20`, `extract_version=20`, `internal_attr=0`, `external_attr=0o644 << 16`, `extra=b""`, `comment=b""`, `date_time=(2026, 1, 1, 0, 0, 0)`):
+Fresh release build (`python3 tools/build_release.py --out-dir dist`) on Linux Python `3.14.10` (`1.3.1.zlib-ng` / `zlib-ng 2.3.3`) using `ZIP_STORED` and pinned ZIP 2.0 metadata (`create_system=3`, `create_version=20`, `extract_version=20`, `internal_attr=0`, `external_attr=0o644 << 16`, `extra=b""`, `comment=b""`, `date_time=(2026, 1, 1, 0, 0, 0)`), with cross-encoder reproducibility verified by `tests/test_release_reproducibility.py` (earlier 6-build cross-runtime byte-equality check across Linux Python `3.10.22`, `3.12.16`, and `3.14.10` is recorded below):
 
 | Artifact | Size (bytes) | SHA-256 |
 |---|---:|---|
-| `study-plan-v1.2.0.zip` | `1186278` | `c7ee5728061f24aeb4508feaee6c4a99bcdd867434a95250b546d6d178322d5a` |
-| `study-plan-web-skill-v1.2.0.zip` | `14589` | `be87741691029405e1625a9d44bf0f7ab5d893c4d414e6f365b89cfe25c68055` |
-| `STUDY_PLAN_GEMINI.md` | `9416` | `2e9ea5dcb83fd276bcb575de2b3b1f6c328902a0ef002ef0695dacefecc41812` |
-| `STUDY_PLAN_BASIC_CHAT.md` | `12486` | `1d3ab0018e58aca6fe247faf822f6da4687022a6befd283ee1c3e4c4abb51e71` |
+| `study-plan-v1.2.0.zip` | `1191350` | `288f43d23870ce25a8609899eb7dc855e80cc5b01a87d9d4ce8989b8a9cdb71d` |
+| `study-plan-web-skill-v1.2.0.zip` | `14613` | `a46110bed34082f86f51f1472abbe2c17964de7b310fe7d9a0c6d214feb2781c` |
+| `STUDY_PLAN_GEMINI.md` | `9440` | `dfe49b1094ba5ba61873bd120432a8a2e83114e7bf469c76ef5946062b30945a` |
+| `STUDY_PLAN_BASIC_CHAT.md` | `12481` | `45d44b33503f0d6e9c9bb9809ebd03b7d11e547d16609d3037cb98e93b5c5326` |
 
 #### Cross-Runtime Investigation & Pre-Fix Supplemental Results (`9eec245`)
 
@@ -30,7 +30,7 @@ Web skill ZIP contains strictly 3 plain-text entries (`study-plan/SKILL.md`, `st
 
 ### Repository, Manifest, Archive & Mutation Audit (E11, E12, E17)
 
-- `python3 tools/audit_repo.py --dist-dir <build_dir>`: **`AUDIT OK: checked 92 files with 0 issues.`**
+- `python3 tools/audit_repo.py --dist-dir dist`: **`AUDIT OK: checked 117 files (96 tracked) with 0 issues.`**
 - Automated E17 mutation guards in `tests/test_validation.py::TestValidationAndRelease::test_release_audit_mutation_guards_e17` independently verified failure for:
   1. Omitting `scripts/updates.py` from `install.sh`
   2. Omitting `scripts/updates.py` from `install.ps1`
@@ -72,11 +72,11 @@ Command: `python3 tools/benchmark_harness.py --repeats 3 --seed 42 --format mark
 
 ### Automated Unit & Integration Test Suite (CI + Host Tiers)
 
-Final post-#17 suite: **`Ran 230 tests in 32.414s — OK (skipped=1)`** (`test_powershell_install_update_safety_and_uninstall` skipped because `pwsh`/`powershell` is not installed). Baseline before #17 changes: `225 tests` OK (`1 skipped`).
+Latest full suite: **`Ran 240 tests in 39.471s — OK (skipped=2)`** (`test_powershell_install_update_safety_and_uninstall` and `test_syntax_check_rejects_broken_helper_without_clobbering_existing_install` skipped because `pwsh`/`powershell` is not installed). Baseline before #17 changes: `225 tests` OK (`1 skipped`).
 
 Automated coverage across `tests/`:
-- **CI tier:** `test_intake.py`, `test_inventory_root.py`, `test_curriculum.py`, `test_evidence.py`, `test_synthesis.py`, `test_mock_isolation.py`, `test_schedule.py`, `test_markdown_mobile.py`, `test_progress_migration.py`, `test_scripts.py`, `test_installers.py`, `test_validation.py`, `test_incremental_updates.py`.
-- **Host tier (offline simulated host & clock via `tests/sim_host.py`):** `test_queue.py`, `test_checkpoints_recovery.py`, `test_review_flow.py`, `test_benchmark_harness.py`, `test_incremental_updates.py` (covers A02/A04/A05/A06/A08/A10/A11/A13, B01/B10/B11, C01–C16, D13/D20/D21, E02/E04/E16).
+- **CI tier:** `test_intake.py`, `test_inventory_root.py`, `test_curriculum.py`, `test_evidence.py`, `test_synthesis.py`, `test_mock_isolation.py`, `test_schedule.py`, `test_markdown_mobile.py`, `test_progress_migration.py`, `test_scripts.py`, `test_installers.py`, `test_validation.py`, `test_release_reproducibility.py`, `test_incremental_updates.py`, `test_cross_module_integration.py`.
+- **Host tier (offline simulated host & clock via `tests/sim_host.py`):** `test_queue.py`, `test_checkpoints_recovery.py`, `test_review_flow.py`, `test_benchmark_harness.py`, `test_incremental_updates.py`, `test_cross_module_integration.py` (covers A02/A04/A05/A06/A08/A10/A11/A13, B01/B10/B11, C01–C16, D13/D20/D21, E02/E04/E16).
 
 ---
 
@@ -86,7 +86,7 @@ Automated coverage across `tests/`:
 |---|---|---|---|
 | **Python 3.10 & 3.12 (Linux vs other OSes)** | Linux verified; macOS/Windows unrun | Full `230`-test suite (`229` passed, `1` skip) passed on clean `9eec245` with isolated Linux Python `3.10.22` and `3.12.16`; post-fix bounded checks (`20` tests, `audit_repo.py`, double builds, cross-runtime byte diff) passed on Linux `3.10.22`, `3.12.16`, and `3.14.10`. | Post-fix full suite on `3.10`/`3.12` and cross-OS matrix (`macos-latest`, `windows-latest`) still require GitHub Actions CI before tagging. |
 | **macOS (`macos-latest`)** | Unrun locally | Executed on Linux `x86_64` only. | Case-insensitive FS, `shasum`, and macOS path quoting require CI verification. |
-| **Windows (`windows-latest`) & `install.ps1`** | Unrun locally | `pwsh` / `powershell` is not installed (`test_powershell_install_update_safety_and_uninstall` skipped). | PowerShell parser syntax, staged `compile()` quoting, and Windows ZIP extraction/backup/uninstall must pass on Windows CI before release. |
+| **Windows (`windows-latest`) & `install.ps1`** | Unrun locally | `pwsh` / `powershell` is not installed (`test_powershell_install_update_safety_and_uninstall` and `test_syntax_check_rejects_broken_helper_without_clobbering_existing_install` skipped). | PowerShell parser syntax, staged `compile()` quoting, and Windows ZIP extraction/backup/uninstall must pass on Windows CI before release. |
 | **Remote HTTPS release download & checksum check** | Unrun | No `v1.2.0` release published yet (local `--source` ZIP installs verified). | Remote URL availability and `SHA256SUMS.txt` fetch depend on publishing the GitHub Release matching `v1.2.0`. |
 | **Live Zed preview rendering** | Unrun | No GUI Zed session available. | Percent-encoded bracketed links and Unicode tables are linted offline (`markdown_lint.py`), not visually rendered in Zed. |
 | **Live web chatbot runs (E07–E10, E18, E19)** | Unrun | No live Gemini/ChatGPT/Claude/plain-chat vendor calls in offline verification. | Prompt adherence, UI menus (last checked `2026-12-24`), and copy/download handling remain unverified live. |

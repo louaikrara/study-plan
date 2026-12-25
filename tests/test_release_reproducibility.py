@@ -38,6 +38,8 @@ class TestReleaseZipReproducibility(unittest.TestCase):
                 cwd=ROOT,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
             )
             self.assertEqual(r1.returncode, 0, r1.stdout + r1.stderr)
 
@@ -46,6 +48,8 @@ class TestReleaseZipReproducibility(unittest.TestCase):
                 cwd=ROOT,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
             )
             self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
 
@@ -73,6 +77,8 @@ class TestReleaseZipReproducibility(unittest.TestCase):
                 cwd=ROOT,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
             )
             self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
 
@@ -107,5 +113,7 @@ class TestReleaseZipReproducibility(unittest.TestCase):
                         [unzip_bin, "-t", str(zip_path)],
                         capture_output=True,
                         text=True,
+                        encoding="utf-8",
+                        errors="replace",
                     )
                     self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
