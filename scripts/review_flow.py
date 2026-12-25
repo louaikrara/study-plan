@@ -1,0 +1,1577 @@
+"""Fresh planner matching, independent review challenge, adjudication, and final-check routing (D13)."""
+from __future__ import annotations
+
+import argparse
+import copy
+import json
+import re
+import sys
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+try:
+    from scripts import checkpoints, intake, subject_state, synthesis
+except ImportError:
+    import checkpoints
+    import intake
+    import subject_state
+    import synthesis
+
+REVIEW_FLOW_SCHEMA_VERSION = "1.2.0"
+PLANNING_DIR_REL = ".exam-prep/planning"
+PLANNER_DISPATCH_REL = f"{PLANNING_DIR_REL}/planner-dispatch.json"
+REVIEWER_BUNDLE_REL = f"{PLANNING_DIR_REL}/reviewer-bundle.json"
+REVIEW_FINDINGS_REL = f"{PLANNING_DIR_REL}/review.json"
+DECISIONS_REL = f"{PLANNING_DIR_REL}/decisions.json"
+DECISIONS_MD_REL = f"{PLANNING_DIR_REL}/decisions.md"
+FINAL_CHECK_REL = f"{PLANNING_DIR_REL}/final-check.json"
+
+FINDING_REQUIRED_FIELDS: tuple[str, ...] = (
+    "id",
+    "impact",
+    "location",
+    "evidence",
+    "smallest_fix",
+    "time_cut",
+)
+CHALLENGE_AREAS: tuple[str, ...] = (
+    "priority_evidence",
+    "missing_combinations",
+    "eligibility_denominators",
+    "duplicate_handling",
+    "prerequisites",
+    "workload_feasibility",
+    "math_correctness",
+    "method_restrictions",
+    "td_tp_transfer",
+    "source_locations",
+    "mock_leakage",
+    "mark_totals",
+    "strategy_fit",
+)
+FAMILY_AUDIT_CHECKS: tuple[str, ...] = (
+    "false_merges",
+    "missed_variants",
+    "old_syllabus_weighting",
+    "denominator_membership",
+    "td_tp_transformations",
+)
+ADJUDICATION_DISPOSITIONS: tuple[str, ...] = ("accept", "modify", "reject")
+FINAL_CHECK_POLICIES: tuple[str, ...] = ("automatic", "always", "scripts_only")
+HIGH_RISK_CONDITIONS: tuple[str, ...] = (
+    "disputed_math",
+    "difficult_math",
+    "major_revision",
+    "uncertain_coverage",
+    "complex_mock",
+)
+FINAL_CHECK_OUTCOMES: frozenset[str] = frozenset({
+    "passed",
+    "findings_reported",
+    "failed",
+    "unavailable",
+    "timed_out",
+    "retry_approved",
+})
+FINAL_CHECK_BUNDLE_KEYS: tuple[str, ...] = (
+    "effective_profile",
+    "ranked_families",
+    "decisions",
+    "staged_plan",
+    "checklists",
+    "source_refs",
+    "deterministic_results",
+)
+ACTION_TO_STAGE: dict[str, str] = {
+    "build_checklist": "adjudicated_plan",
+    "checklist_build": "adjudicated_plan",
+    "publish": "checklists",
+    "publish_outputs": "checklists",
+}
+_SELF_EVAL_KEYS: frozenset[str] = frozenset({
+    "self_evaluation",
+    "self_eval",
+    "self_assessment",
+    "self_review",
+    "self_critique",
+    "self_rating",
+    "planner_self_check",
+    "planner_self_evaluation",
+    "planner_confidence",
+    "planner_notes",
+    "confidence_score",
+    "quality_score",
+})
+_SELF_EVAL_HEADING_RE = re.compile(
+    r"(?im)^(#{1,6})\s+(?:planner\s+)?self[\s_-]*(?:evaluation|eval|assessment|review|check|critique)\b[^\n]*$"
+)
+_VAGUE_EVIDENCE_TOKENS: frozenset[str] = frozenset({
+    "ok",
+    "okay",
+    "none",
+    "n/a",
+    "na",
+    "nil",
+    "pass",
+    "passed",
+    "clean",
+    "checked",
+    "all checked",
+    "looks good",
+    "lgtm",
+    "no issues",
+    "nothing found",
+    "tbd",
+})
+
+GateBlockedError = intake.GateBlockedError
+
+
+class PlannerMatchError(RuntimeError):
+    """Raised when a planner dispatch violates fresh matching-planner rules."""
+
+
+class ReviewerBundleError(ValueError):
+    """Raised when reviewer bundle inputs violate completeness or independence rules."""
+
+
+class ReviewerValidationError(ValueError):
+    """Raised when reviewer output lacks required finding fields or checked evidence."""
+
+    def __init__(self, errors: list[str]) -> None:
+        self.errors = list(errors)
+        super().__init__("; ".join(self.errors))
+
+
+class AdjudicationError(ValueError):
+    """Raised when adjudication decisions are missing, malformed, or inconsistent."""
+
+
+class FinalCheckError(RuntimeError):
+    """Raised when final-check outcome handling violates approval or verification rules."""
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _existing_evidence_paths(root: Path) -> list[str]:
+    candidates = [
+        f"{PLANNING_DIR_REL}/planner-brief.json",
+        f"{PLANNING_DIR_REL}/planner-brief.md",
+        ".exam-prep/course-map.json",
+        ".exam-prep/evidence/reconciled.json",
+        ".exam-prep/synthesis/topic-priorities.json",
+    ]
+    return [rel for rel in candidates if (root / rel).exists()]
+
+
+def _model_is_available(capabilities: dict[str, Any], provider: str, model_id: str) -> bool:
+    providers = capabilities.get("providers")
+    if not isinstance(providers, list) or not providers:
+        return True
+    for entry in providers:
+        if (
+            isinstance(entry, dict)
+            and str(entry.get("provider") or "") == provider
+            and str(entry.get("model_id") or "") == model_id
+        ):
+            return entry.get("available", True) is not False
+    return False
+
+
+def _manual_fallback_payload(
+    *,
+    root: Path,
+    revision: int,
+    reason: str,
+    preserved_evidence: list[str],
+    main: dict[str, Any],
+) -> dict[str, Any]:
+    return {
+        "schema_version": REVIEW_FLOW_SCHEMA_VERSION,
+        "ok": False,
+        "status": "manual_fallback_offered",
+        "role": "fresh_planner",
+        "revision": revision,
+        "dispatch": None,
+        "offer_manual_workflow": True,
+        "evidence_preserved": True,
+        "preserved_evidence": preserved_evidence,
+        "self_drafting_allowed": False,
+        "self_review_allowed": False,
+        "reason": reason,
+        "manual_route": {
+            "mode": "guided_manual_workflow",
+            "instructions": (
+                "Preserve existing evidence and offer the guided manual drafting and "
+                "external review route. Never substitute a parent-authored first draft "
+                "or claim self-review as independent."
+            ),
+            "expected_main_model": {
+                "provider": main.get("provider"),
+                "model_id": main.get("model_id"),
+                "effort": main.get("effort"),
+            },
+        },
+        "recorded_at": _utc_now(),
+    }
+
+
+def prepare_planner_dispatch(
+    root: str | Path,
+    *,
+    brief: dict[str, Any],
+    capabilities: dict[str, Any],
+    attempt_id: str | None = None,
+    author_role: str = "fresh_planner",
+    revision: int = 1,
+    requested_model: dict[str, Any] | None = None,
+    write: bool = False,
+    owner_role: str = "parent",
+) -> dict[str, Any]:
+    """Prepare a fresh matching planner dispatch from the compact brief (D02, D13.1)."""
+    if write:
+        checkpoints.require_parent_writer(owner_role, "planner dispatch")
+
+    canonical_root = subject_state.resolve_subject_root(root)
+    norm_author = str(author_role or "").strip().casefold()
+    if norm_author in {"parent", "main", "main_agent", "self"} or norm_author != "fresh_planner":
+        raise PlannerMatchError(
+            "First draft must be authored by a fresh matching planner, never by the parent agent."
+        )
+
+    if not isinstance(brief, dict) or not brief:
+        raise ValueError("A non-empty compact planning brief is required before planner dispatch.")
+
+    if not isinstance(capabilities, dict):
+        raise ValueError("capabilities must be a dict.")
+
+    main = capabilities.get("main_agent") if isinstance(capabilities.get("main_agent"), dict) else {}
+    main_provider = str(main.get("provider") or "").strip()
+    main_model_id = str(main.get("model_id") or "").strip()
+    main_effort = main.get("effort")
+    inheritance = str(capabilities.get("session_inheritance") or "unavailable").strip()
+    cap = capabilities.get("concurrency_cap", 5)
+
+    if requested_model is not None:
+        if not isinstance(requested_model, dict):
+            raise PlannerMatchError("requested_model must be a dict describing provider, model_id, and effort.")
+        req_prov = str(requested_model.get("provider") or "").strip()
+        req_model = str(requested_model.get("model_id") or "").strip()
+        req_effort = requested_model.get("effort")
+        if req_prov != main_provider or req_model != main_model_id:
+            raise PlannerMatchError(
+                f"Fresh planner must match main agent {main_provider}/{main_model_id}; "
+                f"cannot substitute {req_prov}/{req_model}."
+            )
+        if (
+            inheritance == "guaranteed_with_effort"
+            and req_effort is not None
+            and main_effort is not None
+            and req_effort != main_effort
+        ):
+            raise PlannerMatchError(
+                f"Fresh planner effort {req_effort!r} does not match main agent effort {main_effort!r}."
+            )
+
+    preserved = _existing_evidence_paths(canonical_root)
+    if inheritance not in {"guaranteed_with_effort", "guaranteed_effort_unreported"}:
+        result = _manual_fallback_payload(
+            root=canonical_root,
+            revision=revision,
+            reason=(
+                "Host cannot guarantee a fresh planner matching the main agent's provider, "
+                "model, and effort."
+            ),
+            preserved_evidence=preserved,
+            main=main,
+        )
+    elif not main_provider or not main_model_id:
+        result = _manual_fallback_payload(
+            root=canonical_root,
+            revision=revision,
+            reason="Main agent provider or model identity is unavailable for planner matching.",
+            preserved_evidence=preserved,
+            main=main,
+        )
+    elif isinstance(cap, int) and not isinstance(cap, bool) and cap <= 0:
+        result = _manual_fallback_payload(
+            root=canonical_root,
+            revision=revision,
+            reason="Host supports 0 delegated worker slots; cannot dispatch a fresh planner.",
+            preserved_evidence=preserved,
+            main=main,
+        )
+    elif not _model_is_available(capabilities, main_provider, main_model_id):
+        result = _manual_fallback_payload(
+            root=canonical_root,
+            revision=revision,
+            reason=(
+                f"Matching planner model {main_provider}/{main_model_id} is unavailable; "
+                "cannot substitute another model or parent-authored draft."
+            ),
+            preserved_evidence=preserved,
+            main=main,
+        )
+    else:
+        obs_effort = main.get("observed_effort") if inheritance == "guaranteed_with_effort" else None
+        disclosed_limitation = (
+            "Host guarantees session inheritance but does not report effort."
+            if inheritance == "guaranteed_effort_unreported"
+            else None
+        )
+        aid = attempt_id or f"planner-rev{revision}-{uuid.uuid4().hex[:8]}"
+        result = {
+            "schema_version": REVIEW_FLOW_SCHEMA_VERSION,
+            "ok": True,
+            "status": "ready_to_dispatch",
+            "attempt_id": aid,
+            "context_id": f"ctx-{aid}",
+            "role": "fresh_planner",
+            "revision": revision,
+            "fresh_context": True,
+            "share_parent_context": False,
+            "parent_authored": False,
+            "inheritance_mode": inheritance,
+            "disclosed_limitation": disclosed_limitation,
+            "requested": {
+                "provider": main_provider,
+                "model_id": main_model_id,
+                "effort": main_effort,
+            },
+            "resolved": {
+                "provider": main_provider,
+                "model_id": main_model_id,
+                "display_name": str(main.get("display_name") or main_model_id),
+                "effort": main_effort,
+            },
+            "observed": {
+                "provider": main_provider,
+                "model_id": main_model_id,
+                "effort": obs_effort,
+            },
+            "brief": copy.deepcopy(brief),
+            "offer_manual_workflow": False,
+            "evidence_preserved": True,
+            "preserved_evidence": preserved,
+            "recorded_at": _utc_now(),
+        }
+
+    if write:
+        plan_dir = subject_state.ensure_state_dir(canonical_root) / "planning"
+        plan_dir.mkdir(parents=True, exist_ok=True)
+        subject_state.atomic_write_json(plan_dir / "planner-dispatch.json", result)
+
+    return result
+
+
+def assert_gate_approved(
+    root: str | Path,
+    stage: str | None = None,
+    *,
+    revision: int | None = None,
+    action: str | None = None,
+) -> None:
+    """Enforce active revision and stage before gated transitions, preserving outputs on failure (D20)."""
+    resolved_stage = stage
+    if action is not None:
+        mapped = ACTION_TO_STAGE.get(str(action).strip().casefold())
+        if mapped is None:
+            raise ValueError(f"Unknown gated action: {action!r}")
+        if resolved_stage is None:
+            resolved_stage = mapped
+        elif resolved_stage != mapped:
+            raise ValueError(f"Action {action!r} requires stage {mapped!r}, got {resolved_stage!r}")
+    if resolved_stage is None:
+        raise ValueError("Either stage or action must be provided.")
+    if resolved_stage not in intake.APPROVAL_STAGES:
+        raise ValueError(
+            f"Unknown approval stage {resolved_stage!r}; expected one of {intake.APPROVAL_STAGES}"
+        )
+
+    canonical_root = subject_state.resolve_subject_root(root)
+    manifest = subject_state.StateManifest(canonical_root, owner_role="parent")
+    if not manifest.exists():
+        raise GateBlockedError(resolved_stage, "state manifest not initialized")
+
+    state = manifest.load()
+    active_revision = state.get("gate_revision")
+    expected_revision = revision if revision is not None else active_revision
+
+    intake.assert_gate_approved(canonical_root, resolved_stage, revision=expected_revision)
+
+    if state.get("execution", "interactive") == "interactive":
+        if active_revision is not None and expected_revision != active_revision:
+            raise GateBlockedError(
+                resolved_stage,
+                f"requested revision {expected_revision} does not match active revision {active_revision}",
+            )
+        approvals = state.get("approvals") or {}
+        if resolved_stage == "checklists":
+            plan_entry = approvals.get("adjudicated_plan")
+            if isinstance(plan_entry, dict) and plan_entry.get("status") != "approved":
+                raise GateBlockedError(
+                    resolved_stage,
+                    f"prerequisite stage 'adjudicated_plan' is '{plan_entry.get('status')}', expected 'approved'",
+                )
+            if (
+                isinstance(plan_entry, dict)
+                and expected_revision is not None
+                and plan_entry.get("revision") != expected_revision
+            ):
+                raise GateBlockedError(
+                    resolved_stage,
+                    f"prerequisite stage 'adjudicated_plan' approved revision is "
+                    f"{plan_entry.get('revision')}, expected {expected_revision}",
+                )
+
+
+def _strip_self_eval_from_markdown(text: str) -> tuple[str, list[str]]:
+    """Remove any clearly headed planner self-evaluation section from Markdown text."""
+    stripped_labels: list[str] = []
+    out = text
+    while True:
+        match = _SELF_EVAL_HEADING_RE.search(out)
+        if not match:
+            break
+        level = len(match.group(1))
+        heading_line = match.group(0).strip()
+        start = match.start()
+        next_heading = re.search(rf"(?m)^#{{1,{level}}}\s+", out[match.end():])
+        end = match.end() + next_heading.start() if next_heading else len(out)
+        stripped_labels.append(heading_line)
+        out = (out[:start].rstrip() + ("\n\n" + out[end:].lstrip() if end < len(out) else "")).rstrip()
+        if text.endswith("\n"):
+            out += "\n"
+    return (out, stripped_labels)
+
+
+def _strip_self_evaluation(obj: Any, *, prefix: str = "") -> tuple[Any, list[str]]:
+    stripped: list[str] = []
+    if isinstance(obj, dict):
+        cleaned: dict[str, Any] = {}
+        for key, value in obj.items():
+            key_path = f"{prefix}.{key}" if prefix else str(key)
+            if str(key).strip().casefold() in _SELF_EVAL_KEYS:
+                stripped.append(key_path)
+                continue
+            if isinstance(value, str) and key in {"content", "body", "plan_md", "markdown"}:
+                new_val, removed_headings = _strip_self_eval_from_markdown(value)
+                cleaned[key] = new_val
+                for h in removed_headings:
+                    stripped.append(f"{key_path}:{h}")
+            else:
+                new_val, child_stripped = _strip_self_evaluation(value, prefix=key_path)
+                cleaned[key] = new_val
+                stripped.extend(child_stripped)
+        return (cleaned, stripped)
+    if isinstance(obj, list):
+        cleaned_list: list[Any] = []
+        for idx, item in enumerate(obj):
+            new_item, child_stripped = _strip_self_evaluation(item, prefix=f"{prefix}[{idx}]")
+            cleaned_list.append(new_item)
+            stripped.extend(child_stripped)
+        return (cleaned_list, stripped)
+    return (copy.deepcopy(obj), stripped)
+
+
+def _validate_complete_draft(draft: Any) -> dict[str, Any]:
+    if not isinstance(draft, dict) or not draft:
+        raise ReviewerBundleError("Complete standalone draft dict is required before launching reviewer.")
+    author = str(draft.get("author_role") or "").strip().casefold()
+    if author in {"parent", "main", "main_agent", "self"}:
+        raise ReviewerBundleError("Reviewer cannot run on a parent-authored first draft.")
+    if draft.get("complete") is False or str(draft.get("status") or "").strip().casefold() in {
+        "partial",
+        "incomplete",
+        "stub",
+    }:
+        raise ReviewerBundleError("Draft is marked incomplete; wait for a complete standalone draft before review.")
+
+    has_body = any(
+        isinstance(draft.get(k), str) and draft.get(k, "").strip()
+        for k in ("content", "body", "plan_md", "markdown")
+    ) or bool(draft.get("sections"))
+    if not has_body:
+        raise ReviewerBundleError("Draft lacks standalone plan content.")
+
+    missing = [field for field in ("daily_totals", "omissions", "tradeoffs") if draft.get(field) is None]
+    if missing:
+        raise ReviewerBundleError(
+            "Complete draft must include daily_totals, omissions, and tradeoffs; missing: "
+            + ", ".join(missing)
+        )
+    return draft
+
+
+def prepare_reviewer_bundle(
+    root: str | Path,
+    *,
+    draft: dict[str, Any],
+    student_requirements: dict[str, Any],
+    course_map: dict[str, Any],
+    evidence_products: dict[str, Any],
+    raw_subparts: list[dict[str, Any]] | tuple[dict[str, Any], ...],
+    excluded_subparts: list[dict[str, Any]] | tuple[dict[str, Any], ...] = (),
+    merged_subparts: list[dict[str, Any]] | tuple[dict[str, Any], ...] = (),
+    source_access_refs: list[Any] | tuple[Any, ...] = (),
+    mock: dict[str, Any] | None = None,
+    rubric: dict[str, Any] | None = None,
+    revision: int = 1,
+    planner_context_id: str | None = None,
+    reviewer_config: dict[str, Any] | None = None,
+    reviewer_context_id: str | None = None,
+    write: bool = False,
+    owner_role: str = "parent",
+) -> dict[str, Any]:
+    """Assemble the fresh independent reviewer bundle without planner self-evaluation (D12, D13.2-3)."""
+    if write:
+        checkpoints.require_parent_writer(owner_role, "reviewer bundle")
+
+    canonical_root = subject_state.resolve_subject_root(root)
+    assert_gate_approved(canonical_root, "draft", revision=revision)
+    _validate_complete_draft(draft)
+
+    if not isinstance(student_requirements, dict) or not isinstance(course_map, dict) or not isinstance(evidence_products, dict):
+        raise ReviewerBundleError(
+            "student_requirements, course_map, and evidence_products must be dicts."
+        )
+
+    if isinstance(reviewer_config, dict):
+        if reviewer_config.get("same_context") is True or reviewer_config.get("fresh_context") is False:
+            raise ReviewerBundleError("Independent reviewer must run in a fresh context.")
+
+    rev_ctx = reviewer_context_id or f"ctx-reviewer-rev{revision}-{uuid.uuid4().hex[:8]}"
+    if planner_context_id and rev_ctx == planner_context_id:
+        raise ReviewerBundleError("Independent reviewer cannot share the planner's context.")
+
+    sanitized_draft, stripped_fields = _strip_self_evaluation(draft)
+
+    bundle: dict[str, Any] = {
+        "schema_version": REVIEW_FLOW_SCHEMA_VERSION,
+        "status": "ready_to_dispatch",
+        "role": "reviewer",
+        "revision": revision,
+        "fresh_context": True,
+        "planner_context_id": planner_context_id,
+        "reviewer_context_id": rev_ctx,
+        "reviewer_config": copy.deepcopy(reviewer_config or {}),
+        "stripped_fields": stripped_fields,
+        "student_requirements": copy.deepcopy(student_requirements),
+        "course_map": copy.deepcopy(course_map),
+        "evidence_products": copy.deepcopy(evidence_products),
+        "raw_subparts": copy.deepcopy(list(raw_subparts)),
+        "excluded_subparts": copy.deepcopy(list(excluded_subparts)),
+        "merged_subparts": copy.deepcopy(list(merged_subparts)),
+        "source_access_refs": copy.deepcopy(list(source_access_refs)),
+        "draft": sanitized_draft,
+        "mock": copy.deepcopy(mock) if mock is not None else None,
+        "rubric": copy.deepcopy(rubric) if rubric is not None else None,
+        "review_instructions": {
+            "challenge_areas": list(CHALLENGE_AREAS),
+            "family_formation_audit": {
+                "enabled": True,
+                "same_reviewer": True,
+                "required_checks": list(FAMILY_AUDIT_CHECKS),
+                "trace_core_families_to_task_or_gap": True,
+                "sample_excluded_and_merged_evidence": True,
+                "instructions": (
+                    "Independently audit family formation against raw, excluded, and merged source "
+                    "subparts. Check for false merges, missed variants, old-syllabus weighting, "
+                    "denominator membership errors, and missed TD/TP transformations. Do not spawn "
+                    "a separate agent for this audit."
+                ),
+            },
+            "finding_schema": list(FINDING_REQUIRED_FIELDS),
+            "require_checked_evidence_on_clean_review": True,
+            "preserve_instructor_conventions": True,
+            "do_not_rewrite_plan": True,
+        },
+        "recorded_at": _utc_now(),
+    }
+
+    if write:
+        plan_dir = subject_state.ensure_state_dir(canonical_root) / "planning"
+        plan_dir.mkdir(parents=True, exist_ok=True)
+        subject_state.atomic_write_json(plan_dir / "reviewer-bundle.json", bundle)
+
+    return bundle
+
+
+def _is_concrete_text(value: Any) -> bool:
+    if not isinstance(value, str):
+        return False
+    cleaned = " ".join(value.strip().split())
+    if not cleaned:
+        return False
+    if cleaned.casefold().rstrip(".!") in _VAGUE_EVIDENCE_TOKENS:
+        return False
+    return True
+
+
+def _validate_evidence_item(item: Any) -> bool:
+    if isinstance(item, str):
+        return _is_concrete_text(item) and len(item.strip()) >= 8
+    if isinstance(item, dict):
+        has_target = any(
+            _is_concrete_text(item.get(k))
+            for k in ("target", "ref", "locator", "source_id", "family_id", "item", "id")
+        )
+        has_detail = any(
+            _is_concrete_text(item.get(k))
+            for k in ("check", "result", "note", "evidence", "observation", "detail")
+        )
+        return has_target and has_detail
+    return False
+
+
+def validate_reviewer_output(
+    output: dict[str, Any],
+    *,
+    require_family_audit: bool = False,
+    required_family_checks: tuple[str, ...] | list[str] | None = None,
+    raise_on_error: bool = False,
+) -> dict[str, Any]:
+    """Validate structured reviewer findings and concrete checked_evidence (D12, D13.3)."""
+    errors: list[str] = []
+    if not isinstance(output, dict):
+        errors.append("Reviewer output must be a JSON object.")
+        res: dict[str, Any] = {
+            "ok": False,
+            "errors": errors,
+            "clean_review": False,
+            "findings": [],
+            "checked_evidence": [],
+            "missing_family_checks": list(required_family_checks or FAMILY_AUDIT_CHECKS),
+            "stated_limits": [],
+        }
+        if raise_on_error:
+            raise ReviewerValidationError(errors)
+        return res
+
+    raw_findings = output.get("findings")
+    norm_findings: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    if not isinstance(raw_findings, list):
+        errors.append("'findings' must be a list (empty list allowed for a clean review).")
+    else:
+        for idx, item in enumerate(raw_findings):
+            if not isinstance(item, dict):
+                errors.append(f"findings[{idx}] must be an object.")
+                continue
+            missing_fields = [
+                f for f in FINDING_REQUIRED_FIELDS if not isinstance(item.get(f), str) or not item[f].strip()
+            ]
+            if missing_fields:
+                errors.append(
+                    f"findings[{idx}] ({item.get('id') or 'no-id'}) missing required non-empty field(s): "
+                    + ", ".join(missing_fields)
+                )
+            fid = str(item.get("id") or "").strip()
+            if fid:
+                if fid in seen_ids:
+                    errors.append(f"Duplicate finding id: {fid!r}.")
+                else:
+                    seen_ids.add(fid)
+            norm_findings.append(copy.deepcopy(item))
+
+    raw_evidence = output.get("checked_evidence")
+    norm_evidence: list[Any] = []
+    if not isinstance(raw_evidence, list) or not raw_evidence:
+        errors.append(
+            "'checked_evidence' must be a non-empty list of concrete checked evidence even on a clean review."
+        )
+    else:
+        for idx, ev in enumerate(raw_evidence):
+            if not _validate_evidence_item(ev):
+                errors.append(
+                    f"checked_evidence[{idx}] must name concrete evidence (target/ref + check/note), not a vague placeholder."
+                )
+            else:
+                norm_evidence.append(copy.deepcopy(ev))
+
+    checks_to_verify = tuple(required_family_checks) if required_family_checks is not None else FAMILY_AUDIT_CHECKS
+    raw_fa = output.get("family_audit")
+    missing_family_checks: list[str] = []
+    if raw_fa is not None and not isinstance(raw_fa, dict):
+        errors.append("'family_audit' must be an object mapping audit checks to concrete notes.")
+        missing_family_checks = list(checks_to_verify)
+    elif isinstance(raw_fa, dict):
+        for check in checks_to_verify:
+            val = raw_fa.get(check)
+            if isinstance(val, dict):
+                ok = _validate_evidence_item(val)
+            else:
+                ok = _is_concrete_text(val) and len(str(val).strip()) >= 8
+            if not ok:
+                missing_family_checks.append(check)
+                if check in raw_fa or require_family_audit:
+                    errors.append(f"family_audit.{check} must contain concrete evidence.")
+    else:
+        missing_family_checks = list(checks_to_verify)
+        if require_family_audit:
+            errors.append(
+                "Missing required family_audit checks: " + ", ".join(missing_family_checks)
+            )
+
+    raw_limits = output.get("limits")
+    if isinstance(raw_limits, str) and raw_limits.strip():
+        stated_limits = [raw_limits.strip()]
+    elif isinstance(raw_limits, list):
+        stated_limits = [str(x).strip() for x in raw_limits if str(x).strip()]
+    else:
+        stated_limits = []
+
+    res = {
+        "ok": len(errors) == 0,
+        "errors": errors,
+        "clean_review": len(errors) == 0 and len(norm_findings) == 0,
+        "findings": norm_findings,
+        "checked_evidence": norm_evidence,
+        "family_audit": copy.deepcopy(raw_fa) if isinstance(raw_fa, dict) else {},
+        "missing_family_checks": missing_family_checks,
+        "stated_limits": stated_limits,
+    }
+    if raise_on_error and errors:
+        raise ReviewerValidationError(errors)
+    return res
+
+
+def invalidate_approvals_for_revision(
+    root: str | Path,
+    *,
+    new_revision: int,
+    invalidate_from: str = "adjudicated_plan",
+    reason: str = "",
+    owner_role: str = "parent",
+) -> dict[str, Any]:
+    """Bump gate_revision and reopen approval from invalidate_from onward without touching deliverables."""
+    checkpoints.require_parent_writer(owner_role, "state manifest approvals")
+    if invalidate_from not in intake.APPROVAL_STAGES:
+        raise ValueError(
+            f"Unknown approval stage {invalidate_from!r}; expected one of {intake.APPROVAL_STAGES}"
+        )
+    if not isinstance(new_revision, int) or isinstance(new_revision, bool) or new_revision < 1:
+        raise ValueError(f"new_revision must be a positive integer (got {new_revision!r})")
+
+    canonical_root = subject_state.resolve_subject_root(root)
+    manifest = subject_state.StateManifest(canonical_root, owner_role=owner_role)
+    state = manifest.load()
+    if state.get("execution", "interactive") == "interactive":
+        idx = intake.APPROVAL_STAGES.index(invalidate_from)
+        approvals = dict(state.get("approvals") or {})
+        approvals[invalidate_from] = {
+            "revision": new_revision,
+            "status": "pending",
+            "note": reason,
+        }
+        for downstream in intake.APPROVAL_STAGES[idx + 1:]:
+            approvals[downstream] = {
+                "revision": new_revision,
+                "status": "invalidated",
+                "note": reason,
+            }
+        state["approvals"] = approvals
+        state["current_gate"] = invalidate_from
+        state["phase"] = invalidate_from
+    state["gate_revision"] = new_revision
+    return manifest.save(state)
+
+
+def _is_num(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _clean_num(value: float) -> int | float:
+    return int(value) if float(value).is_integer() else round(float(value), 4)
+
+
+def _recompute_numeric_map(
+    base_totals: dict[str, Any],
+    decisions: list[dict[str, Any]],
+    *,
+    delta_key: str,
+    capacities: dict[str, int | float] | None = None,
+) -> dict[str, Any]:
+    before: dict[str, int | float] = {}
+    after: dict[str, int | float] = {}
+    caps: dict[str, int | float] = dict(capacities or {})
+    for key, val in base_totals.items():
+        k = str(key)
+        if isinstance(val, dict):
+            num = val.get("scheduled_min", val.get("minutes", val.get("total", 0)))
+            if _is_num(val.get("capacity_min")):
+                caps[k] = val["capacity_min"]
+        else:
+            num = val
+        if not _is_num(num):
+            raise AdjudicationError(f"Non-numeric total for {k!r}: {num!r}")
+        before[k] = _clean_num(float(num))
+        after[k] = _clean_num(float(num))
+
+    affected_keys: set[str] = set()
+    for dec in decisions:
+        if dec["disposition"] == "reject":
+            continue
+        deltas = dec.get(delta_key)
+        if not isinstance(deltas, dict):
+            continue
+        for raw_k, delta in deltas.items():
+            k = str(raw_k)
+            if not _is_num(delta):
+                raise AdjudicationError(
+                    f"Decision for {dec['finding_id']!r} has non-numeric {delta_key}[{k!r}]: {delta!r}"
+                )
+            before.setdefault(k, 0)
+            after[k] = _clean_num(float(after.get(k, 0)) + float(delta))
+            affected_keys.add(k)
+
+    over_capacity = sorted(
+        k for k, cap in caps.items() if k in after and float(after[k]) > float(cap)
+    )
+    total_before = _clean_num(sum(float(v) for v in before.values()))
+    total_after = _clean_num(sum(float(v) for v in after.values()))
+    return {
+        "before": before,
+        "after": after,
+        "total_before": total_before,
+        "total_after": total_after,
+        "delta_total": _clean_num(float(total_after) - float(total_before)),
+        "affected_keys": sorted(affected_keys),
+        "over_capacity_days": over_capacity,
+    }
+
+
+def _render_decisions_md(record: dict[str, Any]) -> str:
+    lines = [
+        f"# Adjudication Decisions (Revision {record['revision']} -> {record['target_revision']})",
+        "",
+        f"- Next action: {record['next_action']}",
+        f"- Requires matching planner rewrite: {'yes' if record['requires_planner_rewrite'] else 'no'}",
+        f"- Requires independent re-review: {'yes' if record['requires_rereview'] else 'no'}",
+        "",
+        "## Decisions",
+        "",
+    ]
+    for dec in record["decisions"]:
+        lines.append(
+            f"- **{dec['finding_id']}** ({dec['disposition']}): {dec['reason']} | "
+            f"Evidence: {dec['evidence']} | Time tradeoff: {dec['time_tradeoff']}"
+        )
+    if not record["decisions"]:
+        lines.append("- No findings reported (clean review).")
+    lines.extend([
+        "",
+        "## Recomputed Totals",
+        f"- Before total: {record['recomputed_totals']['total_before']} min",
+        f"- After total: {record['recomputed_totals']['total_after']} min",
+        f"- Delta: {record['recomputed_totals']['delta_total']} min",
+    ])
+    return "\n".join(lines) + "\n"
+
+
+def record_adjudication(
+    root: str | Path,
+    *,
+    review_output: dict[str, Any],
+    decisions: list[dict[str, Any]],
+    draft: dict[str, Any] | None = None,
+    daily_totals: dict[str, Any] | None = None,
+    mark_totals: dict[str, Any] | None = None,
+    capacities: dict[str, int | float] | None = None,
+    topic_priorities: dict[str, Any] | None = None,
+    tasks: list[dict[str, Any]] | None = None,
+    omissions: dict[str, dict[str, Any]] | list[dict[str, Any]] | None = None,
+    completed_evidence: dict[str, list[str]] | list[dict[str, Any]] | None = None,
+    revision: int = 1,
+    next_revision: int | None = None,
+    force_major_rewrite: bool = False,
+    write: bool = False,
+    owner_role: str = "parent",
+) -> dict[str, Any]:
+    """Record parent accept/modify/reject adjudication, recompute totals, and route follow-up (D13.4)."""
+    if write:
+        checkpoints.require_parent_writer(owner_role, "adjudication decisions")
+
+    canonical_root = subject_state.resolve_subject_root(root)
+    validated = validate_reviewer_output(review_output, raise_on_error=True)
+    finding_ids = [str(f["id"]).strip() for f in validated["findings"]]
+    finding_set = set(finding_ids)
+
+    if not isinstance(decisions, list):
+        raise AdjudicationError("decisions must be a list.")
+
+    seen_fids: set[str] = set()
+    norm_decisions: list[dict[str, Any]] = []
+    for idx, raw in enumerate(decisions):
+        if not isinstance(raw, dict):
+            raise AdjudicationError(f"decisions[{idx}] must be an object.")
+        fid = str(raw.get("finding_id") or "").strip()
+        if not fid:
+            raise AdjudicationError(f"decisions[{idx}] missing finding_id.")
+        if fid not in finding_set:
+            raise AdjudicationError(f"Decision references unknown finding_id: {fid!r}.")
+        if fid in seen_fids:
+            raise AdjudicationError(f"Duplicate decision for finding_id: {fid!r}.")
+        seen_fids.add(fid)
+
+        disp = str(raw.get("disposition") or "").strip().casefold()
+        if disp not in ADJUDICATION_DISPOSITIONS:
+            raise AdjudicationError(
+                f"Decision for {fid!r} has invalid disposition {raw.get('disposition')!r}; "
+                f"expected one of {ADJUDICATION_DISPOSITIONS}."
+            )
+        for req_field in ("reason", "evidence", "time_tradeoff"):
+            val = raw.get(req_field)
+            if not isinstance(val, str) or not val.strip():
+                raise AdjudicationError(
+                    f"Decision for {fid!r} missing required non-empty field {req_field!r}."
+                )
+        entry = copy.deepcopy(raw)
+        entry["finding_id"] = fid
+        entry["disposition"] = disp
+        entry["reason"] = raw["reason"].strip()
+        entry["evidence"] = raw["evidence"].strip()
+        entry["time_tradeoff"] = raw["time_tradeoff"].strip()
+        norm_decisions.append(entry)
+
+    missing_fids = [fid for fid in finding_ids if fid not in seen_fids]
+    if missing_fids:
+        raise AdjudicationError(
+            "Missing adjudication decision(s) for finding ID(s): " + ", ".join(missing_fids)
+        )
+
+    base_daily = daily_totals if daily_totals is not None else ((draft or {}).get("daily_totals") or {})
+    base_marks = mark_totals if mark_totals is not None else ((draft or {}).get("mark_totals") or {})
+    recomputed_totals = _recompute_numeric_map(
+        base_daily, norm_decisions, delta_key="day_deltas", capacities=capacities
+    )
+    recomputed_marks = _recompute_numeric_map(
+        base_marks, norm_decisions, delta_key="mark_deltas"
+    )
+
+    traceability: dict[str, Any] | None = None
+    if topic_priorities is not None:
+        traceability = synthesis.validate_priority_traceability(
+            topic_priorities,
+            tasks=tasks,
+            omissions=omissions,
+            completed_evidence=completed_evidence,
+            raise_on_error=False,
+        )
+
+    applied_decisions = [d for d in norm_decisions if d["disposition"] in {"accept", "modify"}]
+    requires_planner_rewrite = bool(
+        force_major_rewrite or any(bool(d.get("major_rewrite")) for d in applied_decisions)
+    )
+    requires_rereview = bool(
+        requires_planner_rewrite or any(bool(d.get("material")) for d in applied_decisions)
+    )
+
+    if requires_planner_rewrite:
+        next_action = "return_to_matching_planner"
+        target_role: str | None = "fresh_planner"
+    elif requires_rereview:
+        next_action = "independent_rereview"
+        target_role = "reviewer"
+    else:
+        next_action = "proceed_to_plan_approval"
+        target_role = None
+
+    target_revision = (
+        next_revision
+        if next_revision is not None
+        else (revision + 1 if requires_rereview else revision)
+    )
+
+    record: dict[str, Any] = {
+        "schema_version": REVIEW_FLOW_SCHEMA_VERSION,
+        "revision": revision,
+        "target_revision": target_revision,
+        "clean_review": validated["clean_review"],
+        "decisions": norm_decisions,
+        "checked_evidence": validated["checked_evidence"],
+        "recomputed_totals": recomputed_totals,
+        "recomputed_marks": recomputed_marks,
+        "traceability": traceability,
+        "requires_planner_rewrite": requires_planner_rewrite,
+        "requires_rereview": requires_rereview,
+        "next_action": next_action,
+        "target_role": target_role,
+        "recorded_at": _utc_now(),
+    }
+
+    if write:
+        plan_dir = subject_state.ensure_state_dir(canonical_root) / "planning"
+        plan_dir.mkdir(parents=True, exist_ok=True)
+        subject_state.atomic_write_json(plan_dir / "decisions.json", record)
+        subject_state.atomic_write_text(plan_dir / "decisions.md", _render_decisions_md(record))
+
+        manifest = subject_state.StateManifest(canonical_root, owner_role=owner_role)
+        if requires_rereview and target_revision > revision and manifest.exists():
+            invalidate_from = "draft" if requires_planner_rewrite else "adjudicated_plan"
+            invalidate_approvals_for_revision(
+                canonical_root,
+                new_revision=target_revision,
+                invalidate_from=invalidate_from,
+                reason=f"Material adjudication change from revision {revision}: {next_action}",
+                owner_role=owner_role,
+            )
+
+    return record
+
+
+def _normalize_final_check_policy(policy: str) -> str:
+    if not isinstance(policy, str) or not policy.strip():
+        raise ValueError(
+            f"Final check policy must be one of {FINAL_CHECK_POLICIES} (got {policy!r})"
+        )
+    norm = policy.strip().casefold().replace(" ", "_").replace("-", "_")
+    if norm not in FINAL_CHECK_POLICIES:
+        raise ValueError(
+            f"Unsupported final check policy {policy!r}; expected one of {FINAL_CHECK_POLICIES}"
+        )
+    return norm
+
+
+def decide_final_check_route(
+    policy: str,
+    *,
+    risk_signals: dict[str, Any] | None = None,
+    is_material_revision: bool = False,
+    reviewer_available: bool = True,
+    capabilities: dict[str, Any] | None = None,
+    draft_review_completed: bool = True,
+    parent_semantic_verified: bool = True,
+    root: str | Path | None = None,
+    revision: int = 1,
+    write: bool = False,
+    owner_role: str = "parent",
+) -> dict[str, Any]:
+    """Select final-check route honoring Automatic, Always, and Scripts only with logged reason (D13.6-7)."""
+    if write:
+        checkpoints.require_parent_writer(owner_role, "final-check route")
+        if root is None:
+            raise ValueError("root is required when write=True")
+
+    norm_policy = _normalize_final_check_policy(policy)
+    signals = dict(risk_signals or {})
+    triggered: list[str] = [
+        sig for sig in HIGH_RISK_CONDITIONS if bool(signals.get(sig))
+    ]
+    if is_material_revision and "major_revision" not in signals and "major_revision" not in triggered:
+        triggered.append("major_revision")
+
+    cap_ok = True
+    if isinstance(capabilities, dict):
+        cap = capabilities.get("concurrency_cap", 5)
+        if isinstance(cap, int) and not isinstance(cap, bool) and cap <= 0:
+            cap_ok = False
+    checker_available = bool(reviewer_available and cap_ok)
+
+    if not draft_review_completed:
+        decision: dict[str, Any] = {
+            "schema_version": REVIEW_FLOW_SCHEMA_VERSION,
+            "ok": False,
+            "status": "blocked_missing_draft_review",
+            "policy": norm_policy,
+            "route": "blocked",
+            "run_final_checker": False,
+            "fresh_context": False,
+            "checker_available": checker_available,
+            "triggered_risk_signals": triggered,
+            "requires_draft_review": True,
+            "draft_review_completed": False,
+            "requires_parent_semantic_verification": True,
+            "parent_semantic_verified": bool(parent_semantic_verified),
+            "downgraded_to_scripts_only": False,
+            "revision": revision,
+            "reason": (
+                "Independent draft review is required before finalizing under all policies "
+                "(including scripts_only)."
+            ),
+            "recorded_at": _utc_now(),
+        }
+    elif norm_policy == "always":
+        status = "ready" if checker_available else "checker_unavailable_retry_required"
+        reason = (
+            "Policy 'always' requires a fresh final checker on every new or materially revised output set."
+        )
+        if not checker_available:
+            reason += " Checker is currently unavailable; retry required without downgrading to scripts_only."
+        decision = {
+            "schema_version": REVIEW_FLOW_SCHEMA_VERSION,
+            "ok": checker_available,
+            "status": status,
+            "policy": norm_policy,
+            "route": "fresh_final_checker",
+            "run_final_checker": True,
+            "fresh_context": True,
+            "checker_available": checker_available,
+            "triggered_risk_signals": triggered,
+            "requires_draft_review": True,
+            "draft_review_completed": True,
+            "requires_parent_semantic_verification": True,
+            "parent_semantic_verified": bool(parent_semantic_verified),
+            "downgraded_to_scripts_only": False,
+            "revision": revision,
+            "reason": reason,
+            "recorded_at": _utc_now(),
+        }
+    elif norm_policy == "automatic" and triggered:
+        status = "ready" if checker_available else "checker_unavailable_retry_required"
+        reason = (
+            f"Policy 'automatic' triggered fresh final checker for high-risk signal(s): "
+            f"{', '.join(triggered)}."
+        )
+        if not checker_available:
+            reason += " Checker is currently unavailable; retry required without downgrading to scripts_only."
+        decision = {
+            "schema_version": REVIEW_FLOW_SCHEMA_VERSION,
+            "ok": checker_available,
+            "status": status,
+            "policy": norm_policy,
+            "route": "fresh_final_checker",
+            "run_final_checker": True,
+            "fresh_context": True,
+            "checker_available": checker_available,
+            "triggered_risk_signals": triggered,
+            "requires_draft_review": True,
+            "draft_review_completed": True,
+            "requires_parent_semantic_verification": True,
+            "parent_semantic_verified": bool(parent_semantic_verified),
+            "downgraded_to_scripts_only": False,
+            "revision": revision,
+            "reason": reason,
+            "recorded_at": _utc_now(),
+        }
+    elif norm_policy == "automatic":
+        ok = bool(parent_semantic_verified)
+        decision = {
+            "schema_version": REVIEW_FLOW_SCHEMA_VERSION,
+            "ok": ok,
+            "status": "scripts_and_parent_ready" if ok else "pending_parent_semantic_verification",
+            "policy": norm_policy,
+            "route": "scripts_and_parent_only",
+            "run_final_checker": False,
+            "fresh_context": False,
+            "checker_available": checker_available,
+            "triggered_risk_signals": [],
+            "requires_draft_review": True,
+            "draft_review_completed": True,
+            "requires_parent_semantic_verification": True,
+            "parent_semantic_verified": bool(parent_semantic_verified),
+            "downgraded_to_scripts_only": False,
+            "revision": revision,
+            "reason": (
+                "No high-risk signals detected under policy 'automatic'; deterministic scripts "
+                "and parent semantic verification remain required."
+            ),
+            "recorded_at": _utc_now(),
+        }
+    else:  # scripts_only
+        ok = bool(parent_semantic_verified)
+        decision = {
+            "schema_version": REVIEW_FLOW_SCHEMA_VERSION,
+            "ok": ok,
+            "status": "scripts_only_ready" if ok else "pending_parent_semantic_verification",
+            "policy": norm_policy,
+            "route": "scripts_only",
+            "run_final_checker": False,
+            "fresh_context": False,
+            "checker_available": checker_available,
+            "triggered_risk_signals": triggered,
+            "requires_draft_review": True,
+            "draft_review_completed": True,
+            "requires_parent_semantic_verification": True,
+            "parent_semantic_verified": bool(parent_semantic_verified),
+            "downgraded_to_scripts_only": False,
+            "revision": revision,
+            "reason": (
+                "Policy 'scripts_only' omits the additional final checker; independent draft "
+                "review and parent semantic verification remain required."
+            ),
+            "recorded_at": _utc_now(),
+        }
+
+    if write and root is not None:
+        canonical_root = subject_state.resolve_subject_root(root)
+        plan_dir = subject_state.ensure_state_dir(canonical_root) / "planning"
+        plan_dir.mkdir(parents=True, exist_ok=True)
+        subject_state.atomic_write_json(
+            plan_dir / "final-check.json",
+            {"schema_version": REVIEW_FLOW_SCHEMA_VERSION, "route_decision": decision, "outcome": None},
+        )
+        manifest = subject_state.StateManifest(canonical_root, owner_role=owner_role)
+        if manifest.exists():
+            manifest.update(final_check_route=decision)
+
+    return decision
+
+
+def record_final_check_outcome(
+    root: str | Path,
+    *,
+    route_decision: dict[str, Any],
+    outcome: str,
+    findings: dict[str, Any] | None = None,
+    checked_bundle: dict[str, Any] | None = None,
+    failure_reason: str = "",
+    retry_approved: bool = False,
+    retry_attempt: int = 0,
+    deterministic_passed: bool = True,
+    parent_semantic_verified: bool = True,
+    revision: int = 1,
+    owner_role: str = "parent",
+) -> dict[str, Any]:
+    """Persist final-check outcome; never report success or downgrade on incomplete triggered checks (D13.7, D21)."""
+    checkpoints.require_parent_writer(owner_role, "final-check outcome")
+    canonical_root = subject_state.resolve_subject_root(root)
+
+    if not isinstance(route_decision, dict):
+        raise ValueError("route_decision must be a dict returned by decide_final_check_route.")
+    norm_outcome = str(outcome or "").strip().casefold()
+    if norm_outcome not in FINAL_CHECK_OUTCOMES:
+        raise ValueError(
+            f"Unsupported final-check outcome {outcome!r}; expected one of {sorted(FINAL_CHECK_OUTCOMES)}"
+        )
+
+    run_checker = bool(route_decision.get("run_final_checker"))
+    draft_reviewed = bool(route_decision.get("draft_review_completed", True))
+    missing_bundle_items: list[str] = []
+    if checked_bundle is not None:
+        if not isinstance(checked_bundle, dict):
+            raise ValueError("checked_bundle must be a dict.")
+        missing_bundle_items = [k for k in FINAL_CHECK_BUNDLE_KEYS if k not in checked_bundle]
+
+    record: dict[str, Any] = {
+        "schema_version": REVIEW_FLOW_SCHEMA_VERSION,
+        "revision": revision,
+        "policy": route_decision.get("policy"),
+        "route": route_decision.get("route"),
+        "route_reason": route_decision.get("reason"),
+        "run_final_checker": run_checker,
+        "outcome": norm_outcome,
+        "downgraded_to_scripts_only": False,
+        "missing_bundle_items": missing_bundle_items,
+        "retry_offered": False,
+        "retry_approved": bool(retry_approved),
+        "retry_attempt": retry_attempt,
+        "requires_revalidation": False,
+        "failed_stage": None,
+        "failure_reason": failure_reason,
+        "verified_revision": None,
+        "findings": None,
+        "recorded_at": _utc_now(),
+    }
+
+    if norm_outcome == "retry_approved":
+        if not retry_approved:
+            raise FinalCheckError("Final-check retry requires explicit approval (retry_approved=True).")
+        record.update({
+            "status": "retry_scheduled",
+            "overall_success": False,
+            "retry_offered": False,
+            "retry_attempt": retry_attempt + 1,
+            "message": "Approved retry scheduled for the fresh final checker.",
+        })
+    elif run_checker and norm_outcome in {"failed", "unavailable", "timed_out"}:
+        reason_txt = failure_reason.strip() or f"Final checker did not complete ({norm_outcome})."
+        record.update({
+            "status": "unverified_final_check",
+            "overall_success": False,
+            "retry_offered": True,
+            "failed_stage": "final_check",
+            "failure_reason": reason_txt,
+            "message": (
+                "Triggered/requested final check did not finish. Recorded as "
+                "unverified_final_check; offer an approved retry without reporting "
+                "overall success or silently downgrading to scripts_only."
+            ),
+        })
+    elif norm_outcome == "findings_reported":
+        validated = validate_reviewer_output(findings or {}, raise_on_error=True)
+        record.update({
+            "status": "adjudication_required",
+            "overall_success": False,
+            "requires_revalidation": True,
+            "findings": validated,
+            "message": "Final checker reported findings; parent adjudication and revalidation required.",
+        })
+    elif not draft_reviewed:
+        record.update({
+            "status": "blocked_missing_draft_review",
+            "overall_success": False,
+            "failed_stage": "draft_review",
+            "message": "Independent draft review is required before reporting a verified result.",
+        })
+    elif not deterministic_passed:
+        record.update({
+            "status": "failed_deterministic_checks",
+            "overall_success": False,
+            "failed_stage": "deterministic_validation",
+            "message": "Deterministic checks failed; resolve defects before reporting success.",
+        })
+    elif not parent_semantic_verified:
+        record.update({
+            "status": "pending_parent_semantic_verification",
+            "overall_success": False,
+            "failed_stage": "parent_semantic_verification",
+            "message": "Parent semantic verification is required before reporting success.",
+        })
+    elif norm_outcome == "passed" and run_checker:
+        record.update({
+            "status": "verified",
+            "overall_success": True,
+            "verified_revision": revision,
+            "message": "Fresh final check, deterministic checks, and parent semantic verification passed.",
+        })
+    elif norm_outcome == "passed" and not run_checker:
+        record.update({
+            "status": "verified_without_extra_checker",
+            "overall_success": True,
+            "verified_revision": revision,
+            "message": "Draft review, deterministic checks, and parent semantic verification passed (no extra checker required by route).",
+        })
+    else:
+        record.update({
+            "status": "unverified_final_check",
+            "overall_success": False,
+            "retry_offered": True,
+            "failed_stage": "final_check",
+            "message": f"Final check did not pass ({norm_outcome}).",
+        })
+
+    plan_dir = subject_state.ensure_state_dir(canonical_root) / "planning"
+    plan_dir.mkdir(parents=True, exist_ok=True)
+    subject_state.atomic_write_json(
+        plan_dir / "final-check.json",
+        {"schema_version": REVIEW_FLOW_SCHEMA_VERSION, "route_decision": route_decision, "outcome": record},
+    )
+
+    manifest = subject_state.StateManifest(canonical_root, owner_role=owner_role)
+    if manifest.exists():
+        manifest.update(
+            status=record["status"],
+            final_check_status=record["status"],
+            final_check_route=route_decision,
+            verified_revision=record["verified_revision"],
+        )
+
+    return record
+
+
+def _load_json_arg(raw: str | None) -> Any:
+    if raw is None:
+        return None
+    stripped = raw.strip()
+    if stripped.startswith("{") or stripped.startswith("["):
+        return json.loads(stripped)
+    return json.loads(Path(stripped).read_text(encoding="utf-8"))
+
+
+def _emit(payload: dict[str, Any], *, as_json: bool) -> None:
+    if as_json:
+        print(json.dumps(payload, ensure_ascii=False))
+    else:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+
+
+def main(argv: list[str] | None = None) -> int:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
+
+    parser = argparse.ArgumentParser(
+        description="Fresh planner matching, independent review challenge, adjudication, and final-check routing (D13)."
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_plan = sub.add_parser("planner-dispatch", help="Validate/prepare fresh matching planner dispatch.")
+    p_plan.add_argument("--root", default=None)
+    p_plan.add_argument("--brief", required=True, help="Path or inline JSON for compact planner brief.")
+    p_plan.add_argument("--capabilities", required=True, help="Path or inline JSON for host capabilities.")
+    p_plan.add_argument("--author-role", default="fresh_planner", dest="author_role")
+    p_plan.add_argument("--revision", type=int, default=1)
+    p_plan.add_argument("--write", action="store_true")
+    p_plan.add_argument("--owner-role", default="parent", dest="owner_role")
+    p_plan.add_argument("--json", action="store_true", dest="as_json")
+
+    p_rev = sub.add_parser("reviewer-bundle", help="Prepare independent reviewer bundle without planner self-evaluation.")
+    p_rev.add_argument("--root", default=None)
+    p_rev.add_argument("--input", required=True, help="Path or inline JSON containing bundle inputs.")
+    p_rev.add_argument("--revision", type=int, default=1)
+    p_rev.add_argument("--write", action="store_true")
+    p_rev.add_argument("--owner-role", default="parent", dest="owner_role")
+    p_rev.add_argument("--json", action="store_true", dest="as_json")
+
+    p_val = sub.add_parser("validate-review", help="Validate structured reviewer findings and checked_evidence.")
+    p_val.add_argument("--root", default=None)
+    p_val.add_argument("--review", required=True, help="Path or inline JSON for reviewer output.")
+    p_val.add_argument("--require-family-audit", action="store_true", dest="require_family_audit")
+    p_val.add_argument("--json", action="store_true", dest="as_json")
+
+    p_adj = sub.add_parser("adjudicate", help="Record accept/modify/reject adjudication and recompute totals.")
+    p_adj.add_argument("--root", default=None)
+    p_adj.add_argument("--review", required=True)
+    p_adj.add_argument("--decisions", required=True)
+    p_adj.add_argument("--draft", default=None)
+    p_adj.add_argument("--revision", type=int, default=1)
+    p_adj.add_argument("--write", action="store_true")
+    p_adj.add_argument("--owner-role", default="parent", dest="owner_role")
+    p_adj.add_argument("--json", action="store_true", dest="as_json")
+
+    p_gate = sub.add_parser("check-gate", help="Enforce revision-bound interactive approval gate.")
+    p_gate.add_argument("--root", default=None)
+    p_gate.add_argument("--stage", choices=list(intake.APPROVAL_STAGES), default=None)
+    p_gate.add_argument("--action", choices=sorted(ACTION_TO_STAGE), default=None)
+    p_gate.add_argument("--revision", type=int, default=None)
+    p_gate.add_argument("--json", action="store_true", dest="as_json")
+
+    p_route = sub.add_parser("final-check-route", help="Select and log final-check routing policy.")
+    p_route.add_argument("--root", default=None)
+    p_route.add_argument("--policy", required=True)
+    p_route.add_argument("--risk-signals", default=None, dest="risk_signals")
+    p_route.add_argument("--material-revision", action="store_true", dest="material_revision")
+    p_route.add_argument("--no-draft-review", action="store_true", dest="no_draft_review")
+    p_route.add_argument("--revision", type=int, default=1)
+    p_route.add_argument("--write", action="store_true")
+    p_route.add_argument("--owner-role", default="parent", dest="owner_role")
+    p_route.add_argument("--json", action="store_true", dest="as_json")
+
+    p_out = sub.add_parser("final-check-outcome", help="Persist final-check outcome without silent downgrades.")
+    p_out.add_argument("--root", default=None)
+    p_out.add_argument("--route", required=True)
+    p_out.add_argument("--outcome", required=True, choices=sorted(FINAL_CHECK_OUTCOMES))
+    p_out.add_argument("--findings", default=None)
+    p_out.add_argument("--reason", default="")
+    p_out.add_argument("--retry-approved", action="store_true", dest="retry_approved")
+    p_out.add_argument("--revision", type=int, default=1)
+    p_out.add_argument("--owner-role", default="parent", dest="owner_role")
+    p_out.add_argument("--json", action="store_true", dest="as_json")
+
+    args = parser.parse_args(argv)
+    try:
+        root = subject_state.resolve_subject_root(args.root)
+        if args.command == "planner-dispatch":
+            res = prepare_planner_dispatch(
+                root,
+                brief=_load_json_arg(args.brief),
+                capabilities=_load_json_arg(args.capabilities),
+                author_role=args.author_role,
+                revision=args.revision,
+                write=bool(args.write),
+                owner_role=args.owner_role,
+            )
+            _emit(res, as_json=args.as_json)
+            return 0 if res["ok"] else 1
+
+        if args.command == "reviewer-bundle":
+            data = _load_json_arg(args.input)
+            res = prepare_reviewer_bundle(
+                root,
+                draft=data["draft"],
+                student_requirements=data["student_requirements"],
+                course_map=data["course_map"],
+                evidence_products=data["evidence_products"],
+                raw_subparts=data.get("raw_subparts", []),
+                excluded_subparts=data.get("excluded_subparts", []),
+                merged_subparts=data.get("merged_subparts", []),
+                source_access_refs=data.get("source_access_refs", []),
+                mock=data.get("mock"),
+                rubric=data.get("rubric"),
+                revision=args.revision,
+                planner_context_id=data.get("planner_context_id"),
+                reviewer_config=data.get("reviewer_config"),
+                write=bool(args.write),
+                owner_role=args.owner_role,
+            )
+            _emit(res, as_json=args.as_json)
+            return 0
+
+        if args.command == "validate-review":
+            res = validate_reviewer_output(
+                _load_json_arg(args.review),
+                require_family_audit=bool(args.require_family_audit),
+            )
+            _emit(res, as_json=args.as_json)
+            return 0 if res["ok"] else 1
+
+        if args.command == "adjudicate":
+            res = record_adjudication(
+                root,
+                review_output=_load_json_arg(args.review),
+                decisions=_load_json_arg(args.decisions),
+                draft=_load_json_arg(args.draft),
+                revision=args.revision,
+                write=bool(args.write),
+                owner_role=args.owner_role,
+            )
+            _emit(res, as_json=args.as_json)
+            return 0
+
+        if args.command == "check-gate":
+            assert_gate_approved(root, stage=args.stage, revision=args.revision, action=args.action)
+            _emit(
+                {"ok": True, "root": root.as_posix(), "stage": args.stage, "action": args.action, "revision": args.revision},
+                as_json=args.as_json,
+            )
+            return 0
+
+        if args.command == "final-check-route":
+            res = decide_final_check_route(
+                args.policy,
+                risk_signals=_load_json_arg(args.risk_signals),
+                is_material_revision=bool(args.material_revision),
+                draft_review_completed=not bool(args.no_draft_review),
+                root=root,
+                revision=args.revision,
+                write=bool(args.write),
+                owner_role=args.owner_role,
+            )
+            _emit(res, as_json=args.as_json)
+            return 0 if res["ok"] else 1
+
+        if args.command == "final-check-outcome":
+            res = record_final_check_outcome(
+                root,
+                route_decision=_load_json_arg(args.route),
+                outcome=args.outcome,
+                findings=_load_json_arg(args.findings),
+                failure_reason=args.reason,
+                retry_approved=bool(args.retry_approved),
+                revision=args.revision,
+                owner_role=args.owner_role,
+            )
+            _emit(res, as_json=args.as_json)
+            return 0 if res["overall_success"] else 1
+    except GateBlockedError as exc:
+        _emit({"ok": False, "error": str(exc), "stage": exc.stage, "reason": exc.reason}, as_json=args.as_json)
+        return 1
+    except (
+        OSError,
+        KeyError,
+        ValueError,
+        json.JSONDecodeError,
+        subject_state.UnsafeRootError,
+        subject_state.WriterOwnershipError,
+        PlannerMatchError,
+        ReviewerBundleError,
+        ReviewerValidationError,
+        AdjudicationError,
+        FinalCheckError,
+    ) as exc:
+        if getattr(args, "as_json", False):
+            _emit({"ok": False, "error": str(exc)}, as_json=True)
+        else:
+            print(str(exc), file=sys.stderr)
+        return 2
+
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

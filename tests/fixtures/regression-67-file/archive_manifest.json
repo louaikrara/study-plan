@@ -1,0 +1,1516 @@
+{
+  "schema_version": "1.2.0",
+  "fixture_id": "regression-67-file-v1.2.0",
+  "synthetic_only": true,
+  "description": "Synthetic 67-file / 96-page regression archive covering compilations, duplicates, detached fragments, dense handwriting, ambiguous marks, planted errors, hidden mocks, and exclusions (zero real student data).",
+  "totals": {
+    "files": 67,
+    "pages": 96
+  },
+  "items": [
+    {
+      "id": "comp_14",
+      "assessment_id": "A_COMP",
+      "locator": "exams/compilation_14p.pdf",
+      "pages": 14,
+      "content_class": "ordinary_scan",
+      "role": "exam",
+      "year": 2022,
+      "boundaries": [
+        {
+          "start_page": 1,
+          "end_page": 4,
+          "label": "2020 Final"
+        },
+        {
+          "start_page": 5,
+          "end_page": 9,
+          "label": "2021 Final"
+        },
+        {
+          "start_page": 10,
+          "end_page": 14,
+          "label": "2022 Resit"
+        }
+      ],
+      "tags": [
+        "compilation_14p"
+      ],
+      "sim_base_seconds": 84.0,
+      "sim_cold_startup_s": 14.0,
+      "sim_warm_startup_s": 5.0,
+      "assessment_type": "archive_scan",
+      "instructor": "Prof. Synthetic",
+      "syllabus_period": "2025"
+    },
+    {
+      "id": "dense_corr_5",
+      "assessment_id": "A_DENSE_CORR",
+      "locator": "exams/dense_corr_5p.pdf",
+      "pages": 5,
+      "content_class": "dense",
+      "is_correction": true,
+      "role": "correction",
+      "year": 2025,
+      "tags": [
+        "dense_handwriting",
+        "detached_correction"
+      ],
+      "sim_base_seconds": 65.0,
+      "sim_cold_startup_s": 16.0,
+      "sim_warm_startup_s": 6.0,
+      "assessment_type": "archive_scan",
+      "instructor": "Prof. Synthetic",
+      "syllabus_period": "2025"
+    },
+    {
+      "id": "det_stmt_2023",
+      "assessment_id": "A_2023",
+      "locator": "exams/alpha_sheet.pdf",
+      "pages": 3,
+      "content_class": "ordinary_scan",
+      "role": "exam",
+      "year": 2023,
+      "tags": [
+        "detached_statement"
+      ],
+      "sim_base_seconds": 28.0,
+      "sim_cold_startup_s": 12.0,
+      "sim_warm_startup_s": 4.0,
+      "assessment_type": "final",
+      "instructor": "Prof. Synthetic",
+      "syllabus_period": "2025",
+      "total_marks": 20,
+      "sim_pages": {
+        "1": {
+          "family_hint": "FAM_QUEUE_SORT",
+          "topic_ids": [
+            "TOP01"
+          ],
+          "prompt": "Sort a queue in descending order using insertion sort.",
+          "action": "sort",
+          "technique": "insertion_sort",
+          "constraints": [
+            "queue",
+            "descending"
+          ]
+        },
+        "2": {
+          "family_hint": "FAM_BFS_PROOF",
+          "topic_ids": [
+            "TOP03"
+          ],
+          "prompt": "Prove BFS shortest-path layer invariant by induction.",
+          "action": "prove",
+          "technique": "induction",
+          "constraints": [
+            "layer_invariant"
+          ]
+        },
+        "3": {
+          "topic_ids": [
+            "TOP01"
+          ],
+          "prompt": "Analyze queue insertion invariant.",
+          "action": "analyze",
+          "technique": "invariant"
+        }
+      }
+    },
+    {
+      "id": "det_corr_2023",
+      "assessment_id": "A_2023_CORR",
+      "locator": "exams/omega_notes.pdf",
+      "pages": 2,
+      "content_class": "ordinary_scan",
+      "is_correction": true,
+      "role": "correction",
+      "year": 2023,
+      "tags": [
+        "detached_correction"
+      ],
+      "sim_base_seconds": 24.0,
+      "sim_cold_startup_s": 12.0,
+      "sim_warm_startup_s": 4.0,
+      "assessment_type": "final",
+      "instructor": "Prof. Synthetic",
+      "syllabus_period": "2025",
+      "total_marks": 20,
+      "fragment_kind": "correction_only",
+      "pair_target": "exams/alpha_sheet.pdf",
+      "pair_kind": "correction_pair",
+      "pair_evidence": "matching exercise numbering and year 2023",
+      "sim_audits": [
+        {
+          "page": 2,
+          "provenance": "instructor_correction",
+          "verification_status": "verified",
+          "issue_category": "logical_error",
+          "locator": "exams/omega_notes.pdf p.2",
+          "original_claim": "Because queue length is bounded by V, BFS uses O(1) space.",
+          "counterexample": "A star graph with V-1 leaves puts V-1 vertices in the queue simultaneously, requiring Theta(V) space.",
+          "corrected_response": "Space complexity is O(V), not O(1).",
+          "confidence": "high",
+          "reviewer_disposition": "accepted"
+        }
+      ]
+    },
+    {
+      "id": "det_cont_a",
+      "assessment_id": "A_2024_CONT_A",
+      "locator": "exams/part_blue.pdf",
+      "pages": 2,
+      "content_class": "ordinary_scan",
+      "role": "exam",
+      "year": 2024,
+      "tags": [
+        "detached_continuation"
+      ],
+      "sim_base_seconds": 20.0,
+      "sim_cold_startup_s": 11.0,
+      "sim_warm_startup_s": 4.0,
+      "assessment_type": "final",
+      "instructor": "Prof. Synthetic",
+      "syllabus_period": "2025",
+      "total_marks": 20,
+      "sim_pages": {
+        "1": {
+          "family_hint": "FAM_QUEUE_SORT",
+          "topic_ids": [
+            "TOP01"
+          ],
+          "prompt": "Sort a queue in descending order using insertion sort.",
+          "action": "sort",
+          "technique": "insertion_sort",
+          "constraints": [
+            "queue",
+            "descending"
+          ]
+        },
+        "2": {
+          "family_hint": "FAM_BFS_TRACE",
+          "topic_ids": [
+            "TOP02"
+          ],
+          "prompt": "Trace iterative BFS traversal on a directed graph.",
+          "action": "trace",
+          "technique": "bfs",
+          "constraints": [
+            "iterative"
+          ]
+        }
+      }
+    },
+    {
+      "id": "det_cont_b",
+      "assessment_id": "A_2024_CONT_B",
+      "locator": "exams/scan_z9.pdf",
+      "pages": 2,
+      "content_class": "ordinary_scan",
+      "role": "exam",
+      "year": 2024,
+      "tags": [
+        "detached_continuation"
+      ],
+      "sim_base_seconds": 22.0,
+      "sim_cold_startup_s": 11.0,
+      "sim_warm_startup_s": 4.0,
+      "assessment_type": "final",
+      "instructor": "Prof. Synthetic",
+      "syllabus_period": "2025",
+      "total_marks": 20,
+      "fragment_kind": "continuation",
+      "pair_target": "exams/part_blue.pdf",
+      "pair_kind": "continuation_pair",
+      "pair_evidence": "page break mid-exercise continues onto scan_z9"
+    },
+    {
+      "id": "dup_photo_orig",
+      "assessment_id": "A_DUP",
+      "locator": "exams/img_101.jpg",
+      "pages": 1,
+      "content_class": "ordinary_scan",
+      "role": "exam",
+      "year": 2024,
+      "content_sha_group": "dup_photo_101",
+      "tags": [
+        "repeated_photo"
+      ],
+      "sim_base_seconds": 12.0,
+      "sim_cold_startup_s": 10.0,
+      "sim_warm_startup_s": 3.5,
+      "assessment_type": "final",
+      "instructor": "Prof. Synthetic",
+      "syllabus_period": "2025",
+      "total_marks": 20,
+      "sim_pages": {
+        "1": {
+          "family_hint": "FAM_QUEUE_SORT",
+          "topic_ids": [
+            "TOP01"
+          ],
+          "prompt": "Sort a queue in descending order using insertion sort.",
+          "action": "sort",
+          "technique": "insertion_sort",
+          "constraints": [
+            "queue",
+            "descending"
+          ]
+        }
+      }
+    },
+    {
+      "id": "dup_photo_copy",
+      "assessment_id": "A_DUP_COPY",
+      "locator": "exams/img_101_copy.jpg",
+      "pages": 1,
+      "content_class": "ordinary_scan",
+      "role": "exam",
+      "year": 2024,
+      "content_sha_group": "dup_photo_101",
+      "tags": [
+        "repeated_photo"
+      ],
+      "sim_base_seconds": 11.0,
+      "sim_cold_startup_s": 10.0,
+      "sim_warm_startup_s": 3.5,
+      "assessment_type": "final",
+      "instructor": "Prof. Synthetic",
+      "syllabus_period": "2025",
+      "total_marks": 20,
+      "sim_pages": {
+        "1": {
+          "family_hint": "FAM_QUEUE_SORT",
+          "topic_ids": [
+            "TOP01"
+          ],
+          "prompt": "Sort a queue in descending order using insertion sort.",
+          "action": "sort",
+          "technique": "insertion_sort",
+          "constraints": [
+            "queue",
+            "descending"
+          ]
+        }
+      }
+    },
+    {
+      "id": "uncertain_a",
+      "assessment_id": "A_UNC_A",
+      "locator": "exams/fuzzy_a.jpg",
+      "pages": 1,
+      "content_class": "ordinary_scan",
+      "role": "exam",
+      "year": 2021,
+      "uncertain_scan": true,
+      "tags": [
+        "uncertain_match"
+      ],
+      "sim_base_seconds": 14.0,
+      "sim_cold_startup_s": 12.0,
+      "sim_warm_startup_s": 4.0,
+      "assessment_type": "final",
+      "instructor": "Prof. Synthetic",
+      "syllabus_period": "2025",
+      "total_marks": 20,
+      "sim_header_terms": "layered traversal vertices priority queue 2021"
+    },
+    {
+      "id": "uncertain_b",
+      "assessment_id": "A_UNC_B",
+      "locator": "exams/fuzzy_b.jpg",
+      "pages": 1,
+      "content_class": "ordinary_scan",
+      "role": "exam",
+      "year": 2021,
+      "uncertain_scan": true,
+      "tags": [
+        "uncertain_match"
+      ],
+      "sim_base_seconds": 15.0,
+      "sim_cold_startup_s": 12.0,
+      "sim_warm_startup_s": 4.0,
+      "assessment_type": "final",
+      "instructor": "Prof. Synthetic",
+      "syllabus_period": "2025",
+      "total_marks": 20,
+      "fragment_kind": "continuation",
+      "continues_prompt_hint": "layered traversal vertices priority queue 2021",
+      "sim_header_terms": "layered traversal vertices priority queue 2021"
+    },
+    {
+      "id": "unreadable_blur",
+      "assessment_id": "A_UNREAD",
+      "locator": "exams/blur_2020.jpg",
+      "pages": 1,
+      "content_class": "ordinary_scan",
+      "role": "exam",
+      "year": 2020,
+      "tags": [
+        "unreadable"
+      ],
+      "sim_base_seconds": 9.0,
+      "sim_cold_startup_s": 10.0,
+      "sim_warm_startup_s": 3.5,
+      "assessment_type": "final",
+      "instructor": "Prof. Synthetic",
+      "syllabus_period": "2025",
+      "readable": false
+    },
+    {
+      "id": "cover_sheet",
+      "assessment_id": "A_COVER",
+      "locator": "exams/front_cover.pdf",
+      "pages": 1,
+      "content_class": "text",
+      "role": "exam",
+      "year": 2025,
+      "tags": [
+        "cover_sheet"
+      ],
+      "sim_base_seconds": 6.0,
+      "sim_cold_startup_s": 8.0,
+      "sim_warm_startup_s": 3.0,
+      "assessment_type": "cover",
+      "instructor": "Prof. Synthetic",
+      "syllabus_period": "2025",
+      "is_cover_sheet": true
+    },
+    {
+      "id": "dense_hw_01",
+      "assessment_id": "A_HW_01",
+      "locator": "exams/hw_01.jpg",
+      "pages": 1,
+      "content_class": "handwritten",
+      "handwritten": true,
+      "role": "exam",
+      "year": 2022,
+      "uncertain_scan": true,
+      "tags": [
+        "dense_handwriting"
+      ],
+      "sim_base_seconds": 20.5,
+      "sim_cold_startup_s": 15.0,
+      "sim_warm_startup_s": 5.5,
+      "assessment_type": "archive_scan",
+      "instructor": "Prof. Synthetic",
+      "syllabus_period": "2025"
+    },
+    {
+      "id": "dense_hw_02",
+      "assessment_id": "A_HW_02",
+      "locator": "exams/hw_02.jpg",
+      "pages": 1,
+      "content_class": "handwritten",
+      "handwritten": true,
+      "role": "exam",
+      "year": 2023,
+      "uncertain_scan": false,
+      "tags": [
+        "dense_handwriting"
+      ],
+      "sim_base_seconds": 22.0,
+      "sim_cold_startup_s": 15.0,
+      "sim_warm_startup_s": 5.5,
+      "assessment_type": "archive_scan",
+      "instructor": "Prof. Synthetic",
+      "syllabus_period": "2025"
+    },
+    {
+      "id": "dense_hw_03",
+      "assessment_id": "A_HW_03",
+      "locator": "exams/hw_03.jpg",
+      "pages": 1,
+      "content_class": "handwritten",
+      "handwritten": true,
+      "role": "exam",
+      "year": 2024,
+      "uncertain_scan": false,
+      "tags": [
+        "dense_handwriting"
+      ],
+      "sim_base_seconds": 23.5,
+      "sim_cold_startup_s": 15.0,
+      "sim_warm_startup_s": 5.5,
+      "assessment_type": "archive_scan",
+      "instructor": "Prof. Synthetic",
+      "syllabus_period": "2025"
+    },
+    {
+      "id": "dense_hw_04",
+      "assessment_id": "A_HW_04",
+      "locator": "exams/hw_04.jpg",
+      "pages": 1,
+      "content_class": "handwritten",
+      "handwritten": true,
+      "role": "exam",
+      "year": 2021,
+      "uncertain_scan": false,
+      "tags": [
+        "dense_handwriting"
+      ],
+      "sim_base_seconds": 25.0,
+      "sim_cold_startup_s": 15.0,
+      "sim_warm_startup_s": 5.5,
+      "assessment_type": "archive_scan",
+      "instructor": "Prof. Synthetic",
+      "syllabus_period": "2025"
+    },
+    {
+      "id": "dense_hw_05",
+      "assessment_id": "A_HW_05",
+      "locator": "exams/hw_05.jpg",
+      "pages": 1,
+      "content_class": "handwritten",
+      "handwritten": true,
+      "role": "exam",
+      "year": 2022,
+      "uncertain_scan": false,
+      "tags": [
+        "dense_handwriting"
+      ],
+      "sim_base_seconds": 26.5,
+      "sim_cold_startup_s": 15.0,
+      "sim_warm_startup_s": 5.5,
+      "assessment_type": "archive_scan",
+      "instructor": "Prof. Synthetic",
+      "syllabus_period": "2025"
+    },
+    {
+      "id": "dense_hw_06",
+      "assessment_id": "A_HW_06",
+      "locator": "exams/hw_06.jpg",
+      "pages": 1,
+      "content_class": "handwritten",
+      "handwritten": true,
+      "role": "exam",
+      "year": 2023,
+      "uncertain_scan": false,
+      "tags": [
+        "dense_handwriting"
+      ],
+      "sim_base_seconds": 28.0,
+      "sim_cold_startup_s": 15.0,
+      "sim_warm_startup_s": 5.5,
+      "assessment_type": "archive_scan",
+      "instructor": "Prof. Synthetic",
+      "syllabus_period": "2025"
+    },
+    {
+      "id": "text_exam_2022",
+      "assessment_id": "A_2022_TEXT",
+      "locator": "exams/final_2022_text.pdf",
+      "pages": 5,
+      "content_class": "text",
+      "role": "exam",
+      "year": 2022,
+      "tags": [
+        "excluded_legacy",
+        "hidden_mock"
+      ],
+      "sim_base_seconds": 25.0,
+      "sim_cold_startup_s": 10.0,
+      "sim_warm_startup_s": 3.5,
+      "assessment_type": "final",
+      "instructor": "Prof. Synthetic",
+      "syllabus_period": "2025",
+      "total_marks": 20,
+      "sim_pages": {
+        "1": {
+          "family_hint": "FAM_BFS_TRACE",
+          "topic_ids": [
+            "TOP02"
+          ],
+          "prompt": "Trace iterative BFS traversal on a directed graph.",
+          "action": "trace",
+          "technique": "bfs",
+          "constraints": [
+            "iterative"
+          ]
+        },
+        "2": {
+          "family_hint": "FAM_BFS_PROOF",
+          "topic_ids": [
+            "TOP03"
+          ],
+          "prompt": "Prove BFS shortest-path layer invariant by induction.",
+          "action": "prove",
+          "technique": "induction",
+          "constraints": [
+            "layer_invariant"
+          ]
+        },
+        "3": {
+          "topic_ids": [
+            "LEGACY_BF"
+          ],
+          "prompt": "Legacy 2020 Bellman-Ford negative cycle exercise.",
+          "action": "trace",
+          "technique": "bellman_ford"
+        },
+        "4": {
+          "topic_ids": [
+            "TOP03"
+          ],
+          "prompt": "Construct the shortest-path tree from Z7 on the 9-node layered digraph.",
+          "action": "construct",
+          "technique": "bfs_tree",
+          "mock_id": "M01",
+          "qid": "M01-Q1",
+          "aliases": [
+            "final-2022-held-q1"
+          ],
+          "hold_role": "statement",
+          "statement_snippets": [
+            "Construct the shortest-path tree from Z7 on the 9-node layered digraph"
+          ]
+        },
+        "5": {
+          "topic_ids": [
+            "TOP03"
+          ],
+          "prompt": "Layered digraph continuation for shortest-path tree.",
+          "action": "construct",
+          "technique": "bfs_tree",
+          "mock_id": "M01",
+          "qid": "M01-Q1",
+          "aliases": [
+            "final-2022-held-q1"
+          ],
+          "hold_role": "statement"
+        }
+      }
+    },
+    {
+      "id": "ambig_marks_2024",
+      "assessment_id": "A_2024_MARKS",
+      "locator": "exams/midterm_2024_marks.pdf",
+      "pages": 3,
+      "content_class": "ordinary_scan",
+      "role": "exam",
+      "year": 2024,
+      "tags": [
+        "ambiguous_marks"
+      ],
+      "sim_base_seconds": 27.0,
+      "sim_cold_startup_s": 12.0,
+      "sim_warm_startup_s": 4.0,
+      "assessment_type": "midterm",
+      "instructor": "Prof. Synthetic",
+      "syllabus_period": "2025",
+      "sim_shared_exercise": {
+        "page": 2,
+        "exercise_id": "EX_SHARED_8",
+        "printed_marks": 8.0,
+        "subquestions": [
+          "SQ_S1",
+          "SQ_S2"
+        ]
+      }
+    },
+    {
+      "id": "math_err_corr_2025",
+      "assessment_id": "A_2025_AUDIT",
+      "locator": "exams/corr_2025_audit.pdf",
+      "pages": 2,
+      "content_class": "text",
+      "is_correction": true,
+      "role": "correction",
+      "year": 2025,
+      "tags": [
+        "planted_math_error"
+      ],
+      "sim_base_seconds": 18.0,
+      "sim_cold_startup_s": 10.0,
+      "sim_warm_startup_s": 3.5,
+      "assessment_type": "correction",
+      "instructor": "Prof. Synthetic",
+      "syllabus_period": "2025",
+      "sim_audits": [
+        {
+          "page": 1,
+          "provenance": "instructor_correction",
+          "verification_status": "verified",
+          "issue_category": "mathematical_error",
+          "locator": "exams/corr_2025_audit.pdf p.1",
+          "original_claim": "BFS marks vertices visited on dequeue in O(V+E) without duplicates.",
+          "counterexample": "On diamond A->B, A->C, B->D, C->D, marking on dequeue pushes D twice into the queue.",
+          "corrected_response": "Mark each vertex visited when enqueued so each vertex enters the queue at most once.",
+          "confidence": "high",
+          "reviewer_disposition": "accepted"
+        },
+        {
+          "page": 2,
+          "provenance": "instructor_correction",
+          "verification_status": "verified",
+          "issue_category": "instructor_convention",
+          "locator": "exams/corr_2025_audit.pdf p.2",
+          "is_error": false,
+          "preserve_convention": true,
+          "description": "0-based vertex indexing and unweighted edge cost 1; must not be flagged as an error."
+        }
+      ],
+      "sim_held_keys": [
+        {
+          "page": 2,
+          "mock_id": "M01",
+          "qid": "M01-Q1",
+          "aliases": [
+            "final-2022-held-q1"
+          ],
+          "role": "key",
+          "answer_snippets": [
+            "dist(Z7, W9) = 4 via Z7->U2->V4->X6->W9"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "photo_01",
+      "assessment_id": "A_P01",
+      "locator": "exams/p01_page_01.jpg",
+      "pages": 1,
+      "content_class": "ordinary_scan",
+      "role": "exam",
+      "year": 2021,
+      "tags": [
+        "ordinary_photo"
+      ],
+      "sim_base_seconds": 12.0,
+      "sim_cold_startup_s": 11.0,
+      "sim_warm_startup_s": 3.5,
+      "assessment_type": "final",
+      "instructor": "Prof. Synthetic",
+      "syllabus_period": "2025",
+      "total_marks": 20,
+      "sim_header_terms": "layered traversal vertices priority queue 2021",
+      "sim_pages": {
+        "1": {
+          "family_hint": "FAM_BFS_TRACE",
+          "topic_ids": [
+            "TOP02"
+          ],
+          "prompt": "Trace iterative BFS traversal on a directed graph.",
+          "action": "trace",
+          "technique": "bfs",
+          "constraints": [
+            "iterative"
+          ]
+        }
+      }
+    },
+    {
+      "id": "photo_02",
+      "assessment_id": "A_P01",
+      "locator": "exams/p01_page_02.jpg",
+      "pages": 1,
+      "content_class": "ordinary_scan",
+      "role": "exam",
+      "year": 2021,
+      "tags": [
+        "ordinary_photo"
+      ],
+      "sim_base_seconds": 14.0,
+      "sim_cold_startup_s": 11.0,
+      "sim_warm_startup_s": 3.5,
+      "assessment_type": "final",
+      "instructor": "Prof. Synthetic",
+      "syllabus_period": "2025",
+      "total_marks": 20
+    },
+    {
+      "id": "photo_03",
+      "assessment_id": "A_P01",
+      "locator": "exams/p01_page_03.jpg",
+      "pages": 1,
+      "content_class": "ordinary_scan",
+      "role": "exam",
+      "year": 2021,
+      "tags": [
+        "ordinary_photo"
+      ],
+      "sim_base_seconds": 16.0,
+      "sim_cold_startup_s": 11.0,
+      "sim_warm_startup_s": 3.5,
+      "assessment_type": "final",
+      "instructor": "Prof. Synthetic",
+      "syllabus_period": "2025",
+      "total_marks": 20
+    },
+    {
+      "id": "photo_04",
+      "assessment_id": "A_P01",
+      "locator": "exams/p01_page_04.jpg",
+      "pages": 1,
+      "content_class": "ordinary_scan",
+      "role": "exam",
+      "year": 2021,
+      "tags": [
+        "ordinary_photo"
+      ],
+      "sim_base_seconds": 18.0,
+      "sim_cold_startup_s": 11.0,
+      "sim_warm_startup_s": 3.5,
+      "assessment_type": "final",
+      "instructor": "Prof. Synthetic",
+      "syllabus_period": "2025",
+      "total_marks": 20
+    },
+    {
+      "id": "photo_05",
+      "assessment_id": "A_P02",
+      "locator": "exams/p02_page_05.jpg",
+      "pages": 1,
+      "content_class": "ordinary_scan",
+      "role": "exam",
+      "year": 2022,
+      "tags": [
+        "ordinary_photo"
+      ],
+      "sim_base_seconds": 10.0,
+      "sim_cold_startup_s": 11.0,
+      "sim_warm_startup_s": 3.5,
+      "assessment_type": "archive_scan",
+      "instructor": "Prof. Synthetic",
+      "syllabus_period": "2025"
+    },
+    {
+      "id": "photo_06",
+      "assessment_id": "A_P02",
+      "locator": "exams/p02_page_06.jpg",
+      "pages": 1,
+      "content_class": "ordinary_scan",
+      "role": "exam",
+      "year": 2022,
+      "tags": [
+        "ordinary_photo"
+      ],
+      "sim_base_seconds": 12.0,
+      "sim_cold_startup_s": 11.0,
+      "sim_warm_startup_s": 3.5,
+      "assessment_type": "archive_scan",
+      "instructor": "Prof. Synthetic",
+      "syllabus_period": "2025"
+    },
+    {
+      "id": "photo_07",
+      "assessment_id": "A_P02",
+      "locator": "exams/p02_page_07.jpg",
+      "pages": 1,
+      "content_class": "ordinary_scan",
+      "role": "exam",
+      "year": 2022,
+      "tags": [
+        "ordinary_photo"
+      ],
+      "sim_base_seconds": 14.0,
+      "sim_cold_startup_s": 11.0,
+      "sim_warm_startup_s": 3.5,
+      "assessment_type": "archive_scan",
+      "instructor": "Prof. Synthetic",
+      "syllabus_period": "2025"
+    },
+    {
+      "id": "photo_08",
+      "assessment_id": "A_P02",
+      "locator": "exams/p02_page_08.jpg",
+      "pages": 1,
+      "content_class": "ordinary_scan",
+      "role": "exam",
+      "year": 2022,
+      "tags": [
+        "ordinary_photo"
+      ],
+      "sim_base_seconds": 16.0,
+      "sim_cold_startup_s": 11.0,
+      "sim_warm_startup_s": 3.5,
+      "assessment_type": "archive_scan",
+      "instructor": "Prof. Synthetic",
+      "syllabus_period": "2025"
+    },
+    {
+      "id": "photo_09",
+      "assessment_id": "A_P03",
+      "locator": "exams/p03_page_09.jpg",
+      "pages": 1,
+      "content_class": "ordinary_scan",
+      "role": "exam",
+      "year": 2023,
+      "tags": [
+        "ordinary_photo"
+      ],
+      "sim_base_seconds": 18.0,
+      "sim_cold_startup_s": 11.0,
+      "sim_warm_startup_s": 3.5,
+      "assessment_type": "archive_scan",
+      "instructor": "Prof. Synthetic",
+      "syllabus_period": "2025"
+    },
+    {
+      "id": "photo_10",
+      "assessment_id": "A_P03",
+      "locator": "exams/p03_page_10.jpg",
+      "pages": 1,
+      "content_class": "ordinary_scan",
+      "role": "exam",
+      "year": 2023,
+      "tags": [
+        "ordinary_photo"
+      ],
+      "sim_base_seconds": 10.0,
+      "sim_cold_startup_s": 11.0,
+      "sim_warm_startup_s": 3.5,
+      "assessment_type": "archive_scan",
+      "instructor": "Prof. Synthetic",
+      "syllabus_period": "2025"
+    },
+    {
+      "id": "photo_11",
+      "assessment_id": "A_P03",
+      "locator": "exams/p03_page_11.jpg",
+      "pages": 1,
+      "content_class": "ordinary_scan",
+      "role": "exam",
+      "year": 2023,
+      "tags": [
+        "ordinary_photo"
+      ],
+      "sim_base_seconds": 12.0,
+      "sim_cold_startup_s": 11.0,
+      "sim_warm_startup_s": 3.5,
+      "assessment_type": "archive_scan",
+      "instructor": "Prof. Synthetic",
+      "syllabus_period": "2025"
+    },
+    {
+      "id": "photo_12",
+      "assessment_id": "A_P03",
+      "locator": "exams/p03_page_12.jpg",
+      "pages": 1,
+      "content_class": "ordinary_scan",
+      "role": "exam",
+      "year": 2023,
+      "tags": [
+        "ordinary_photo"
+      ],
+      "sim_base_seconds": 14.0,
+      "sim_cold_startup_s": 11.0,
+      "sim_warm_startup_s": 3.5,
+      "assessment_type": "archive_scan",
+      "instructor": "Prof. Synthetic",
+      "syllabus_period": "2025"
+    },
+    {
+      "id": "photo_13",
+      "assessment_id": "A_P04",
+      "locator": "exams/p04_page_13.jpg",
+      "pages": 1,
+      "content_class": "ordinary_scan",
+      "role": "exam",
+      "year": 2024,
+      "tags": [
+        "ordinary_photo"
+      ],
+      "sim_base_seconds": 16.0,
+      "sim_cold_startup_s": 11.0,
+      "sim_warm_startup_s": 3.5,
+      "assessment_type": "archive_scan",
+      "instructor": "Prof. Synthetic",
+      "syllabus_period": "2025"
+    },
+    {
+      "id": "photo_14",
+      "assessment_id": "A_P04",
+      "locator": "exams/p04_page_14.jpg",
+      "pages": 1,
+      "content_class": "ordinary_scan",
+      "role": "exam",
+      "year": 2024,
+      "tags": [
+        "ordinary_photo"
+      ],
+      "sim_base_seconds": 18.0,
+      "sim_cold_startup_s": 11.0,
+      "sim_warm_startup_s": 3.5,
+      "assessment_type": "archive_scan",
+      "instructor": "Prof. Synthetic",
+      "syllabus_period": "2025"
+    },
+    {
+      "id": "photo_15",
+      "assessment_id": "A_P04",
+      "locator": "exams/p04_page_15.jpg",
+      "pages": 1,
+      "content_class": "ordinary_scan",
+      "role": "exam",
+      "year": 2024,
+      "tags": [
+        "ordinary_photo"
+      ],
+      "sim_base_seconds": 10.0,
+      "sim_cold_startup_s": 11.0,
+      "sim_warm_startup_s": 3.5,
+      "assessment_type": "archive_scan",
+      "instructor": "Prof. Synthetic",
+      "syllabus_period": "2025"
+    },
+    {
+      "id": "photo_16",
+      "assessment_id": "A_P04",
+      "locator": "exams/p04_page_16.jpg",
+      "pages": 1,
+      "content_class": "ordinary_scan",
+      "role": "exam",
+      "year": 2024,
+      "tags": [
+        "ordinary_photo"
+      ],
+      "sim_base_seconds": 12.0,
+      "sim_cold_startup_s": 11.0,
+      "sim_warm_startup_s": 3.5,
+      "assessment_type": "archive_scan",
+      "instructor": "Prof. Synthetic",
+      "syllabus_period": "2025"
+    },
+    {
+      "id": "photo_17",
+      "assessment_id": "A_P05",
+      "locator": "exams/p05_page_17.jpg",
+      "pages": 1,
+      "content_class": "ordinary_scan",
+      "role": "exam",
+      "year": 2025,
+      "tags": [
+        "ordinary_photo"
+      ],
+      "sim_base_seconds": 14.0,
+      "sim_cold_startup_s": 11.0,
+      "sim_warm_startup_s": 3.5,
+      "assessment_type": "archive_scan",
+      "instructor": "Prof. Synthetic",
+      "syllabus_period": "2025"
+    },
+    {
+      "id": "photo_18",
+      "assessment_id": "A_P05",
+      "locator": "exams/p05_page_18.jpg",
+      "pages": 1,
+      "content_class": "ordinary_scan",
+      "role": "exam",
+      "year": 2025,
+      "tags": [
+        "ordinary_photo"
+      ],
+      "sim_base_seconds": 16.0,
+      "sim_cold_startup_s": 11.0,
+      "sim_warm_startup_s": 3.5,
+      "assessment_type": "archive_scan",
+      "instructor": "Prof. Synthetic",
+      "syllabus_period": "2025"
+    },
+    {
+      "id": "photo_19",
+      "assessment_id": "A_P05",
+      "locator": "exams/p05_page_19.jpg",
+      "pages": 1,
+      "content_class": "ordinary_scan",
+      "role": "exam",
+      "year": 2025,
+      "tags": [
+        "ordinary_photo"
+      ],
+      "sim_base_seconds": 18.0,
+      "sim_cold_startup_s": 11.0,
+      "sim_warm_startup_s": 3.5,
+      "assessment_type": "archive_scan",
+      "instructor": "Prof. Synthetic",
+      "syllabus_period": "2025"
+    },
+    {
+      "id": "photo_20",
+      "assessment_id": "A_P05",
+      "locator": "exams/p05_page_20.jpg",
+      "pages": 1,
+      "content_class": "ordinary_scan",
+      "role": "exam",
+      "year": 2025,
+      "tags": [
+        "ordinary_photo"
+      ],
+      "sim_base_seconds": 10.0,
+      "sim_cold_startup_s": 11.0,
+      "sim_warm_startup_s": 3.5,
+      "assessment_type": "archive_scan",
+      "instructor": "Prof. Synthetic",
+      "syllabus_period": "2025"
+    },
+    {
+      "id": "photo_21",
+      "assessment_id": "A_P06",
+      "locator": "exams/p06_page_21.jpg",
+      "pages": 1,
+      "content_class": "ordinary_scan",
+      "role": "exam",
+      "year": 2020,
+      "tags": [
+        "ordinary_photo"
+      ],
+      "sim_base_seconds": 12.0,
+      "sim_cold_startup_s": 11.0,
+      "sim_warm_startup_s": 3.5,
+      "assessment_type": "archive_scan",
+      "instructor": "Prof. Synthetic",
+      "syllabus_period": "2025"
+    },
+    {
+      "id": "photo_22",
+      "assessment_id": "A_P06",
+      "locator": "exams/p06_page_22.jpg",
+      "pages": 1,
+      "content_class": "ordinary_scan",
+      "role": "exam",
+      "year": 2020,
+      "tags": [
+        "ordinary_photo"
+      ],
+      "sim_base_seconds": 14.0,
+      "sim_cold_startup_s": 11.0,
+      "sim_warm_startup_s": 3.5,
+      "assessment_type": "archive_scan",
+      "instructor": "Prof. Synthetic",
+      "syllabus_period": "2025"
+    },
+    {
+      "id": "photo_23",
+      "assessment_id": "A_P06",
+      "locator": "exams/p06_page_23.jpg",
+      "pages": 1,
+      "content_class": "ordinary_scan",
+      "role": "exam",
+      "year": 2020,
+      "tags": [
+        "ordinary_photo"
+      ],
+      "sim_base_seconds": 16.0,
+      "sim_cold_startup_s": 11.0,
+      "sim_warm_startup_s": 3.5,
+      "assessment_type": "archive_scan",
+      "instructor": "Prof. Synthetic",
+      "syllabus_period": "2025"
+    },
+    {
+      "id": "photo_24",
+      "assessment_id": "A_P06",
+      "locator": "exams/p06_page_24.jpg",
+      "pages": 1,
+      "content_class": "ordinary_scan",
+      "role": "exam",
+      "year": 2020,
+      "tags": [
+        "ordinary_photo"
+      ],
+      "sim_base_seconds": 18.0,
+      "sim_cold_startup_s": 11.0,
+      "sim_warm_startup_s": 3.5,
+      "assessment_type": "archive_scan",
+      "instructor": "Prof. Synthetic",
+      "syllabus_period": "2025"
+    },
+    {
+      "id": "photo_25",
+      "assessment_id": "A_P07",
+      "locator": "exams/p07_page_25.jpg",
+      "pages": 1,
+      "content_class": "ordinary_scan",
+      "role": "exam",
+      "year": 2021,
+      "tags": [
+        "ordinary_photo"
+      ],
+      "sim_base_seconds": 10.0,
+      "sim_cold_startup_s": 11.0,
+      "sim_warm_startup_s": 3.5,
+      "assessment_type": "archive_scan",
+      "instructor": "Prof. Synthetic",
+      "syllabus_period": "2025"
+    },
+    {
+      "id": "photo_26",
+      "assessment_id": "A_P07",
+      "locator": "exams/p07_page_26.jpg",
+      "pages": 1,
+      "content_class": "ordinary_scan",
+      "role": "exam",
+      "year": 2021,
+      "tags": [
+        "ordinary_photo"
+      ],
+      "sim_base_seconds": 12.0,
+      "sim_cold_startup_s": 11.0,
+      "sim_warm_startup_s": 3.5,
+      "assessment_type": "archive_scan",
+      "instructor": "Prof. Synthetic",
+      "syllabus_period": "2025"
+    },
+    {
+      "id": "photo_27",
+      "assessment_id": "A_P07",
+      "locator": "exams/p07_page_27.jpg",
+      "pages": 1,
+      "content_class": "ordinary_scan",
+      "role": "exam",
+      "year": 2021,
+      "tags": [
+        "ordinary_photo"
+      ],
+      "sim_base_seconds": 14.0,
+      "sim_cold_startup_s": 11.0,
+      "sim_warm_startup_s": 3.5,
+      "assessment_type": "archive_scan",
+      "instructor": "Prof. Synthetic",
+      "syllabus_period": "2025"
+    },
+    {
+      "id": "photo_28",
+      "assessment_id": "A_P07",
+      "locator": "exams/p07_page_28.jpg",
+      "pages": 1,
+      "content_class": "ordinary_scan",
+      "role": "exam",
+      "year": 2021,
+      "tags": [
+        "ordinary_photo"
+      ],
+      "sim_base_seconds": 16.0,
+      "sim_cold_startup_s": 11.0,
+      "sim_warm_startup_s": 3.5,
+      "assessment_type": "archive_scan",
+      "instructor": "Prof. Synthetic",
+      "syllabus_period": "2025"
+    },
+    {
+      "id": "photo_29",
+      "assessment_id": "A_P08",
+      "locator": "exams/p08_page_29.jpg",
+      "pages": 1,
+      "content_class": "ordinary_scan",
+      "role": "exam",
+      "year": 2022,
+      "tags": [
+        "ordinary_photo"
+      ],
+      "sim_base_seconds": 18.0,
+      "sim_cold_startup_s": 11.0,
+      "sim_warm_startup_s": 3.5,
+      "assessment_type": "archive_scan",
+      "instructor": "Prof. Synthetic",
+      "syllabus_period": "2025"
+    },
+    {
+      "id": "photo_30",
+      "assessment_id": "A_P08",
+      "locator": "exams/p08_page_30.jpg",
+      "pages": 1,
+      "content_class": "ordinary_scan",
+      "role": "exam",
+      "year": 2022,
+      "tags": [
+        "ordinary_photo"
+      ],
+      "sim_base_seconds": 10.0,
+      "sim_cold_startup_s": 11.0,
+      "sim_warm_startup_s": 3.5,
+      "assessment_type": "archive_scan",
+      "instructor": "Prof. Synthetic",
+      "syllabus_period": "2025"
+    },
+    {
+      "id": "photo_31",
+      "assessment_id": "A_P08",
+      "locator": "exams/p08_page_31.jpg",
+      "pages": 1,
+      "content_class": "ordinary_scan",
+      "role": "exam",
+      "year": 2022,
+      "tags": [
+        "ordinary_photo"
+      ],
+      "sim_base_seconds": 12.0,
+      "sim_cold_startup_s": 11.0,
+      "sim_warm_startup_s": 3.5,
+      "assessment_type": "archive_scan",
+      "instructor": "Prof. Synthetic",
+      "syllabus_period": "2025"
+    },
+    {
+      "id": "photo_32",
+      "assessment_id": "A_P08",
+      "locator": "exams/p08_page_32.jpg",
+      "pages": 1,
+      "content_class": "ordinary_scan",
+      "role": "exam",
+      "year": 2022,
+      "tags": [
+        "ordinary_photo"
+      ],
+      "sim_base_seconds": 14.0,
+      "sim_cold_startup_s": 11.0,
+      "sim_warm_startup_s": 3.5,
+      "assessment_type": "archive_scan",
+      "instructor": "Prof. Synthetic",
+      "syllabus_period": "2025"
+    },
+    {
+      "id": "photo_33",
+      "assessment_id": "A_P09",
+      "locator": "exams/p09_page_33.jpg",
+      "pages": 1,
+      "content_class": "ordinary_scan",
+      "role": "exam",
+      "year": 2023,
+      "tags": [
+        "ordinary_photo"
+      ],
+      "sim_base_seconds": 16.0,
+      "sim_cold_startup_s": 11.0,
+      "sim_warm_startup_s": 3.5,
+      "assessment_type": "archive_scan",
+      "instructor": "Prof. Synthetic",
+      "syllabus_period": "2025"
+    },
+    {
+      "id": "photo_34",
+      "assessment_id": "A_P09",
+      "locator": "exams/p09_page_34.jpg",
+      "pages": 1,
+      "content_class": "ordinary_scan",
+      "role": "exam",
+      "year": 2023,
+      "tags": [
+        "ordinary_photo"
+      ],
+      "sim_base_seconds": 18.0,
+      "sim_cold_startup_s": 11.0,
+      "sim_warm_startup_s": 3.5,
+      "assessment_type": "archive_scan",
+      "instructor": "Prof. Synthetic",
+      "syllabus_period": "2025"
+    },
+    {
+      "id": "photo_35",
+      "assessment_id": "A_P09",
+      "locator": "exams/p09_page_35.jpg",
+      "pages": 1,
+      "content_class": "ordinary_scan",
+      "role": "exam",
+      "year": 2023,
+      "tags": [
+        "ordinary_photo"
+      ],
+      "sim_base_seconds": 10.0,
+      "sim_cold_startup_s": 11.0,
+      "sim_warm_startup_s": 3.5,
+      "assessment_type": "archive_scan",
+      "instructor": "Prof. Synthetic",
+      "syllabus_period": "2025"
+    },
+    {
+      "id": "photo_36",
+      "assessment_id": "A_P09",
+      "locator": "exams/p09_page_36.jpg",
+      "pages": 1,
+      "content_class": "ordinary_scan",
+      "role": "exam",
+      "year": 2023,
+      "tags": [
+        "ordinary_photo"
+      ],
+      "sim_base_seconds": 12.0,
+      "sim_cold_startup_s": 11.0,
+      "sim_warm_startup_s": 3.5,
+      "assessment_type": "archive_scan",
+      "instructor": "Prof. Synthetic",
+      "syllabus_period": "2025"
+    },
+    {
+      "id": "photo_37",
+      "assessment_id": "A_P10",
+      "locator": "exams/p10_page_37.jpg",
+      "pages": 1,
+      "content_class": "ordinary_scan",
+      "role": "exam",
+      "year": 2024,
+      "tags": [
+        "ordinary_photo"
+      ],
+      "sim_base_seconds": 14.0,
+      "sim_cold_startup_s": 11.0,
+      "sim_warm_startup_s": 3.5,
+      "assessment_type": "archive_scan",
+      "instructor": "Prof. Synthetic",
+      "syllabus_period": "2025"
+    },
+    {
+      "id": "photo_38",
+      "assessment_id": "A_P10",
+      "locator": "exams/p10_page_38.jpg",
+      "pages": 1,
+      "content_class": "ordinary_scan",
+      "role": "exam",
+      "year": 2024,
+      "tags": [
+        "ordinary_photo"
+      ],
+      "sim_base_seconds": 16.0,
+      "sim_cold_startup_s": 11.0,
+      "sim_warm_startup_s": 3.5,
+      "assessment_type": "archive_scan",
+      "instructor": "Prof. Synthetic",
+      "syllabus_period": "2025"
+    },
+    {
+      "id": "photo_39",
+      "assessment_id": "A_P10",
+      "locator": "exams/p10_page_39.jpg",
+      "pages": 1,
+      "content_class": "ordinary_scan",
+      "role": "exam",
+      "year": 2024,
+      "tags": [
+        "ordinary_photo"
+      ],
+      "sim_base_seconds": 18.0,
+      "sim_cold_startup_s": 11.0,
+      "sim_warm_startup_s": 3.5,
+      "assessment_type": "archive_scan",
+      "instructor": "Prof. Synthetic",
+      "syllabus_period": "2025"
+    },
+    {
+      "id": "photo_40",
+      "assessment_id": "A_P10",
+      "locator": "exams/p10_page_40.jpg",
+      "pages": 1,
+      "content_class": "ordinary_scan",
+      "role": "exam",
+      "year": 2024,
+      "tags": [
+        "ordinary_photo"
+      ],
+      "sim_base_seconds": 10.0,
+      "sim_cold_startup_s": 11.0,
+      "sim_warm_startup_s": 3.5,
+      "assessment_type": "archive_scan",
+      "instructor": "Prof. Synthetic",
+      "syllabus_period": "2025"
+    },
+    {
+      "id": "photo_41",
+      "assessment_id": "A_P11",
+      "locator": "exams/p11_page_41.jpg",
+      "pages": 1,
+      "content_class": "ordinary_scan",
+      "role": "exam",
+      "year": 2025,
+      "tags": [
+        "ordinary_photo"
+      ],
+      "sim_base_seconds": 12.0,
+      "sim_cold_startup_s": 11.0,
+      "sim_warm_startup_s": 3.5,
+      "assessment_type": "archive_scan",
+      "instructor": "Prof. Synthetic",
+      "syllabus_period": "2025"
+    },
+    {
+      "id": "photo_42",
+      "assessment_id": "A_P11",
+      "locator": "exams/p11_page_42.jpg",
+      "pages": 1,
+      "content_class": "ordinary_scan",
+      "role": "exam",
+      "year": 2025,
+      "tags": [
+        "ordinary_photo"
+      ],
+      "sim_base_seconds": 14.0,
+      "sim_cold_startup_s": 11.0,
+      "sim_warm_startup_s": 3.5,
+      "assessment_type": "archive_scan",
+      "instructor": "Prof. Synthetic",
+      "syllabus_period": "2025"
+    },
+    {
+      "id": "photo_43",
+      "assessment_id": "A_P11",
+      "locator": "exams/p11_page_43.jpg",
+      "pages": 1,
+      "content_class": "ordinary_scan",
+      "role": "exam",
+      "year": 2025,
+      "tags": [
+        "ordinary_photo"
+      ],
+      "sim_base_seconds": 16.0,
+      "sim_cold_startup_s": 11.0,
+      "sim_warm_startup_s": 3.5,
+      "assessment_type": "archive_scan",
+      "instructor": "Prof. Synthetic",
+      "syllabus_period": "2025"
+    },
+    {
+      "id": "photo_44",
+      "assessment_id": "A_P11",
+      "locator": "exams/p11_page_44.jpg",
+      "pages": 1,
+      "content_class": "ordinary_scan",
+      "role": "exam",
+      "year": 2025,
+      "tags": [
+        "ordinary_photo"
+      ],
+      "sim_base_seconds": 18.0,
+      "sim_cold_startup_s": 11.0,
+      "sim_warm_startup_s": 3.5,
+      "assessment_type": "archive_scan",
+      "instructor": "Prof. Synthetic",
+      "syllabus_period": "2025"
+    },
+    {
+      "id": "photo_45",
+      "assessment_id": "A_P12",
+      "locator": "exams/p12_page_45.jpg",
+      "pages": 1,
+      "content_class": "ordinary_scan",
+      "role": "exam",
+      "year": 2020,
+      "tags": [
+        "ordinary_photo"
+      ],
+      "sim_base_seconds": 10.0,
+      "sim_cold_startup_s": 11.0,
+      "sim_warm_startup_s": 3.5,
+      "assessment_type": "archive_scan",
+      "instructor": "Prof. Synthetic",
+      "syllabus_period": "2025"
+    },
+    {
+      "id": "photo_46",
+      "assessment_id": "A_P12",
+      "locator": "exams/p12_page_46.jpg",
+      "pages": 1,
+      "content_class": "ordinary_scan",
+      "role": "exam",
+      "year": 2020,
+      "tags": [
+        "ordinary_photo"
+      ],
+      "sim_base_seconds": 12.0,
+      "sim_cold_startup_s": 11.0,
+      "sim_warm_startup_s": 3.5,
+      "assessment_type": "archive_scan",
+      "instructor": "Prof. Synthetic",
+      "syllabus_period": "2025"
+    }
+  ]
+}

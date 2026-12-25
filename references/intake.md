@@ -1,12 +1,41 @@
-# The opening conversation
+# The opening conversation (v1.2.0)
 
-First read saved settings. Run `python3 "$S/scripts/inventory.py"` in the subject root. Inspect its summary and uncertain roles. Use the host's capability discovery to list spawnable models, effort controls, visual input support if known, inherited settings, limits, sharing, cancellation and deadline support. On T3 use orchestrator_capabilities per host rules. Resolve aliases from the live catalog. Never assume a model family, price, speed, context limit or effort from its name.
+Resolve the subject root once before any write. Run `python3 "$S/scripts/inventory.py" --root "$ROOT" --check-conflicts --json` and inspect saved state, source metadata, and live host capabilities before asking questions. Never start analysis, overwrite an unrelated plan, or share material during discovery. Resolve aliases from the live catalog only — never assume pricing, vision support, speed, context limit, or effort from a model name, and never apply hardcoded vendor rankings.
 
-Ask the following in **one** concise form. Fill in known facts and skip settled fields. Put the recommended answer next to each missing choice. Allow a short reply accepting defaults. Never request the student's help with facts you can check locally.
+## Numbered Quick and Advanced intake
 
-1. **Exam swarm model and effort first.** Show Economy, Balanced (default) and Maximum quality as concrete configurations from this runtime. Include the recommended independent reviewer and optional final checker with efforts in the same table. Economy uses the least costly suitable supported readers and a capable reviewer. Balanced uses fast extraction with strong review and a vision-capable escalation for scans. Maximum quality favors strong reasoning, diagram reading and a different reviewer family where available. If pricing or vision support is unknown say so. Offer overrides by role, maximum concurrency (default min of 4 and available slots), retry cap (default two replacements per original batch), permitted fallback order and cost or time ceiling. Include permission for any cross-provider sharing and timed recovery the host needs. The planner always inherits the main model and effort. Unsupported effort means offer provider default explicitly. Do not silently downgrade. If exact inheritance cannot be established, address this now.
-2. **Student and scope.** Subject, exam date/time and time zone, real available minutes by date, blocked days, breaks, target mark and scale, exam duration, format, difficulty, syllabus and exclusions, professor continuity, recent announcements, language and technical terms. Confirm ambiguous materials and missing keys through secure input only. Get an explicit total budget if dates are unknown. Use numbered study days when no calendar exists.
-3. **Level.** Zero, partial or advanced. Ask what is mastered, shaky, unseen and which past papers they already saw. Offer an optional diagnostic, off by default. If chosen, ask live now or self-scored first task. For live intake use a few short scope-aligned prompts without exposing held exercises. For self-scoring give thresholds and equal-time substitutions within the budget.
-4. **Strategy and control.** A for strict triage with ordered extras, B for excellence. Autonomous after intake or approval at each major stage. Confirm destination if existing files belong to another plan. Offer sensible defaults for gaps, including proceeding with labeled partial evidence when individual files fail. No silent defaults for delegated data sharing, unsupported settings or diagnostics.
+Render **one continuous numbered sequence** (`1.`, `2.`, ..., `N.`) with one answerable decision per line, unnumbered section labels, lettered options (`A`, `B`, ...), compact model codes (`M1`, `M2`, ...), and visible defaults. Persist the key-to-number map in `.exam-prep/intake-map.json` via `python3 "$S/scripts/intake.py" --root "$ROOT"`.
 
-Save agreed values in student-profile.json including strategy A or B, execution, permitted models and limits. For the helper schema see outputs.md. If later an input is missing, complete independent work, use approved assumptions and document limits. Pause only where a genuine dependency prevents completion. On a host without delegation offer the manual fresh-chat handoff using the web skill (`assets/web-skill/SKILL.md`) or standalone browser workflow files during intake.
+- **Quick view (default):** Show only essential missing decisions (model setup, combined availability + net/gross prompt, scope, current level defaulting to `E Unknown`, strategy, execution, diagnostic defaulting to `A No`), plus any required destination, ambiguous source-role, inheritance, delegation, or cross-provider consent clarifications. Never hide a required decision or authorization behind a collapsed section.
+- **Advanced view:** Expose all applicable controls in the same filtered form. Expanding Quick to Advanced appends new numbers without renumbering earlier items and suppresses the duplicate `availability_net_gross` question unless the Quick reply left net/gross ambiguous (in which case append exactly one follow-up number at the end).
+- **Reply parsing:** Accept numbered replies, natural language, partial replies, `"accept defaults except ..."`, and `"rest defaults"`. Omitted Quick Q4 resolves to `E Unknown`; required unanswered decisions (such as strategy, execution, availability windows, missing subject, or required clarifications) stay unresolved. Reuse settled profile answers on update or resume, and surface only real conflicts.
+- **No-exam & clarification rules:** Ambiguous filenames trigger numbered `source_role:<source_id>` clarifications and destination conflicts trigger a numbered `destination_conflict` clarification before sharing or writing. Declaring `"no previous exams"` (or zero exam candidates) suppresses `role_exam_reader`, `role_difficult_scan`, `instructor_continuity`, and `seen_exposure`, ignores stale reader selections, preserves `role_solution_specialist`, `max_workers`, and `retry_limit`, and records any promised future exam upload. Suppress `role_difficult_scan` when no exam pages require visual escalation.
+
+## Model setup, inheritance, and consent
+
+Display **Main agent** and **Fresh planner** above the form as inherited, read-only rows:
+
+- `guaranteed_with_effort`: planner matches main agent's provider, model, and effort.
+- `guaranteed_effort_unreported`: record `"inherited, effort unreported"` and leave observed effort unknown (`null`).
+- `unavailable`: disclose the limitation before work starts and offer the guided manual workflow without silently switching.
+
+Offer four mutually exclusive starting choices — **Economy**, **Balanced** (default), **Maximum quality**, and **Manual** — with independent per-role overrides for `exam_reader`, `difficult_scan`, `solution_specialist`, `reviewer`, `final_checker`, and role-scoped ordered `fallbacks`. Selecting Manual configures roles only; it does **not** switch execution style to manual.
+
+Before dispatch, block:
+- unsupported efforts (offer supported efforts or provider default explicitly),
+- unavailable providers or models (name alternatives; no silent substitution),
+- visually incapable models assigned to `difficult_scan`,
+- cross-role fallbacks (a fallback scoped to one role cannot replace another),
+- cross-provider transfers lacking an explicit per-provider grant (default `A No`; default denial triggers one targeted clarification, while an explicit denial stands without re-asking permission),
+- inferred consent for external sharing, new spending, diagnostics, or destructive actions.
+
+Keep **study strategy** (`A`/`B`), **execution** (`autonomous`/`interactive`), **solution depth** (`economy`/`balanced`/`max`, alias `maximum`), **answer visibility** (`none`/`hints`/`hints_and_answers`, alias `hints_answers`/`full`), and **diagnostic** (`none`/`live`/`self_scored`) strictly independent. Downstream helpers normalize `max_quality`/`maximum_quality`, `max`/`maximum`, and `hints_and_answers`/`hints_answers` interchangeably.
+
+If a model disappears mid-run, pick only an approved compatible fallback for that same role; otherwise pause that role with a recovery instruction while independent work continues. If delegation capacity is `0`, disclose it and offer the guided manual route (`assets/web-skill/SKILL.md` or standalone browser workflow files) during intake without switching silently.
+
+## Interactive approval gates and diagnostics
+
+Persist approval state in `.exam-prep/state.json` across the six stages in order: `intake`, `course_map`, `evidence_synthesis`, `draft`, `adjudicated_plan`, and `checklists`.
+
+- **Interactive mode:** Save pending status before waiting; rejecting a gate invalidates only that stage and downstream stages while preserving upstream approvals, and restarts resume at the exact rejected gate. Prior-revision approvals never satisfy a newer revision.
+- **Autonomous mode:** Skip routine approvals. The only planned pause between intake and delivery is an opted-in **live diagnostic** run after `course_map` (using mapped concepts only and never held questions). With no usable curriculum, mark the diagnostic `unavailable` and continue without inventing scope. A self-scored diagnostic never pauses an autonomous run.

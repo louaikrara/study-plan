@@ -1,85 +1,1312 @@
 """Build and audit two checklists from .exam-prep/tasks.json."""
-import argparse, json, re, shutil, sys, textwrap
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import shutil
+import sys
+import textwrap
 from datetime import datetime, timezone
 from pathlib import Path
-from urllib.parse import quote, unquote
+from typing import Any
+from urllib.parse import unquote
 
-BASE = Path(".exam-prep")
+try:
+    from scripts import markdown_lint, mock_isolation, progress, schedule, subject_state
+except ImportError:
+    import markdown_lint
+    import mock_isolation
+    import progress
+    import schedule
+    import subject_state
+
+BASE = Path(subject_state.STATE_DIR_NAME)
 PLAN = Path("STUDY_PLAN.md")
 MD = Path("STUDY_CHECKLIST.md")
 TXT = Path("STUDY_CHECKLIST_MOBILE.txt")
+SOURCE_LABELS_FILENAME = "source-labels.json"
+PHONE_LAYOUTS: frozenset[str] = frozenset({"detailed", "compact"})
+_LABEL_NUM_RE = re.compile(r"^R([1-9]\d*)$")
 ID = r"[A-Za-z0-9][A-Za-z0-9._-]*"
 ROW = re.compile(r"^(?:- )?\[([xX ])\] (" + ID + r") ", re.M)
+_MD_TASK_RE = re.compile(r"^- \[([xX ])\] (" + ID + r") \((\d+) min\) (.+)$")
+_TXT_TASK_RE = re.compile(r"^\[([xX ])\] (" + ID + r") \((\d+) min\) (.+)$")
+_REV_LINE_RE = re.compile(r"^Revision: ([1-9]\d*)$")
+_KEY_ENTRY_RE = re.compile(r"^([A-Za-z0-9][A-Za-z0-9._-]*) = (.+)$")
+_MD_SUB_LINK_RE = re.compile(r"^\[[^\[\]]*\]\(([^)]*)\)(?:\s+(.*))?$")
 
 
-def configure_stdio():
+def configure_stdio() -> None:
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8", errors="replace")
 
 
-def read(name):
-    return json.loads((BASE / name).read_text(encoding="utf-8"))
+def _paths(root: Path | None = None) -> tuple[Path, Path, Path, Path]:
+    if root is None:
+        return BASE, PLAN, MD, TXT
+    return root / subject_state.STATE_DIR_NAME, root / "STUDY_PLAN.md", root / "STUDY_CHECKLIST.md", root / "STUDY_CHECKLIST_MOBILE.txt"
 
 
-def save(path, data):
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    with tmp.open("w", encoding="utf-8", newline="\n") as f:
-        f.write(data)
-    tmp.replace(path)
+def read(name: str, *, base: Path | None = None) -> Any:
+    target_base = base if base is not None else BASE
+    return json.loads((target_base / name).read_text(encoding="utf-8"))
 
 
-def checked():
-    return {i for p in [MD, TXT] if p.exists()
-            for mark, i in ROW.findall(p.read_text(encoding="utf-8")) if mark.strip()}
+def _read_optional(name: str, *, base: Path) -> dict[str, Any] | None:
+    path = base / name
+    if not path.is_file():
+        return None
+    data = json.loads(path.read_text(encoding="utf-8"))
+    return data if isinstance(data, dict) else None
 
 
-def require(ok, msg):
+def save(path: Path, data: str) -> None:
+    subject_state.atomic_write_text(path, data)
+
+
+def checked(*, root: Path | None = None) -> set[str]:
+    _, _, md_path, txt_path = _paths(root)
+    return {
+        i
+        for p in [md_path, txt_path]
+        if p.exists()
+        for mark, i in ROW.findall(p.read_text(encoding="utf-8"))
+        if mark.strip()
+    }
+
+
+def require(ok: Any, msg: str) -> None:
     if not ok:
         raise ValueError(msg)
 
 
-def link(path):
-    return quote(path, safe="/-._~")
+def link(path: str) -> str:
+    return markdown_lint.encode_md_link_target(path)
 
 
-def check_md(body):
-    require(body.strip() and not re.search(r"[$\\]|\*\*\*|</?[A-Za-z][^>]*>", body),
-            "empty document or unsupported math, escape, emphasis or HTML")
+def check_md(body: str, *, root: Path | None = None) -> None:
+    require(
+        body.strip() and not re.search(r"[$\\]|\*\*\*|</?[A-Za-z][^>]*>", body),
+        "empty document or unsupported math, escape, emphasis or HTML",
+    )
     for line in body.splitlines():
         require(line.count(chr(96)) % 2 == 0, "use balanced inline code only")
         targets = re.findall(r"\]\(([^)]*)\)", line)
         require(line.count("](") == len(targets), "broken link syntax")
         for target in targets:
             path = unquote(target)
-            require(target == link(path) and local(path), "invalid local link " + target)
+            require(target == link(path) and local(path, root=root), "invalid local link " + target)
 
 
-def local(name):
+def local(name: str, *, root: Path | None = None) -> bool:
     if not name or "\\" in name or name.startswith("/"):
         return False
-    p = Path(name)
-    if p.is_absolute() or p.drive or not p.is_file():
+    base_root = root.resolve() if root is not None else Path.cwd().resolve()
+    p = base_root / name if root is not None and not Path(name).is_absolute() else Path(name)
+    if Path(name).is_absolute() or Path(name).drive or not p.is_file():
         return False
     try:
-        return p.resolve().is_relative_to(Path.cwd().resolve())
+        return p.resolve().is_relative_to(base_root)
     except OSError:
         return False
 
 
-def plain(s):
-    require(isinstance(s, str) and s.strip() and not re.search(r"[\n\r\t]|\]\(", s),
-            "use single-line text fields")
+def plain(s: Any) -> str:
+    require(
+        isinstance(s, str) and s.strip() and not re.search(r"[\n\r\t]|\]\(", s),
+        "use single-line text fields",
+    )
     return s
 
 
-def make():
-    profile = read("student-profile.json")
-    files = read("inventory.json")["files"]
-    data = read("tasks.json")
+def is_v12_mode(profile: dict[str, Any], tasks_doc: dict[str, Any] | None = None) -> bool:
+    """Return True when profile/tasks opt into v1.2.0 scheduling rules.
+
+    A migrated legacy subject records ``validation_mode: v1.1.0`` and stays on
+    the legacy shapes until its tasks gain window coordinates (the first
+    schedule rebuild), at which point the full v1.2.0 index is required.
+    """
+    tasks = tasks_doc.get("tasks") if isinstance(tasks_doc, dict) else None
+    if isinstance(tasks, list) and any(
+        isinstance(t, dict)
+        and t.get("day") != "extra"
+        and any(t.get(k) is not None for k in ("window", "start", "end"))
+        for t in tasks
+    ):
+        return True
+    mode = str(profile.get("validation_mode") or "").strip()
+    if mode in {"v1.1.0", "legacy_v1.1.0", "1.1.0"}:
+        return False
+    return (
+        profile.get("schema_version") == "1.2.0"
+        or "windows" in profile
+        or "availability" in profile
+    )
+
+
+def _is_marking_guide_path(path: str) -> bool:
+    return bool(subject_state.MARKING_FILE_RE.match(Path(path).name))
+
+
+def _label_num(label: Any) -> int:
+    if not isinstance(label, str):
+        return 0
+    match = _LABEL_NUM_RE.match(label.strip())
+    return int(match.group(1)) if match else 0
+
+
+def load_source_labels(base: Path) -> dict[str, Any]:
+    """Load persistent .exam-prep/source-labels.json or return an empty v1.2.0 map."""
+    path = base / SOURCE_LABELS_FILENAME
+    if not path.is_file():
+        return {
+            "schema_version": "1.2.0",
+            "next_num": 1,
+            "labels": {},
+            "retired_labels": [],
+        }
+    data = json.loads(path.read_text(encoding="utf-8"))
+    require(isinstance(data, dict) and isinstance(data.get("labels"), dict), "invalid source-labels.json")
+    retired = list(data.get("retired_labels") or [])
+    return {
+        "schema_version": "1.2.0",
+        "next_num": data.get("next_num", 1) if type(data.get("next_num")) is int and data["next_num"] >= 1 else 1,
+        "labels": {str(k): dict(v) for k, v in data["labels"].items() if isinstance(v, dict)},
+        "retired_labels": [str(x) for x in retired],
+    }
+
+
+def save_source_labels(base: Path, doc: dict[str, Any]) -> Path:
+    """Atomically write persistent .exam-prep/source-labels.json."""
+    return subject_state.atomic_write_json(base / SOURCE_LABELS_FILENAME, doc)
+
+
+def sync_source_labels(
+    existing_doc: dict[str, Any],
+    *,
+    inventory_files: dict[str, Any],
+    artifacts_doc: dict[str, Any] | None = None,
+) -> tuple[dict[str, Any], dict[str, str]]:
+    """Update persistent non-recycled source/artifact labels without altering existing assignments."""
+    labels: dict[str, dict[str, Any]] = {
+        str(k): dict(v) for k, v in (existing_doc.get("labels") or {}).items() if isinstance(v, dict)
+    }
+    retired_labels: list[str] = list(existing_doc.get("retired_labels") or [])
+    used_labels: set[str] = set(retired_labels)
+    max_num = max((_label_num(x) for x in retired_labels), default=0)
+    for entry in labels.values():
+        lbl = entry.get("label")
+        if isinstance(lbl, str) and lbl:
+            used_labels.add(lbl)
+            max_num = max(max_num, _label_num(lbl))
+    existing_next = existing_doc.get("next_num", 1)
+    next_num = max(max_num + 1, existing_next if type(existing_next) is int and existing_next >= 1 else 1)
+
+    # Index existing entries by locator for fallback matching when an inventory entry lacks source_id.
+    locator_to_key: dict[str, str] = {}
+    for key, entry in labels.items():
+        loc = entry.get("locator")
+        if isinstance(loc, str) and loc:
+            locator_to_key[loc] = key
+
+    current_entities: dict[str, dict[str, Any]] = {}
+    for rel_path, meta in sorted(inventory_files.items()):
+        if not isinstance(meta, dict):
+            continue
+        sid = meta.get("source_id")
+        if isinstance(sid, str) and sid.strip():
+            entity_id = sid.strip()
+        elif isinstance(meta.get("renamed_from"), str) and meta["renamed_from"] in locator_to_key:
+            entity_id = locator_to_key[meta["renamed_from"]]
+        elif rel_path in locator_to_key:
+            entity_id = locator_to_key[rel_path]
+        else:
+            entity_id = f"src:{rel_path}"
+        current_entities[entity_id] = {
+            "id": entity_id,
+            "kind": "source",
+            "locator": rel_path,
+            "status": "active",
+        }
+
+    raw_artifacts = (artifacts_doc or {}).get("artifacts") or {}
+    for art_id, art in sorted(raw_artifacts.items()):
+        if not isinstance(art, dict):
+            continue
+        if art.get("status") not in subject_state.ACTIVE_ARTIFACT_STATUSES:
+            continue
+        loc = art.get("locator")
+        if not isinstance(loc, str) or not loc:
+            continue
+        current_entities[str(art_id)] = {
+            "id": str(art_id),
+            "kind": "artifact",
+            "locator": loc,
+            "artifact_kind": str(art.get("kind") or ""),
+            "status": "active",
+        }
+
+    # Preserve existing labels across renames, reordering, and alphabetically earlier additions.
+    for entity_id, rec in current_entities.items():
+        if entity_id in labels:
+            existing_label = str(labels[entity_id]["label"])
+            updated = dict(labels[entity_id])
+            updated.update(rec)
+            updated["label"] = existing_label
+            labels[entity_id] = updated
+
+    # Retire absent entries without ever recycling their short labels.
+    retired_set = set(retired_labels)
+    for entity_id, entry in labels.items():
+        if entity_id not in current_entities:
+            entry["status"] = "retired"
+            lbl = entry.get("label")
+            if isinstance(lbl, str) and lbl and lbl not in retired_set:
+                retired_labels.append(lbl)
+                retired_set.add(lbl)
+                used_labels.add(lbl)
+
+    # Allocate next unused label only to newly introduced entities.
+    new_ids = sorted(
+        (eid for eid in current_entities if eid not in labels),
+        key=lambda eid: (current_entities[eid]["kind"], eid),
+    )
+    for entity_id in new_ids:
+        while f"R{next_num}" in used_labels:
+            next_num += 1
+        lbl = f"R{next_num}"
+        next_num += 1
+        used_labels.add(lbl)
+        rec = dict(current_entities[entity_id])
+        rec["label"] = lbl
+        labels[entity_id] = rec
+
+    locator_to_label: dict[str, str] = {}
+    for entry in labels.values():
+        if entry.get("status") == "active" and isinstance(entry.get("locator"), str) and isinstance(entry.get("label"), str):
+            locator_to_label[entry["locator"]] = entry["label"]
+
+    updated_doc = {
+        "schema_version": "1.2.0",
+        "next_num": next_num,
+        "labels": labels,
+        "retired_labels": retired_labels,
+    }
+    return updated_doc, locator_to_label
+
+
+def _format_mobile_answer_lines(ans_label: str, items: list[tuple[str, str]], *, width: int = 54) -> list[str]:
+    """Format Answers sub-lines for mobile within 54 columns without splitting filenames or identifiers."""
+    parts = [f"{path} {desc}".rstrip() for path, desc in items]
+    single = f"{ans_label} — " + "; ".join(parts)
+    if len("  " + single) <= width:
+        return ["  " + single]
+
+    lines: list[str] = []
+    for idx, (path, desc) in enumerate(items):
+        suffix = ";" if idx < len(items) - 1 else ""
+        prefix = f"  {ans_label} — " if idx == 0 else "    "
+        full_item = f"{prefix}{path}" + (f" {desc}" if desc else "") + suffix
+        if len(full_item) <= width or not desc:
+            lines.append(full_item)
+        else:
+            # Keep prefix + path intact on its own line so filenames with spaces are never split.
+            lines.append(f"{prefix}{path}")
+            lines.append(
+                textwrap.fill(
+                    desc + suffix,
+                    width=width,
+                    initial_indent="    ",
+                    subsequent_indent="    ",
+                    break_long_words=False,
+                    break_on_hyphens=False,
+                )
+            )
+    return lines
+
+
+def _norm_ws(text: str) -> str:
+    return " ".join(text.split())
+
+
+def _parse_md_sub_link(raw: str) -> tuple[str, str] | None:
+    match = _MD_SUB_LINK_RE.match(raw.strip())
+    if not match:
+        return None
+    return unquote(match.group(1)), _norm_ws(match.group(2) or "")
+
+
+def _parse_desktop_checklist(
+    md_text: str,
+    *,
+    labels: dict[str, str],
+    violations: list[str],
+) -> tuple[str | None, int | None, list[dict[str, Any]]]:
+    lines = md_text.splitlines()
+    title: str | None = None
+    revision: int | None = None
+    if not lines or not lines[0].startswith("# "):
+        violations.append("desktop checklist missing '# <title>' on line 1")
+    else:
+        title = lines[0][2:].strip()
+    if len(lines) < 2:
+        violations.append("desktop checklist missing 'Revision: <n>' on line 2")
+    else:
+        rev_m = _REV_LINE_RE.match(lines[1])
+        if rev_m:
+            revision = int(rev_m.group(1))
+        else:
+            violations.append(f"desktop checklist line 2 must be 'Revision: <n>' (got {lines[1]!r})")
+
+    ans_prefix = f"{labels['answers']} — "
+    done_prefix = f"{labels['done']} — "
+    help_prefix = f"{labels['help']} — "
+    pacing_prefix = f"{labels['pacing']} — "
+
+    tasks: list[dict[str, Any]] = []
+    cur_heading = ""
+    cur: dict[str, Any] | None = None
+    for lineno, line in enumerate(lines[2:], start=3):
+        if not line.strip():
+            continue
+        if line.startswith("## "):
+            cur_heading = line[3:].strip()
+            cur = None
+            continue
+        tm = _MD_TASK_RE.match(line)
+        if tm:
+            cur = {
+                "checked": tm.group(1).strip() != "",
+                "id": tm.group(2),
+                "min": int(tm.group(3)),
+                "heading": cur_heading,
+                "action": _norm_ws(tm.group(4)),
+                "refs": [],
+                "answer_refs": [],
+                "done": "",
+                "help": "",
+                "pacing": "",
+                "notes": [],
+            }
+            tasks.append(cur)
+            continue
+        if cur is not None and line.startswith("  - "):
+            body = line[4:]
+            if body.startswith("Note — "):
+                cur.setdefault("notes", []).append(_norm_ws(body[len("Note — ") :]))
+            elif body.startswith(ans_prefix):
+                rest = body[len(ans_prefix) :]
+                for chunk in rest.split("; "):
+                    parsed = _parse_md_sub_link(chunk)
+                    if parsed is None:
+                        violations.append(f"desktop line {lineno}: invalid answer_ref link {chunk!r}")
+                    else:
+                        cur["answer_refs"].append(parsed)
+            elif body.startswith(done_prefix):
+                cur["done"] = _norm_ws(body[len(done_prefix) :])
+            elif body.startswith(help_prefix):
+                cur["help"] = _norm_ws(body[len(help_prefix) :])
+            elif body.startswith(pacing_prefix):
+                cur["pacing"] = _norm_ws(body[len(pacing_prefix) :])
+            else:
+                parsed = _parse_md_sub_link(body)
+                if parsed is None:
+                    violations.append(f"desktop line {lineno}: invalid ref link {body!r}")
+                else:
+                    cur["refs"].append(parsed)
+    return title, revision, tasks
+
+
+def _parse_mobile_checklist(
+    mobile_text: str,
+    *,
+    labels: dict[str, str],
+    violations: list[str],
+    known_ref_paths: set[str] | None = None,
+) -> tuple[str | None, int | None, list[dict[str, Any]], dict[str, str], dict[str, str], bool]:
+    if "](" in mobile_text:
+        violations.append("plain-text mobile checklist must not contain Markdown links")
+    lines = mobile_text.splitlines()
+    title: str | None = lines[0].strip() if lines else None
+    revision: int | None = None
+    if not title:
+        violations.append("mobile checklist missing title on line 1")
+    if len(lines) < 2:
+        violations.append("mobile checklist missing 'Revision: <n>' on line 2")
+    else:
+        rev_m = _REV_LINE_RE.match(lines[1])
+        if rev_m:
+            revision = int(rev_m.group(1))
+        else:
+            violations.append(f"mobile checklist line 2 must be 'Revision: <n>' (got {lines[1]!r})")
+
+    sources_heading = labels["sources"]
+    marking_heading = labels["marking_guides"]
+    ans_prefix = f"{labels['answers']} — "
+    done_prefix = f"{labels['done']} — "
+    help_prefix = f"{labels['help']} — "
+    pacing_prefix = f"{labels['pacing']} — "
+    note_prefix = "Note — "
+    sub_prefixes = (ans_prefix, done_prefix, help_prefix, pacing_prefix, note_prefix)
+
+    # Pre-scan footer headings so task-block parsing knows the exact allocated compact label set.
+    pre_labels: set[str] = set()
+    scan_footer = False
+    for ln in lines[2:]:
+        if ln in {sources_heading, marking_heading}:
+            scan_footer = True
+            continue
+        if scan_footer:
+            if not ln.strip():
+                continue
+            km_pre = _KEY_ENTRY_RE.match(ln)
+            if km_pre:
+                pre_labels.add(km_pre.group(1))
+
+    source_key: dict[str, str] = {}
+    marking_key: dict[str, str] = {}
+    has_footer = False
+    footer_mode: str | None = None
+
+    tasks: list[dict[str, Any]] = []
+    cur_heading = ""
+    cur: dict[str, Any] | None = None
+    in_action = False
+    active_field: str | None = None
+    field_buf: list[str] = []
+    pending_ref_head: str | None = None
+    pending_ref_cont: list[str] = []
+
+    def _flush_pending() -> None:
+        nonlocal active_field, field_buf, pending_ref_head, pending_ref_cont
+        if cur is None:
+            active_field = None
+            field_buf = []
+            pending_ref_head = None
+            pending_ref_cont = []
+            return
+        if active_field is not None:
+            joined = _norm_ws(" ".join(field_buf))
+            if active_field == "answers":
+                cur["answer_raw"].extend(part.strip() for part in joined.split(";") if part.strip())
+            elif active_field == "notes":
+                if joined:
+                    cur.setdefault("notes", []).append(joined)
+            else:
+                cur[active_field] = joined
+            active_field = None
+            field_buf = []
+        if pending_ref_head is not None:
+            cur["raw_refs"].append((pending_ref_head, _norm_ws(" ".join(pending_ref_cont))))
+            pending_ref_head = None
+            pending_ref_cont = []
+
+    idx = 2
+    while idx < len(lines):
+        line = lines[idx]
+        idx += 1
+        if not line.strip():
+            _flush_pending()
+            cur = None
+            in_action = False
+            continue
+
+        if line == sources_heading:
+            _flush_pending()
+            cur = None
+            has_footer = True
+            footer_mode = "sources"
+            continue
+        if line == marking_heading:
+            _flush_pending()
+            cur = None
+            has_footer = True
+            footer_mode = "marking"
+            continue
+
+        if footer_mode is not None:
+            if _TXT_TASK_RE.match(line):
+                violations.append("mobile source key must appear after the task list")
+                footer_mode = None
+            else:
+                km = _KEY_ENTRY_RE.match(line)
+                if not km:
+                    violations.append(f"invalid source key entry: {line!r}")
+                    continue
+                lbl, path = km.group(1), km.group(2)
+                if lbl in source_key or lbl in marking_key:
+                    violations.append(f"duplicate source key label {lbl!r}")
+                    continue
+                if footer_mode == "sources":
+                    if _is_marking_guide_path(path):
+                        violations.append(f"marking guide {path!r} must be isolated in post-attempt footer")
+                    source_key[lbl] = path
+                else:
+                    if not _is_marking_guide_path(path):
+                        violations.append(f"non-marking file {path!r} disallowed in post-attempt footer")
+                    marking_key[lbl] = path
+                continue
+
+        tm = _TXT_TASK_RE.match(line)
+        if tm:
+            _flush_pending()
+            cur = {
+                "checked": tm.group(1).strip() != "",
+                "id": tm.group(2),
+                "min": int(tm.group(3)),
+                "heading": cur_heading,
+                "action_parts": [tm.group(4).strip()],
+                "raw_refs": [],
+                "answer_raw": [],
+                "done": "",
+                "help": "",
+                "pacing": "",
+                "notes": [],
+            }
+            tasks.append(cur)
+            in_action = True
+            continue
+
+        if cur is not None and line.startswith("    "):
+            chunk = line.strip()
+            if active_field is not None:
+                field_buf.append(chunk)
+            elif pending_ref_head is not None:
+                pending_ref_cont.append(chunk)
+            elif in_action:
+                cur["action_parts"].append(chunk)
+            continue
+
+        if cur is not None and line.startswith("  "):
+            body = line[2:]
+            if any(body.startswith(p) for p in sub_prefixes):
+                _flush_pending()
+                in_action = False
+                if body.startswith(note_prefix):
+                    active_field = "notes"
+                    field_buf = [body[len(note_prefix) :].strip()]
+                elif body.startswith(ans_prefix):
+                    active_field = "answers"
+                    field_buf = [body[len(ans_prefix) :].strip()]
+                elif body.startswith(done_prefix):
+                    active_field = "done"
+                    field_buf = [body[len(done_prefix) :].strip()]
+                elif body.startswith(help_prefix):
+                    active_field = "help"
+                    field_buf = [body[len(help_prefix) :].strip()]
+                else:
+                    active_field = "pacing"
+                    field_buf = [body[len(pacing_prefix) :].strip()]
+                continue
+            if in_action:
+                # Could be a wrapped action line or the first ref line.
+                first_tok = body.split(" ", 1)[0]
+                is_known_label = first_tok in pre_labels or bool(_LABEL_NUM_RE.match(first_tok) and (body == first_tok or has_footer))
+                is_known_path = (
+                    "/" in body
+                    or (known_ref_paths is not None and body in known_ref_paths)
+                    or body in {"STUDY_SOLUTIONS.md", "EXAM_PATTERNS.md"}
+                    or bool(subject_state.MOCK_FILE_RE.match(body))
+                    or bool(subject_state.MARKING_FILE_RE.match(body))
+                )
+                if is_known_path or is_known_label:
+                    _flush_pending()
+                    in_action = False
+                    pending_ref_head = body
+                    pending_ref_cont = []
+                else:
+                    cur["action_parts"].append(body.strip())
+                continue
+            _flush_pending()
+            pending_ref_head = body
+            pending_ref_cont = []
+            continue
+
+        # Non-indented non-task line before any footer is a day/section heading.
+        _flush_pending()
+        cur = None
+        in_action = False
+        cur_heading = line.strip()
+
+    _flush_pending()
+    for t in tasks:
+        t["action"] = _norm_ws(" ".join(t.pop("action_parts")))
+    return title, revision, tasks, source_key, marking_key, has_footer
+
+
+def validate_checklist_parity(
+    md_text: str,
+    mobile_text: str,
+    *,
+    labels: dict[str, str] | None = None,
+    phone_layout: str | None = None,
+    expected_label_map: dict[str, Any] | None = None,
+    task_kinds: dict[str, str] | None = None,
+    raise_on_error: bool = False,
+) -> dict[str, Any]:
+    """Validate desktop Markdown vs mobile plain-text parity, expanding compact labels before comparison."""
+    eff_labels = {
+        "extra": "If time remains",
+        "done": "Done when",
+        "help": "If stuck",
+        "pacing": "Pacing",
+        "answers": "Answers",
+        "sources": "Sources",
+        "marking_guides": "Post-attempt marking guides",
+    }
+    if labels:
+        eff_labels.update(labels)
+
+    violations: list[str] = []
+    md_title, md_rev, md_tasks = _parse_desktop_checklist(md_text, labels=eff_labels, violations=violations)
+    known_ref_paths = {p for t in md_tasks for p, _ in t["refs"]}
+    mob_title, mob_rev, mob_tasks, source_key, marking_key, has_footer = _parse_mobile_checklist(
+        mobile_text,
+        labels=eff_labels,
+        violations=violations,
+        known_ref_paths=known_ref_paths,
+    )
+
+    if md_title != mob_title:
+        violations.append(f"title mismatch: desktop={md_title!r} mobile={mob_title!r}")
+    if md_rev != mob_rev:
+        violations.append(f"revision mismatch: desktop={md_rev!r} mobile={mob_rev!r}")
+
+    detected_layout = phone_layout or ("compact" if has_footer else "detailed")
+    combined_key = dict(source_key)
+    combined_key.update(marking_key)
+    use_compact_expand = detected_layout == "compact" or has_footer
+
+    if expected_label_map is not None and combined_key:
+        active_map: dict[str, str] = {}
+        for entry in (expected_label_map.get("labels") or {}).values():
+            if isinstance(entry, dict) and entry.get("status") == "active" and isinstance(entry.get("label"), str):
+                active_map[entry["label"]] = str(entry.get("locator") or "")
+        for lbl, path in combined_key.items():
+            if lbl not in active_map or active_map[lbl] != path:
+                violations.append(f"source key entry {lbl} = {path!r} conflicts with source-labels.json")
+
+    used_labels: set[str] = set()
+    marking_used_by_kinds: dict[str, set[str]] = {}
+
+    if len(md_tasks) != len(mob_tasks):
+        violations.append(f"task count mismatch: desktop={len(md_tasks)} mobile={len(mob_tasks)}")
+    else:
+        for d_task, m_task in zip(md_tasks, mob_tasks):
+            tid = d_task["id"]
+            if d_task["id"] != m_task["id"]:
+                violations.append(f"task order/ID mismatch: desktop={d_task['id']} mobile={m_task['id']}")
+                continue
+            for field in ("checked", "min", "heading", "action", "done", "help", "pacing"):
+                if d_task[field] != m_task[field]:
+                    violations.append(
+                        f"{tid} {field} mismatch: desktop={d_task[field]!r} mobile={m_task[field]!r}"
+                    )
+            if d_task.get("notes", []) != m_task.get("notes", []):
+                violations.append(
+                    f"{tid} notes mismatch: desktop={d_task.get('notes', [])!r} mobile={m_task.get('notes', [])!r}"
+                )
+
+            # Compare refs after expanding compact labels.
+            mob_refs: list[tuple[str, str]] = []
+            for head, cont in m_task["raw_refs"]:
+                if use_compact_expand:
+                    full_ref = _norm_ws(f"{head} {cont}")
+                    parts = full_ref.split(" ", 1)
+                    lbl = parts[0]
+                    desc = _norm_ws(parts[1]) if len(parts) > 1 else ""
+                    if lbl not in combined_key:
+                        violations.append(f"{tid} unknown compact label {lbl!r}")
+                        mob_refs.append((lbl, desc))
+                    else:
+                        used_labels.add(lbl)
+                        if lbl in marking_key:
+                            marking_used_by_kinds.setdefault(lbl, set()).add(
+                                (task_kinds or {}).get(tid, "")
+                            )
+                        mob_refs.append((combined_key[lbl], desc))
+                else:
+                    mob_refs.append((head, cont))
+            if d_task["refs"] != mob_refs:
+                violations.append(f"{tid} refs mismatch: desktop={d_task['refs']!r} mobile={mob_refs!r}")
+
+            # Compare answer_refs after expanding compact labels.
+            if use_compact_expand:
+                mob_ans: list[tuple[str, str]] = []
+                for raw_item in m_task["answer_raw"]:
+                    parts = _norm_ws(raw_item).split(" ", 1)
+                    lbl = parts[0]
+                    desc = _norm_ws(parts[1]) if len(parts) > 1 else ""
+                    if lbl not in combined_key:
+                        violations.append(f"{tid} unknown compact answer label {lbl!r}")
+                        mob_ans.append((lbl, desc))
+                    else:
+                        used_labels.add(lbl)
+                        if lbl in marking_key:
+                            marking_used_by_kinds.setdefault(lbl, set()).add(
+                                (task_kinds or {}).get(tid, "")
+                            )
+                        mob_ans.append((combined_key[lbl], desc))
+                if d_task["answer_refs"] != mob_ans:
+                    violations.append(
+                        f"{tid} answer_refs mismatch: desktop={d_task['answer_refs']!r} mobile={mob_ans!r}"
+                    )
+            else:
+                expected_ans_strs = [_norm_ws(f"{p} {d}".rstrip()) for p, d in d_task["answer_refs"]]
+                actual_ans_strs = [_norm_ws(s) for s in m_task["answer_raw"]]
+                if expected_ans_strs != actual_ans_strs:
+                    violations.append(
+                        f"{tid} answer_refs mismatch: desktop={expected_ans_strs!r} mobile={actual_ans_strs!r}"
+                    )
+
+    if use_compact_expand:
+        unused = sorted(set(combined_key) - used_labels)
+        if unused:
+            violations.append(f"unreferenced label(s) present in compact source key: {', '.join(unused)}")
+        if task_kinds is not None:
+            for lbl, path in marking_key.items():
+                kinds = marking_used_by_kinds.get(lbl, set())
+                if not kinds or not kinds <= {"correction", "retry"}:
+                    violations.append(
+                        f"marking guide {lbl} ({path}) may appear in footer only when referenced by correction/retry tasks"
+                    )
+
+    if raise_on_error and violations:
+        raise ValueError("Checklist parity failed: " + "; ".join(violations))
+    return {
+        "ok": not violations,
+        "count": len(md_tasks),
+        "revision": md_rev,
+        "phone_layout": detected_layout,
+        "source_key": source_key,
+        "marking_footer": marking_key,
+        "violations": violations,
+    }
+
+
+def _render_and_check_refs(
+    t: dict[str, Any],
+    *,
+    files: dict[str, Any],
+    held: set[str],
+    aliases: dict[str, str],
+    released: set[str],
+    signatures: set[tuple[str, str]],
+    root: Path | None,
+    md: list[str],
+    phone: list[str],
+    labels: dict[str, str],
+    hold_index: dict[str, Any] | None = None,
+    released_mocks: set[str] | None = None,
+    artifacts_doc: dict[str, Any] | None = None,
+    candidate_revision: int | None = None,
+    answer_visibility: str | None = None,
+    v12_isolation: bool = False,
+    phone_layout: str = "detailed",
+    locator_to_label: dict[str, str] | None = None,
+    used_source_labels: list[tuple[str, str]] | None = None,
+    used_marking_labels: list[tuple[str, str]] | None = None,
+) -> None:
+    i, n, kind = t["id"], t["min"], t["kind"]
+    act, gate = plain(t["action"]), plain(t["done"])
+    sig = (act.casefold(), json.dumps(t["refs"], sort_keys=True))
+    require(sig not in signatures, f"{i} repeated task, specify distinct retry")
+    signatures.add(sig)
+    mark = "x" if t.get("checked") is True else " "
+    row = f"[{mark}] {i} ({n} min) {act}"
+    md.append("- " + row)
+    phone.append(
+        textwrap.fill(
+            row,
+            width=54,
+            subsequent_indent="  ",
+            break_long_words=False,
+            break_on_hyphens=False,
+        )
+    )
+    require(t["refs"] or t.get("self_test") is True, f"{i} needs sources or self_test")
+    all_artifacts = dict((artifacts_doc or {}).get("artifacts") or {}) if (v12_isolation or artifacts_doc) else {}
+    pending_released_q: set[str] = set()
+    for r in t["refs"]:
+        path = r["file"]
+        require(local(path, root=root), f"{i} missing file {path}")
+        if v12_isolation:
+            require("\n" not in path and "\r" not in path, f"{i} invalid path {path}")
+        else:
+            require(not re.search(r"[\[\]\n]", path), f"{i} use a safe local alias")
+        in_inv = path in files
+        entry: dict[str, Any] | None = files.get(path) if in_inv else None
+        if v12_isolation:
+            active_arts = [
+                a for a in all_artifacts.values()
+                if isinstance(a, dict)
+                and a.get("locator") == path
+                and a.get("status") in subject_state.ACTIVE_ARTIFACT_STATUSES
+            ]
+            require(not (in_inv and active_arts), f"{i} ambiguous reference {path}")
+            require(len(active_arts) <= 1, f"{i} ambiguous artifact reference {path}")
+            if active_arts:
+                art = active_arts[0]
+                if art.get("status") == "staged" and candidate_revision is not None:
+                    require(
+                        art.get("revision") == candidate_revision,
+                        f"{i} stale staged artifact {art.get('id')} for {path}",
+                    )
+                source_is_artifact = True
+            elif in_inv:
+                source_is_artifact = False
+                require(entry is not None and entry.get("status") == "indexed", f"{i} inaccessible source")
+            else:
+                require(False, f"{i} missing file {path}")
+        else:
+            active_arts = [
+                a for a in (all_artifacts.values() if artifacts_doc else [])
+                if isinstance(a, dict)
+                and a.get("locator") == path
+                and a.get("status") in subject_state.ACTIVE_ARTIFACT_STATUSES
+            ]
+            if active_arts:
+                require(len(active_arts) <= 1, f"{i} ambiguous artifact reference {path}")
+                source_is_artifact = True
+            else:
+                require(in_inv, f"{i} missing file {path}")
+                require(entry is not None and entry.get("status") == "indexed", f"{i} inaccessible source")
+                source_is_artifact = False
+        desc = ""
+        if (not source_is_artifact) and ("pages" in r or path.lower().endswith(".pdf")):
+            lo, hi = r["pages"]
+            require(
+                type(lo) is int and type(hi) is int and 1 <= lo <= hi <= (entry or {}).get("pages", 0),
+                f"{i} invalid pages {path}",
+            )
+            desc = f"p. {lo}" if lo == hi else f"pp. {lo}–{hi}"
+        if r.get("part"):
+            desc = (desc + " " + plain(r["part"])).strip()
+        if v12_isolation and hold_index is not None:
+            exp = mock_isolation.check_ref_exposure(
+                r,
+                hold_index=hold_index,
+                task_kind=kind,
+                task_id=i,
+                released_qids=released,
+                released_mocks=released_mocks,
+                is_answer_ref=False,
+            )
+            if not exp["ok"]:
+                raise mock_isolation.MockIsolationError(exp["violations"])
+        if kind in {"mock", "correction"}:
+            require(r.get("qid"), f"{i} missing canonical question ID")
+        if r.get("qid"):
+            q = aliases.get(r["qid"], r["qid"])
+            require(r.get("part"), f"{i} missing exercise identifier")
+            if q in held:
+                if kind == "mock":
+                    require(q not in released, f"{i} reused unseen question {q}")
+                    pending_released_q.add(q)
+                else:
+                    require(kind in {"correction", "retry"} and q in released, f"{i} exposes held question {q}")
+        if v12_isolation:
+            md.append(f"  - {markdown_lint.format_md_link(path)} {desc}".rstrip())
+            if phone_layout == "compact" and locator_to_label is not None:
+                short_lbl = locator_to_label[path]
+                if _is_marking_guide_path(path):
+                    require(kind in {"correction", "retry"}, f"{i} marking guide allowed only on correction/retry")
+                    if used_marking_labels is not None and (short_lbl, path) not in used_marking_labels:
+                        used_marking_labels.append((short_lbl, path))
+                else:
+                    if used_source_labels is not None and (short_lbl, path) not in used_source_labels:
+                        used_source_labels.append((short_lbl, path))
+                ref_line = f"{short_lbl} {desc}".rstrip()
+                phone.append(
+                    textwrap.fill(
+                        ref_line,
+                        width=54,
+                        initial_indent="  ",
+                        subsequent_indent="    ",
+                        break_long_words=False,
+                        break_on_hyphens=False,
+                    )
+                )
+            else:
+                phone.extend(["  " + markdown_lint.format_mobile_path(path)] + (["    " + desc] if desc else []))
+        else:
+            md.append(f"  - [{path}]({link(path)}) {desc}".rstrip())
+            phone.extend(["  " + path] + (["    " + desc] if desc else []))
+    answer_refs = t.get("answer_refs")
+    if v12_isolation:
+        ans_res = mock_isolation.validate_answer_refs(
+            answer_refs,
+            task_kind=kind,
+            task_id=i,
+            root=root if root is not None else Path.cwd(),
+            inventory_files=files,
+            artifacts_doc=artifacts_doc,
+            hold_index=hold_index,
+            released_qids=released,
+            released_mocks=released_mocks,
+            candidate_revision=candidate_revision,
+            answer_visibility=answer_visibility,
+            raise_on_error=True,
+        )
+        if answer_refs:
+            ans_md_parts: list[str] = []
+            ans_txt_items: list[tuple[str, str]] = []
+            for ar in answer_refs:
+                apath = ar["file"]
+                require("\n" not in apath and "\r" not in apath, f"{i} invalid path {apath}")
+                adesc = ""
+                if "pages" in ar:
+                    alo, ahi = ar["pages"]
+                    adesc = f"p. {alo}" if alo == ahi else f"pp. {alo}–{ahi}"
+                if ar.get("part"):
+                    adesc = (adesc + " " + plain(ar["part"])).strip()
+                ans_md_parts.append(f"{markdown_lint.format_md_link(apath)} {adesc}".rstrip())
+                if phone_layout == "compact" and locator_to_label is not None:
+                    short_lbl = locator_to_label[apath]
+                    if _is_marking_guide_path(apath):
+                        require(kind in {"correction", "retry"}, f"{i} marking guide allowed only on correction/retry")
+                        if used_marking_labels is not None and (short_lbl, apath) not in used_marking_labels:
+                            used_marking_labels.append((short_lbl, apath))
+                    else:
+                        if used_source_labels is not None and (short_lbl, apath) not in used_source_labels:
+                            used_source_labels.append((short_lbl, apath))
+                    ans_txt_items.append((short_lbl, adesc))
+                else:
+                    ans_txt_items.append((markdown_lint.format_mobile_path(apath), adesc))
+            ans_label = plain(labels.get("answers", "Answers"))
+            md.append(f"  - {ans_label} — " + "; ".join(ans_md_parts))
+            phone.extend(_format_mobile_answer_lines(ans_label, ans_txt_items, width=54))
+            _ = ans_res
+    if kind == "mock":
+        released.update(pending_released_q)
+        if released_mocks is not None and t.get("mock_id"):
+            released_mocks.add(str(t["mock_id"]).strip())
+    sub_fields: list[tuple[str, Any]] = [("done", gate)]
+    if kind == "mock":
+        pacing = t.get("pacing") if t.get("pacing") is not None else t.get("time_rule")
+        if pacing:
+            sub_fields.append(("pacing", pacing))
+    else:
+        sub_fields.append(("help", t.get("stuck")))
+    for key, value in sub_fields:
+        if value:
+            line = plain(labels[key]) + " — " + plain(value)
+            md.append("  - " + line)
+            phone.append(
+                textwrap.fill(
+                    line,
+                    width=54,
+                    initial_indent="  ",
+                    subsequent_indent="    ",
+                    break_long_words=False,
+                    break_on_hyphens=False,
+                )
+            )
+    task_notes = t.get("notes")
+    if task_notes:
+        require(isinstance(task_notes, list), f"{i} notes must be a list")
+        for note in task_notes:
+            note_text = plain(note)
+            md.append(f"  - Note — {note_text}")
+            phone.append(
+                textwrap.fill(
+                    f"Note — {note_text}",
+                    width=54,
+                    initial_indent="  ",
+                    subsequent_indent="    ",
+                    break_long_words=False,
+                    break_on_hyphens=False,
+                )
+            )
+    md.append("")
+    phone.append("")
+
+
+def _make_v12(
+    *,
+    root: Path | None,
+    base: Path,
+    plan_path: Path,
+    md_path: Path,
+    txt_path: Path,
+    profile: dict[str, Any],
+    files: dict[str, Any],
+    data: dict[str, Any],
+    phone_layout: str | None = None,
+    out_meta: dict[str, Any] | None = None,
+) -> tuple[dict[Path, str], dict[str, Any]]:
+    held = set(profile.get("held", []))
+    aliases = profile.get("aliases", {})
+    require(not set(aliases).intersection(aliases.values()), "flatten question aliases first")
+    require(not held.intersection(aliases), "reserve canonical IDs")
+
+    avail = schedule.availability_from_profile(profile, raise_on_error=True)
+    plan = plan_path.read_text(encoding="utf-8")
+    markdown_lint.lint_markdown(plan, doc_name="STUDY_PLAN.md", root=root, raise_on_error=True)
+    course_map = _read_optional("course-map.json", base=base)
+    priorities = _read_optional("synthesis/topic-priorities.json", base=base)
+    sched_report = schedule.validate_schedule(
+        avail,
+        data,
+        plan_text=plan,
+        profile=profile,
+        course_map=course_map,
+        topic_priorities=priorities,
+        raise_on_error=True,
+    )
+
+    subject_root = root if root is not None else Path.cwd()
+    sol_depth = profile.get("solution_depth")
+    ans_vis = profile.get("answer_visibility")
+    if sol_depth is not None or ans_vis is not None:
+        mock_isolation.validate_solution_config(
+            sol_depth or "balanced",
+            ans_vis or "hints",
+            model_setup=profile.get("model_setup") or profile.get("preset"),
+            raise_on_error=True,
+        )
+    if ans_vis is not None and mock_isolation.normalize_answer_visibility(ans_vis) == "none":
+        require(
+            not (subject_root / "STUDY_SOLUTIONS.md").is_file(),
+            "STUDY_SOLUTIONS.md must be omitted or retired when answer_visibility is 'none'",
+        )
+
+    mocks_doc = _read_optional("mocks.json", base=base)
+    state_doc = _read_optional("state.json", base=base)
+    artifacts_doc = subject_state.ArtifactRegistry(subject_root).load()
+    if type(data.get("revision")) is int and data["revision"] >= 1:
+        candidate_revision: int | None = data["revision"]
+    elif isinstance(state_doc, dict) and type(state_doc.get("output_revision")) is int and state_doc["output_revision"] >= 1:
+        candidate_revision = state_doc["output_revision"]
+    else:
+        candidate_revision = None
+    display_revision = candidate_revision if candidate_revision is not None else 1
+
+    holds, mocks_by_id = mock_isolation.collect_holds_from_state(
+        profile=profile,
+        tasks_doc=data,
+        mocks_doc=mocks_doc,
+        inventory_files=files,
+    )
+    hold_index = mock_isolation.build_hold_index(
+        holds=holds,
+        inventory_files=files,
+        profile=profile,
+    )
+
+    protected_docs: dict[str, str] = {"STUDY_PLAN.md": plan}
+    for doc_name in ("EXAM_PATTERNS.md", "STUDY_SOLUTIONS.md", "STUDY_HANDOFF.md"):
+        doc_path = subject_root / doc_name
+        if doc_path.is_file():
+            doc_text = doc_path.read_text(encoding="utf-8")
+            protected_docs[doc_name] = doc_text
+            if doc_name in {"EXAM_PATTERNS.md", "STUDY_SOLUTIONS.md"}:
+                markdown_lint.lint_markdown(doc_text, doc_name=doc_name, root=root, raise_on_error=True)
+    mock_isolation.check_documents_exposure(
+        protected_docs,
+        hold_index=hold_index,
+        raise_on_error=True,
+    )
+
+    for mid, meta in mocks_by_id.items():
+        meta_qids = {
+            hold_index["qid_aliases"].get(str(q).strip(), str(q).strip())
+            for q in (meta.get("question_ids") or ())
+            if isinstance(q, str) and str(q).strip()
+        }
+        task_claims_mock = any(
+            t.get("kind") == "mock"
+            and (
+                t.get("mock_id") == mid
+                or any(
+                    hold_index["qid_aliases"].get(str(r.get("qid") or "").strip(), str(r.get("qid") or "").strip()) in meta_qids
+                    for r in (t.get("refs") or ())
+                    if isinstance(r, dict) and r.get("qid")
+                )
+            )
+            for t in data.get("tasks", [])
+        )
+        mock_isolation.validate_mock_metadata(
+            meta,
+            exposed_qids=hold_index["exposed_qids"],
+            aliases=hold_index["qid_aliases"],
+            claimed_kind="mock" if task_claims_mock else None,
+            raise_on_error=True,
+        )
+        mf_path = subject_root / str(meta.get("mock_file") or f"STUDY_MOCK_{mid}.md")
+        kf_path = subject_root / str(meta.get("marking_file") or f"STUDY_MARKING_{mid}.md")
+        if mf_path.is_file():
+            mf_text = mf_path.read_text(encoding="utf-8")
+            markdown_lint.lint_markdown(mf_text, doc_name=mf_path.name, root=root, raise_on_error=True)
+        if kf_path.is_file():
+            kf_text = kf_path.read_text(encoding="utf-8")
+            markdown_lint.lint_markdown(kf_text, doc_name=kf_path.name, root=root, raise_on_error=True)
+        if mf_path.is_file() and kf_path.is_file():
+            mock_isolation.validate_mock_and_marking_docs(
+                mock_id=mid,
+                mock_text=mf_text,
+                marking_text=kf_text,
+                mock_file=mf_path.name,
+                marking_file=kf_path.name,
+                answer_snippets=meta.get("answer_snippets") or (),
+                raise_on_error=True,
+            )
+
+    raw_layout = phone_layout or data.get("phone_layout") or profile.get("phone_layout") or "detailed"
+    eff_layout = str(raw_layout).strip().casefold()
+    require(eff_layout in PHONE_LAYOUTS, f"invalid phone_layout {raw_layout!r} (expected 'detailed' or 'compact')")
+
+    existing_labels = load_source_labels(base)
+    label_doc, locator_to_label = sync_source_labels(
+        existing_labels,
+        inventory_files=files,
+        artifacts_doc=artifacts_doc,
+    )
+    if out_meta is not None:
+        out_meta["label_doc"] = label_doc
+
+    labels = {
+        "extra": "If time remains",
+        "done": "Done when",
+        "help": "If stuck",
+        "pacing": "Pacing",
+        "answers": "Answers",
+        "sources": "Sources",
+        "marking_guides": "Post-attempt marking guides",
+    }
+    labels.update(data.get("labels", {}))
+    title = plain(data["title"])
+    md, phone = ["# " + title, f"Revision: {display_revision}", ""], [title, f"Revision: {display_revision}", ""]
+    released: set[str] = set()
+    released_mocks: set[str] = set()
+    signatures: set[tuple[str, str]] = set()
+    used_source_labels: list[tuple[str, str]] = []
+    used_marking_labels: list[tuple[str, str]] = []
+    rows = data.get("tasks", [])
+    last_day: str | None = None
+
+    if sched_report["reference_only"] and not rows:
+        note = "No core tasks scheduled (0 feasible minutes; reference-only mode)."
+        md.extend([note, ""])
+        phone.extend([textwrap.fill(note, width=54, break_long_words=False, break_on_hyphens=False), ""])
+
+    for t in rows:
+        day = t["day"]
+        if day != last_day:
+            heading = labels["extra"] if day == "extra" else day
+            md.extend(["## " + plain(heading), ""])
+            phone.extend([heading, ""])
+            last_day = day
+        _render_and_check_refs(
+            t,
+            files=files,
+            held=held,
+            aliases=aliases,
+            released=released,
+            signatures=signatures,
+            root=root,
+            md=md,
+            phone=phone,
+            labels=labels,
+            hold_index=hold_index,
+            released_mocks=released_mocks,
+            artifacts_doc=artifacts_doc,
+            candidate_revision=candidate_revision,
+            answer_visibility=ans_vis,
+            v12_isolation=True,
+            phone_layout=eff_layout,
+            locator_to_label=locator_to_label,
+            used_source_labels=used_source_labels,
+            used_marking_labels=used_marking_labels,
+        )
+
+    if eff_layout == "compact":
+        if used_source_labels:
+            phone.append(plain(labels["sources"]))
+            for short_lbl, path in used_source_labels:
+                phone.append(f"{short_lbl} = {markdown_lint.format_mobile_path(path)}")
+            phone.append("")
+        if used_marking_labels:
+            phone.append(plain(labels["marking_guides"]))
+            for short_lbl, path in used_marking_labels:
+                phone.append(f"{short_lbl} = {markdown_lint.format_mobile_path(path)}")
+            phone.append("")
+
+    if sched_report["reference_only"]:
+        require(not released, "zero-minute reference mode must not release held questions")
+    else:
+        require(held == released, "unscheduled held questions " + str(held - released))
+
+    body, mobile = "\n".join(md) + "\n", "\n".join(phone) + "\n"
+    for snip in hold_index["snippets"]:
+        if snip["role"] != "answer":
+            continue
+        needle = snip["text"].casefold()
+        require(needle not in body.casefold() and needle not in mobile.casefold(), f"checklist leaks protected answer text for {snip['qid'] or snip['mock_id']}")
+    markdown_lint.lint_markdown(body, doc_name="STUDY_CHECKLIST.md", root=root, raise_on_error=True)
+    validate_checklist_parity(
+        body,
+        mobile,
+        labels=labels,
+        phone_layout=eff_layout,
+        expected_label_map=label_doc,
+        task_kinds={t["id"]: t["kind"] for t in rows},
+        raise_on_error=True,
+    )
+    require(
+        ROW.findall(body) == ROW.findall(mobile) and len(ROW.findall(body)) == len(rows),
+        "checklist ID mismatch",
+    )
+    stats = {
+        "mode": "1.2.0",
+        "revision": display_revision,
+        "phone_layout": eff_layout,
+        "isolation_checked": True,
+        "reference_only": sched_report["reference_only"],
+        "count": sched_report["count"],
+        "days": sched_report["days"],
+        "minutes": sched_report["minutes"],
+        "capacity": sched_report["capacity"],
+        "optional": sched_report["optional"],
+        "suspicious_chains": sched_report["suspicious_chains"],
+        "justified_chains": sched_report["justified_chains"],
+    }
+    return {md_path: body, txt_path: mobile}, stats
+
+
+def make(
+    *,
+    root: Path | None = None,
+    phone_layout: str | None = None,
+    out_meta: dict[str, Any] | None = None,
+) -> tuple[dict[Path, str], dict[str, Any]]:
+    base, plan_path, md_path, txt_path = _paths(root)
+    profile = read("student-profile.json", base=base)
+    files = read("inventory.json", base=base)["files"]
+    data = read("tasks.json", base=base)
+    if is_v12_mode(profile, data):
+        return _make_v12(
+            root=root,
+            base=base,
+            plan_path=plan_path,
+            md_path=md_path,
+            txt_path=txt_path,
+            profile=profile,
+            files=files,
+            data=data,
+            phone_layout=phone_layout,
+            out_meta=out_meta,
+        )
+
     days = profile["days"]
-    require("extra" not in days and days and all(re.fullmatch(ID, k) and type(v) is int and v >= 0
-                         for k, v in days.items()), "invalid daily capacity")
+    require(
+        "extra" not in days
+        and days
+        and all(re.fullmatch(ID, k) and type(v) is int and v >= 0 for k, v in days.items()),
+        "invalid daily capacity",
+    )
     allowed = set(profile["topics"]) - set(profile["excluded"])
     held = set(profile["held"])
     aliases = profile.get("aliases", {})
@@ -98,9 +1325,14 @@ def make():
     for t in rows:
         i, day, n, kind = t["id"], t["day"], t["min"], t["kind"]
         require(re.fullmatch(ID, i) and i not in seen, f"duplicate or invalid task {i}")
-        require(kind in {"learn", "practice", "review", "mock", "correction", "diagnostic", "retry"},
-                f"{i} invalid kind")
-        require(kind != "diagnostic" or profile.get("diagnostic") is True, f"{i} diagnostic not authorized")
+        require(
+            kind in {"learn", "practice", "review", "mock", "correction", "diagnostic", "retry"},
+            f"{i} invalid kind",
+        )
+        require(
+            kind != "diagnostic" or schedule.is_diagnostic_authorized(profile.get("diagnostic")),
+            f"{i} diagnostic not authorized",
+        )
         require(type(n) is int and n > 0, f"{i} invalid duration")
         require(t["topics"] and set(t["topics"]) <= allowed, f"{i} topic outside scope")
         require(set(t["needs"]) <= seen, f"{i} missing or late prerequisite")
@@ -117,98 +1349,288 @@ def make():
             md.extend(["## " + plain(heading), ""])
             phone.extend([heading, ""])
             last_day = day
-        act, gate = plain(t["action"]), plain(t["done"])
-        sig = (act.casefold(), json.dumps(t["refs"], sort_keys=True))
-        require(sig not in signatures, f"{i} repeated task, specify distinct retry")
-        signatures.add(sig)
-        mark = "x" if t.get("checked") is True else " "
-        row = f"[{mark}] {i} ({n} min) {act}"
-        md.append("- " + row)
-        phone.append(textwrap.fill(row, width=54, subsequent_indent="  ",
-                                   break_long_words=False, break_on_hyphens=False))
-        require(t["refs"] or t.get("self_test") is True, f"{i} needs sources or self_test")
-        for r in t["refs"]:
-            path = r["file"]
-            require(path in files and local(path), f"{i} missing file {path}")
-            entry = files[path]
-            require(entry.get("status") == "indexed", f"{i} inaccessible source")
-            require(not re.search(r"[\[\]\n]", path), f"{i} use a safe local alias")
-            desc = ""
-            if "pages" in r or path.lower().endswith(".pdf"):
-                lo, hi = r["pages"]
-                require(type(lo) is int and type(hi) is int and
-                        1 <= lo <= hi <= entry.get("pages", 0), f"{i} invalid pages {path}")
-                desc = f"p. {lo}" if lo == hi else f"pp. {lo}–{hi}"
-            if r.get("part"):
-                desc = (desc + " " + plain(r["part"])).strip()
-            if kind in {"mock", "correction"}:
-                require(r.get("qid"), f"{i} missing canonical question ID")
-            if r.get("qid"):
-                q = aliases.get(r["qid"], r["qid"])
-                require(r.get("part"), f"{i} missing exercise identifier")
-                if q in held:
-                    if kind == "mock":
-                        require(q not in released, f"{i} reused unseen question {q}")
-                        released.add(q)
-                    else:
-                        require(kind in {"correction", "retry"} and q in released,
-                                f"{i} exposes held question {q}")
-            md.append(f"  - [{path}]({link(path)}) {desc}".rstrip())
-            phone.extend(["  " + path] + (["    " + desc] if desc else []))
-        for key, value in [("done", gate), ("help", t.get("stuck"))]:
-            if value:
-                line = plain(labels[key]) + " — " + plain(value)
-                md.append("  - " + line)
-                phone.append(textwrap.fill(line, width=54, initial_indent="  ", subsequent_indent="    ",
-                                           break_long_words=False, break_on_hyphens=False))
-        md.append("")
-        phone.append("")
+        _render_and_check_refs(
+            t,
+            files=files,
+            held=held,
+            aliases=aliases,
+            released=released,
+            signatures=signatures,
+            root=root,
+            md=md,
+            phone=phone,
+            labels=labels,
+            artifacts_doc=subject_state.ArtifactRegistry(root if root is not None else Path.cwd()).load()
+            if (root if root is not None else Path.cwd()).is_dir()
+            else None,
+        )
         seen.add(i)
     require(held == released, "unscheduled held questions " + str(held - released))
-    plan = PLAN.read_text(encoding="utf-8")
-    check_md(plan)
+    plan = plan_path.read_text(encoding="utf-8")
+    check_md(plan, root=root)
     for day, n in totals.items():
         expected = f"- {day} | {n}/{days[day]} min"
         require(expected in plan.splitlines(), "plan must contain " + expected)
     require(f"- +{optional} min" in plan.splitlines(), "optional total disagrees with plan")
     body, mobile = "\n".join(md) + "\n", "\n".join(phone) + "\n"
-    check_md(body)
-    require(ROW.findall(body) == ROW.findall(mobile) and len(ROW.findall(body)) == len(rows),
-            "checklist ID mismatch")
-    return {MD: body, TXT: mobile}, dict(count=len(rows), days=totals, minutes=sum(totals.values()),
-                                       capacity=sum(days.values()), optional=optional)
+    check_md(body, root=root)
+    require(
+        ROW.findall(body) == ROW.findall(mobile) and len(ROW.findall(body)) == len(rows),
+        "checklist ID mismatch",
+    )
+    legacy_mode = str(profile.get("validation_mode") or "v1.1.0").strip()
+    return {md_path: body, txt_path: mobile}, dict(
+        mode="1.1.0",
+        validation_mode=legacy_mode,
+        unverified_intervals=True,
+        count=len(rows),
+        days=totals,
+        minutes=sum(totals.values()),
+        capacity=sum(days.values()),
+        optional=optional,
+    )
 
 
-def main():
+def _tasks_labels(base: Path) -> dict[str, Any]:
+    try:
+        doc = read("tasks.json", base=base)
+    except (OSError, KeyError, ValueError, TypeError):
+        return {}
+    labels = doc.get("labels") if isinstance(doc, dict) else None
+    return labels if isinstance(labels, dict) else {}
+
+
+def _on_disk_imports(root: Path, labels: dict[str, Any]) -> list[dict[str, Any]]:
+    _base_dir, _plan, md_path, txt_path = _paths(root)
+    imports: list[dict[str, Any]] = []
+    for path in (md_path, txt_path):
+        if path.is_file():
+            parsed = progress.parse_checklist_progress(
+                path.read_text(encoding="utf-8-sig"), labels=labels
+            )
+            parsed["source"] = path.name
+            imports.append(parsed)
+    return imports
+
+
+def _verify_only(root: Path, outputs: dict[Path, str]) -> dict[str, Any]:
+    """Validate structure/parity against tasks without rebuilding or stripping edits."""
+    base, _plan, _md, _txt = _paths(root)
+    labels = _tasks_labels(base)
+    failures: list[str] = []
+    unimported_checked: set[str] = set()
+    unimported_notes: dict[str, list[str]] = {}
+    for path, expected in outputs.items():
+        if not path.is_file():
+            failures.append(f"{path.name} missing")
+            continue
+        actual = path.read_text(encoding="utf-8-sig")
+        parsed_actual = progress.parse_checklist_progress(actual, labels=labels)
+        parsed_expected = progress.parse_checklist_progress(expected, labels=labels)
+        unimported_checked.update(set(parsed_actual["checked"]) - set(parsed_expected["checked"]))
+        for tid, notes in (parsed_actual.get("notes") or {}).items():
+            known = set((parsed_expected.get("notes") or {}).get(tid, []))
+            new_notes = [n for n in notes if n not in known]
+            if new_notes:
+                bucket = unimported_notes.setdefault(tid, [])
+                for note in new_notes:
+                    if note not in bucket:
+                        bucket.append(note)
+        norm_actual = progress.strip_student_edits(actual, labels=labels)
+        norm_expected = progress.strip_student_edits(expected, labels=labels)
+        if norm_actual != norm_expected:
+            actual_lines = norm_actual.splitlines()
+            expected_lines = norm_expected.splitlines()
+            diff_line = next(
+                (
+                    idx + 1
+                    for idx, pair in enumerate(zip(actual_lines, expected_lines))
+                    if pair[0] != pair[1]
+                ),
+                min(len(actual_lines), len(expected_lines)) + 1,
+            )
+            failures.append(f"{path.name} differs from tasks.json at line {diff_line}")
+        if path.suffix.lower() == ".md":
+            lint_res = markdown_lint.lint_markdown(
+                norm_actual, doc_name="STUDY_CHECKLIST.md", root=root
+            )
+            if not lint_res["ok"]:
+                for violation in lint_res["violations"]:
+                    failures.append(f"{path.name}: {violation.get('message') or violation.get('code')}")
+    return {
+        "ok": not failures,
+        "verify_only": True,
+        "unimported_checkmarks": sorted(unimported_checked),
+        "unimported_notes": unimported_notes,
+        "failures": failures,
+    }
+
+
+def _record_exported(root: Path, base: Path, stats: dict[str, Any]) -> None:
+    try:
+        tasks_doc = read("tasks.json", base=base)
+        profile = read("student-profile.json", base=base)
+    except (OSError, KeyError, ValueError, TypeError):
+        return
+    if not isinstance(tasks_doc, dict) or not isinstance(profile, dict):
+        return
+    doc = progress.load_progress(base)
+    revision = stats.get("revision") if type(stats.get("revision")) is int else None
+    if revision is None and type(tasks_doc.get("revision")) is int:
+        revision = int(tasks_doc["revision"])
+    completed: set[str] = set()
+    task_order: list[str] = []
+    notes_by_id: dict[str, list[str]] = {
+        str(k): [str(x) for x in v if isinstance(x, str)]
+        for k, v in (doc.get("notes") or {}).items()
+        if isinstance(v, list)
+    }
+    for task in tasks_doc.get("tasks") or ():
+        if isinstance(task, dict) and isinstance(task.get("id"), str):
+            tid = task["id"].strip()
+            task_order.append(tid)
+            if task.get("checked") is True:
+                completed.add(tid)
+            task_notes = task.get("notes")
+            if isinstance(task_notes, list) and task_notes:
+                notes_by_id[tid] = [str(x) for x in task_notes if isinstance(x, str)]
+    completed.update(x for x in profile.get("completed") or () if isinstance(x, str))
+    for rec in profile.get("completed_records") or ():
+        if isinstance(rec, dict) and isinstance(rec.get("id"), str):
+            completed.add(rec["id"].strip())
+    ordered = [tid for tid in task_order if tid in completed]
+    ordered += [tid for tid in completed if tid not in set(ordered)]
+    doc["exported_revision"] = revision
+    doc["exported_checked"] = ordered
+    doc["notes"] = notes_by_id
+    progress.save_progress(base, doc)
+    if notes_by_id:
+        progress.write_notes_archive(base, notes_by_id, task_order)
+
+
+def main(argv: list[str] | None = None) -> int:
     configure_stdio()
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("operation", choices=["progress", "build", "verify"])
-    args = p.parse_args()
-    if args.operation == "progress":
-        print(json.dumps(sorted(checked()), ensure_ascii=False))
-        return 0
-    BASE.mkdir(exist_ok=True)
-    report = {"ok": False}
+    p.add_argument(
+        "operation",
+        choices=["progress", "build", "verify", "import-progress", "undo"],
+    )
+    p.add_argument("--root", default=None, help="Explicit subject root directory.")
+    p.add_argument("--phone-layout", choices=["detailed", "compact"], default=None, help="Override v1.2.0 mobile checklist layout.")
+    p.add_argument("--task", default=None, help="Task ID for the undo operation.")
+    p.add_argument("--md", default=None, help="Desktop checklist file to import progress from.")
+    p.add_argument("--txt", default=None, help="Mobile checklist file to import progress from.")
+    p.add_argument("--confirm-conflicts", action="store_true", help="Accept unversioned checks on undone tasks.")
+    args = p.parse_args(argv)
     try:
-        outputs, stats = make()
+        root = subject_state.resolve_subject_root(args.root)
+    except subject_state.UnsafeRootError as exc:
+        print(json.dumps({"ok": False, "failure": str(exc)}, ensure_ascii=False))
+        return 1
+
+    base, _, md_path, _ = _paths(root)
+    if args.operation == "progress":
+        print(json.dumps(sorted(checked(root=root)), ensure_ascii=False))
+        return 0
+    if args.operation == "import-progress":
+        try:
+            report = progress.apply_import(
+                root,
+                md_path=Path(args.md) if args.md else None,
+                txt_path=Path(args.txt) if args.txt else None,
+                confirm_conflicts=bool(args.confirm_conflicts),
+            )
+        except (OSError, KeyError, ValueError, TypeError, AttributeError) as exc:
+            print(json.dumps({"ok": False, "failure": str(exc)}, ensure_ascii=False))
+            return 1
+        print(json.dumps(report, ensure_ascii=False))
+        return 0 if report.get("ok") else 1
+    if args.operation == "undo":
+        if not args.task:
+            print(json.dumps({"ok": False, "failure": "--task is required for undo"}, ensure_ascii=False))
+            return 1
+        try:
+            report = progress.undo_task(root, args.task)
+        except (OSError, KeyError, ValueError, TypeError, AttributeError) as exc:
+            print(json.dumps({"ok": False, "failure": str(exc)}, ensure_ascii=False))
+            return 1
+        print(json.dumps(report, ensure_ascii=False))
+        return 0 if report.get("ok") else 1
+
+    base.mkdir(exist_ok=True)
+    report: dict[str, Any] = {"ok": False}
+    try:
+        out_meta: dict[str, Any] = {}
+        outputs, stats = make(root=root, phone_layout=args.phone_layout, out_meta=out_meta)
         report.update(stats)
-        if args.operation == "build":
-            retained = set(read("student-profile.json").get("completed", []))
-            retained.update(i for m, i in ROW.findall(outputs[MD]) if m.strip())
-            require(checked() <= retained, "import progress first " + str(checked() - retained))
-            backup = BASE / "history" / datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+        if args.operation == "verify":
+            verify_res = _verify_only(root, outputs)
+            report["verify_only"] = True
+            report["unimported_checkmarks"] = verify_res["unimported_checkmarks"]
+            report["unimported_notes"] = verify_res["unimported_notes"]
+            require(
+                verify_res["ok"],
+                "; ".join(verify_res["failures"]) or "verify failed",
+            )
+        elif args.operation == "build":
+            profile = read("student-profile.json", base=base)
+            retained = {str(x) for x in (profile.get("completed") or ()) if isinstance(x, str)}
+            for rec in profile.get("completed_records") or ():
+                if isinstance(rec, dict) and isinstance(rec.get("id"), str):
+                    retained.add(rec["id"].strip())
+            retained.update(i for m, i in ROW.findall(outputs[md_path]) if m.strip())
+            labels = _tasks_labels(base)
+            disk_imports = _on_disk_imports(root, labels)
+            merge_res = progress.merge_progress(
+                disk_imports,
+                base_checked=retained,
+                undo_revisions=progress.load_progress(base)["undo_revisions"],
+            )
+            unimported = (set(merge_res["accepted"]) - retained) | {
+                c["task_id"] for c in merge_res["conflicts"]
+            }
+            require(not unimported, "import progress first " + str(sorted(unimported)))
+
+            tasks_doc = read("tasks.json", base=base)
+            tasks_notes: dict[str, list[str]] = {}
+            if isinstance(tasks_doc, dict):
+                for task in tasks_doc.get("tasks") or ():
+                    if isinstance(task, dict) and isinstance(task.get("id"), str):
+                        raw_notes = task.get("notes")
+                        if isinstance(raw_notes, list):
+                            tasks_notes[task["id"].strip()] = [str(x) for x in raw_notes]
+            disk_notes: dict[str, list[str]] = {}
+            for parsed in disk_imports:
+                for tid, notes in (parsed.get("notes") or {}).items():
+                    bucket = disk_notes.setdefault(tid, [])
+                    for note in notes:
+                        if note not in bucket:
+                            bucket.append(note)
+            archived_candidate: dict[str, list[str]] = {}
+            for tid, notes in disk_notes.items():
+                new_notes = [n for n in notes if n not in set(tasks_notes.get(tid, []))]
+                if new_notes:
+                    archived_candidate[tid] = new_notes
+            if archived_candidate:
+                progress.archive_notes(root, archived_candidate)
+                report["archived_notes"] = archived_candidate
+
+            backup = base / "history" / datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
             for file in outputs:
                 if file.exists():
                     backup.mkdir(parents=True, exist_ok=True)
                     shutil.copy2(file, backup / file.name)
             for file, content in outputs.items():
                 save(file, content)
-        for file, content in outputs.items():
-            require(file.read_text(encoding="utf-8") == content, f"{file} differs from tasks.json")
+            if "label_doc" in out_meta:
+                save_source_labels(base, out_meta["label_doc"])
+            for file, content in outputs.items():
+                require(file.read_text(encoding="utf-8") == content, f"{file} differs from tasks.json")
+            _record_exported(root, base, stats)
         report["ok"] = True
     except (OSError, KeyError, ValueError, TypeError, AttributeError) as e:
         report["failure"] = str(e)
-    save(BASE / "validation.json", json.dumps(report, ensure_ascii=False, indent=2) + "\n")
+    save(base / "validation.json", json.dumps(report, ensure_ascii=False, indent=2) + "\n")
     print(json.dumps(report, ensure_ascii=False))
     return int(not report["ok"])
 

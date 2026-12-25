@@ -1,12 +1,17 @@
-"""Audit repository files for sensitive data, local paths, unexpected files, and license consistency."""
+"""Audit repository files, distribution manifest, installers, URLs, archives, and license consistency."""
 from __future__ import annotations
 
+import argparse
+import hashlib
+import json
 import re
 import subprocess
 import sys
+import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+MANIFEST_NAME = "distribution-manifest.json"
 
 FORBIDDEN_PATTERNS = [
     (re.compile(r"/home/[A-Za-z0-9._-]+/"), "Absolute Linux home path"),
@@ -22,64 +27,348 @@ FORBIDDEN_PATTERNS = [
 
 ALLOWED_PLACEHOLDER_WIN = re.compile(r"C:\\Users\\Student\\", re.I)
 
-REQUIRED_FILES = [
-    "LICENSE",
-    "NOTICE",
-    "README.md",
-    "SKILL.md",
-    "VERSION",
-    "CHANGELOG.md",
-    "CONTRIBUTING.md",
-    "install.sh",
-    "install.ps1",
-    "agents/openai.yaml",
-    "assets/STUDY_PLAN_GEMINI.md",
-    "assets/STUDY_PLAN_BASIC_CHAT.md",
-    "assets/web-skill/SKILL.md",
-    "docs/gemini-web-guide.md",
-    "docs/claude-web-guide.md",
-    "docs/chatgpt-web-guide.md",
-    "docs/basic-chat-guide.md",
-    "references/delegation.md",
-    "references/intake.md",
-    "references/outputs.md",
-    "references/planning.md",
-    "scripts/checklist.py",
-    "scripts/inventory.py",
-    "scripts/timer.py",
+PACKAGED_DIRS = ("scripts/", "references/", "assets/", "agents/")
+FORBIDDEN_WEB_PREFIXES = ("scripts/", "tests/", "tools/", ".github/")
+FORBIDDEN_WEB_DISPOSITIONS = {"runtime_helper", "development", "development_test", "release_tooling", "reference", "skill_core", "skill_metadata"}
+
+PINNED_URL_PATTERNS = [
+    re.compile(r"https://raw\.githubusercontent\.com/louaikrara/study-plan/([^/\s\"'`)>]+)"),
+    re.compile(r"https://github\.com/louaikrara/study-plan/releases/download/([^/\s\"'`)>]+)"),
+    re.compile(r"https://github\.com/louaikrara/study-plan/releases/tag/([^/\s\"'`)>]+)"),
 ]
 
+PINNED_ARCHIVE_RE = re.compile(r"\bstudy-plan-(?:web-skill-)?(v\d+\.\d+\.\d+)\.zip\b")
 
-def tracked_or_repo_files() -> list[Path]:
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1048576), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def git_ls_files(root: Path, *extra_args: str) -> list[Path]:
     result = subprocess.run(
-        ["git", "ls-files", "--cached", "--others", "--exclude-standard"],
-        cwd=ROOT,
+        ["git", "ls-files", "-z", *extra_args],
+        cwd=root,
         capture_output=True,
-        text=True,
-        encoding="utf-8",
         check=True,
     )
-    paths = []
-    for line in result.stdout.splitlines():
-        line = line.strip()
-        if not line:
+    paths: list[Path] = []
+    for raw in result.stdout.split(b"\0"):
+        if not raw:
             continue
-        p = ROOT / line
+        rel = raw.decode("utf-8")
+        p = root / rel
         if p.is_file():
             paths.append(p)
     return sorted(paths)
 
 
-def main() -> int:
+def tracked_or_repo_files(root: Path) -> list[Path]:
+    return sorted(
+        set(git_ls_files(root, "--cached"))
+        | set(git_ls_files(root, "--others", "--exclude-standard"))
+    )
+
+
+def parse_sh_skill_files(text: str) -> list[str] | None:
+    m = re.search(r"SKILL_FILES=\(\s*(.*?)\s*\)", text, flags=re.S)
+    if not m:
+        return None
+    return re.findall(r'"([^"]+)"', m.group(1))
+
+
+def parse_ps1_skill_files(text: str) -> list[str] | None:
+    m = re.search(r"\$SkillFiles\s*=\s*@\((.*?)\)", text, flags=re.S)
+    if not m:
+        return None
+    return re.findall(r'"([^"]+)"', m.group(1))
+
+
+def check_list_parity(label: str, actual: list[str] | None, expected: list[str], errors: list[str]) -> None:
+    if actual is None:
+        errors.append(f"{label}: could not parse skill file list.")
+        return
+    missing = [item for item in expected if item not in actual]
+    extra = [item for item in actual if item not in expected]
+    if missing:
+        errors.append(f"{label}: missing entries compared to distribution manifest: {', '.join(missing)}")
+    if extra:
+        errors.append(f"{label}: unexpected entries not in distribution manifest: {', '.join(extra)}")
+    if not missing and not extra and actual != expected:
+        errors.append(f"{label}: entry order differs from distribution manifest.")
+
+
+def audit_manifest_and_installers(
+    root: Path,
+    tracked_files: list[Path],
+    version: str,
+    errors: list[str],
+    untracked_files: list[Path] | None = None,
+) -> dict | None:
+    manifest_path = root / MANIFEST_NAME
+    if not manifest_path.is_file():
+        errors.append(f"Missing required authoritative manifest: {MANIFEST_NAME}")
+        return None
+
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        errors.append(f"Invalid {MANIFEST_NAME}: {exc}")
+        return None
+
+    if manifest.get("version") != version:
+        errors.append(f"{MANIFEST_NAME}: version {manifest.get('version')!r} does not match VERSION {version!r}")
+
+    declared = manifest.get("files")
+    if not isinstance(declared, dict) or not declared:
+        errors.append(f"{MANIFEST_NAME}: 'files' must be a non-empty object.")
+        return manifest
+
+    # Verify every declared file exists and has explicit membership flags
+    for rel, entry in declared.items():
+        if not isinstance(entry, dict):
+            errors.append(f"{MANIFEST_NAME}: entry for {rel} must be an object.")
+            continue
+        for key in ("disposition", "local", "web", "release"):
+            if key not in entry:
+                errors.append(f"{MANIFEST_NAME}: entry for {rel} missing required key {key!r}.")
+        if not (root / rel).is_file():
+            errors.append(f"{MANIFEST_NAME}: declared file does not exist: {rel}")
+
+        if entry.get("web"):
+            disp = str(entry.get("disposition", ""))
+            arc = str(entry.get("web_archive_path", ""))
+            if rel.startswith(FORBIDDEN_WEB_PREFIXES) or disp in FORBIDDEN_WEB_DISPOSITIONS:
+                errors.append(f"{MANIFEST_NAME}: forbidden file in web membership: {rel} (disposition={disp})")
+            if not arc.startswith("study-plan/"):
+                errors.append(f"{MANIFEST_NAME}: web_archive_path must start with 'study-plan/': {rel} -> {arc!r}")
+            if any(part.startswith(".") for part in Path(arc).parts):
+                errors.append(f"{MANIFEST_NAME}: web_archive_path must not contain hidden segments: {arc!r}")
+            if Path(arc).suffix not in {".md", ".txt"}:
+                errors.append(f"{MANIFEST_NAME}: web_archive_path must be plain-text (.md/.txt): {arc!r}")
+
+    # Verify every tracked file has an explicit disposition
+    non_pkg = manifest.get("non_packaged", {})
+    non_pkg_exact = non_pkg.get("exact", {})
+    non_pkg_prefixes = non_pkg.get("prefixes", {})
+    for p in tracked_files:
+        rel = p.relative_to(root).as_posix()
+        if rel in declared:
+            continue
+        if rel.startswith(PACKAGED_DIRS):
+            errors.append(f"{MANIFEST_NAME}: undeclared packaged-directory file: {rel}")
+            continue
+        if rel in non_pkg_exact or any(rel.startswith(pref) for pref in non_pkg_prefixes):
+            continue
+        errors.append(f"{MANIFEST_NAME}: tracked file has no declared disposition: {rel}")
+
+    # Retain detection of undeclared new files dropped into packaged directories
+    for p in untracked_files or ():
+        rel = p.relative_to(root).as_posix()
+        if rel in declared:
+            continue
+        if rel.startswith(PACKAGED_DIRS):
+            errors.append(f"{MANIFEST_NAME}: undeclared packaged-directory file: {rel}")
+
+    local_expected = [rel for rel, entry in declared.items() if isinstance(entry, dict) and entry.get("local")]
+    py_helpers = [rel for rel in local_expected if rel.endswith(".py")]
+    tag = f"v{version}"
+
+    # Verify install.sh
+    sh_path = root / "install.sh"
+    if not sh_path.is_file():
+        errors.append("Missing required repository file: install.sh")
+    else:
+        sh_text = sh_path.read_text(encoding="utf-8")
+        check_list_parity("install.sh SKILL_FILES", parse_sh_skill_files(sh_text), local_expected, errors)
+        if f'DEFAULT_REF="{tag}"' not in sh_text:
+            errors.append(f'install.sh: expected DEFAULT_REF="{tag}"')
+        if '"$rel" == *.py' not in sh_text:
+            for helper in py_helpers:
+                if helper not in sh_text:
+                    errors.append(f"install.sh: Python syntax check omits helper {helper}")
+
+    # Verify install.ps1
+    ps_path = root / "install.ps1"
+    if not ps_path.is_file():
+        errors.append("Missing required repository file: install.ps1")
+    else:
+        ps_text = ps_path.read_text(encoding="utf-8")
+        check_list_parity("install.ps1 $SkillFiles", parse_ps1_skill_files(ps_text), local_expected, errors)
+        if f'[string]$Ref = "{tag}"' not in ps_text:
+            errors.append(f'install.ps1: expected [string]$Ref = "{tag}"')
+        if "*.py" not in ps_text:
+            for helper in py_helpers:
+                win_helper = helper.replace("/", "\\")
+                if helper not in ps_text and win_helper not in ps_text:
+                    errors.append(f"install.ps1: Python syntax check omits helper {helper}")
+
+    return manifest
+
+
+def audit_pinned_urls(root: Path, files: list[Path], manifest: dict | None, version: str, errors: list[str]) -> None:
+    tag = f"v{version}"
+    url_cfg = (manifest or {}).get("url_audit", {})
+    exempt_paths = set(url_cfg.get("exempt_paths", ["CHANGELOG.md"]))
+    exempt_prefixes = tuple(url_cfg.get("exempt_prefixes", ["tests/fixtures/"]))
+    allow_main_markers = tuple(m.lower() for m in url_cfg.get("allow_main_branch_markers", ["--ref main", "-ref main", "track latest main"]))
+
+    for p in files:
+        rel = p.relative_to(root).as_posix()
+        if rel == "tools/audit_repo.py" or rel in exempt_paths or rel.startswith(exempt_prefixes):
+            continue
+        if p.suffix not in {".md", ".yaml", ".yml", ".sh", ".ps1", ".txt"}:
+            continue
+        try:
+            text = p.read_text(encoding="utf-8")
+        except UnicodeDecodeError:
+            continue
+        lines = text.splitlines()
+        for idx, line in enumerate(lines, start=1):
+            prev_line = lines[idx - 2].lower() if idx >= 2 else ""
+            context = f"{prev_line} {line.lower()}"
+            for pat in PINNED_URL_PATTERNS:
+                for m in pat.finditer(line):
+                    ref = m.group(1)
+                    if ref == tag:
+                        continue
+                    if ref == "main" and any(marker in context for marker in allow_main_markers):
+                        continue
+                    errors.append(f"{rel}:{idx}: outdated or unexpected pinned URL ref {ref!r} (expected {tag!r}): {m.group(0)}")
+            for m in PINNED_ARCHIVE_RE.finditer(line):
+                ref = m.group(1)
+                if ref != tag:
+                    errors.append(f"{rel}:{idx}: outdated release archive reference {ref!r} (expected {tag!r}): {m.group(0)}")
+
+
+def audit_dist_dir(root: Path, dist_dir: Path, manifest: dict, version: str, errors: list[str]) -> None:
+    declared = manifest.get("files", {})
+    release_cfg = manifest.get("release", {})
+    local_cfg = release_cfg.get("local_zip", {})
+    web_cfg = release_cfg.get("web_zip", {})
+    local_prefix = local_cfg.get("root_prefix", "study-plan")
+    local_name = local_cfg.get("name_template", "study-plan-v{version}.zip").format(version=version)
+    web_name = web_cfg.get("name_template", "study-plan-web-skill-v{version}.zip").format(version=version)
+    sums_name = release_cfg.get("checksums", "SHA256SUMS.txt")
+
+    if not dist_dir.is_dir():
+        errors.append(f"Distribution directory does not exist: {dist_dir}")
+        return
+
+    local_expected = {
+        f"{local_prefix}/{rel}": root / rel
+        for rel, entry in declared.items()
+        if isinstance(entry, dict) and entry.get("local")
+    }
+    web_expected = {
+        entry["web_archive_path"]: root / rel
+        for rel, entry in declared.items()
+        if isinstance(entry, dict) and entry.get("web") and entry.get("web_archive_path")
+    }
+    standalone_expected = {
+        entry["standalone_artifact"]: root / rel
+        for rel, entry in declared.items()
+        if isinstance(entry, dict) and entry.get("standalone_artifact")
+    }
+
+    local_zip = dist_dir / local_name
+    if not local_zip.is_file():
+        errors.append(f"Missing local release archive: {local_zip}")
+    else:
+        with zipfile.ZipFile(local_zip, "r") as zf:
+            names = set(zf.namelist())
+            missing = sorted(set(local_expected) - names)
+            extra = sorted(names - set(local_expected))
+            if missing:
+                errors.append(f"{local_name}: missing entries: {', '.join(missing)}")
+            if extra:
+                errors.append(f"{local_name}: unexpected entries: {', '.join(extra)}")
+            for arcname, src in local_expected.items():
+                if arcname in names and src.is_file() and zf.read(arcname) != src.read_bytes():
+                    errors.append(f"{local_name}: content mismatch for {arcname}")
+
+    web_zip = dist_dir / web_name
+    if not web_zip.is_file():
+        errors.append(f"Missing web skill archive: {web_zip}")
+    else:
+        with zipfile.ZipFile(web_zip, "r") as zf:
+            names = set(zf.namelist())
+            missing = sorted(set(web_expected) - names)
+            extra = sorted(names - set(web_expected))
+            if missing:
+                errors.append(f"{web_name}: missing entries: {', '.join(missing)}")
+            if extra:
+                errors.append(f"{web_name}: unexpected entries: {', '.join(extra)}")
+            for arcname in sorted(names):
+                if not arcname.startswith("study-plan/") or Path(arcname).suffix not in {".md", ".txt"}:
+                    errors.append(f"{web_name}: forbidden web archive entry: {arcname}")
+                if any(part.startswith(".") for part in Path(arcname).parts):
+                    errors.append(f"{web_name}: hidden entry in web archive: {arcname}")
+            for arcname, src in web_expected.items():
+                if arcname in names and src.is_file() and zf.read(arcname) != src.read_bytes():
+                    errors.append(f"{web_name}: content mismatch for {arcname}")
+
+    for artifact_name, src in standalone_expected.items():
+        dst = dist_dir / artifact_name
+        if not dst.is_file():
+            errors.append(f"Missing standalone release asset: {dst}")
+        elif src.is_file() and dst.read_bytes() != src.read_bytes():
+            errors.append(f"{artifact_name}: content mismatch with {src.relative_to(root).as_posix()}")
+
+    sums_path = dist_dir / sums_name
+    if not sums_path.is_file():
+        errors.append(f"Missing checksum file: {sums_path}")
+    else:
+        recorded: dict[str, str] = {}
+        for lineno, line in enumerate(sums_path.read_text(encoding="utf-8").splitlines(), start=1):
+            if not line.strip():
+                continue
+            parts = line.split("  ", 1)
+            if len(parts) != 2:
+                errors.append(f"{sums_name}:{lineno}: malformed checksum line: {line!r}")
+                continue
+            recorded[parts[1].strip()] = parts[0].strip().lower()
+        expected_artifacts = [local_name, web_name, *sorted(standalone_expected)]
+        for name in expected_artifacts:
+            ap = dist_dir / name
+            if name not in recorded:
+                errors.append(f"{sums_name}: missing checksum entry for {name}")
+            elif ap.is_file():
+                actual = sha256_file(ap).lower()
+                if recorded[name] != actual:
+                    errors.append(f"{sums_name}: checksum mismatch for {name} (expected {recorded[name]}, got {actual})")
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--root", default=str(ROOT), help="Repository root to audit")
+    parser.add_argument("--dist-dir", default=None, help="Optional built release directory to verify against manifest")
+    args = parser.parse_args(argv)
+
+    root = Path(args.root).resolve()
     errors: list[str] = []
 
-    for rel in REQUIRED_FILES:
-        if not (ROOT / rel).is_file():
-            errors.append(f"Missing required repository file: {rel}")
+    version_path = root / "VERSION"
+    if not version_path.is_file():
+        errors.append("Missing required repository file: VERSION")
+        version = ""
+    else:
+        version = version_path.read_text(encoding="utf-8").strip().lstrip("v")
 
-    files = tracked_or_repo_files()
+    tracked_files = git_ls_files(root, "--cached")
+    untracked_files = git_ls_files(root, "--others", "--exclude-standard")
+    files = sorted(set(tracked_files) | set(untracked_files))
+    manifest = (
+        audit_manifest_and_installers(root, tracked_files, version, errors, untracked_files=untracked_files)
+        if version
+        else None
+    )
+
     for p in files:
-        rel = p.relative_to(ROOT).as_posix()
+        rel = p.relative_to(root).as_posix()
         if rel.startswith("dist/") or rel.startswith(".exam-prep/"):
             errors.append(f"Unexpected artifact or hidden state tracked/unignored: {rel}")
             continue
@@ -105,31 +394,58 @@ def main() -> int:
                         continue
                     errors.append(f"{rel}:{lineno}: {label}: {line.strip()[:120]}")
 
-    # License consistency checks
-    license_text = " ".join((ROOT / "LICENSE").read_text(encoding="utf-8").split())
-    for required_phrase in [
-        "louaikrara",
-        "https://github.com/louaikrara/study-plan",
-        "SOURCE-AVAILABLE",
-        "NOT an Open Source Initiative (OSI) approved Open Source license",
-        "USER OUTPUTS",
-        "GitHub's Terms of Service",
-    ]:
-        if required_phrase not in license_text:
-            errors.append(f"LICENSE missing required clause/phrase: {required_phrase}")
+    if version:
+        audit_pinned_urls(root, files, manifest, version, errors)
 
-    readme_text = (ROOT / "README.md").read_text(encoding="utf-8") if (ROOT / "README.md").is_file() else ""
+    if args.dist_dir and manifest and version:
+        audit_dist_dir(root, Path(args.dist_dir).resolve(), manifest, version, errors)
+
+    # License consistency checks
+    license_path = root / "LICENSE"
+    if not license_path.is_file():
+        errors.append("Missing required repository file: LICENSE")
+    else:
+        license_text = " ".join(license_path.read_text(encoding="utf-8").split())
+        for required_phrase in [
+            "louaikrara",
+            "https://github.com/louaikrara/study-plan",
+            "SOURCE-AVAILABLE",
+            "NOT an Open Source Initiative (OSI) approved Open Source license",
+            "USER OUTPUTS",
+            "GitHub's Terms of Service",
+        ]:
+            if required_phrase not in license_text:
+                errors.append(f"LICENSE missing required clause/phrase: {required_phrase}")
+
+    notice_path = root / "NOTICE"
+    if not notice_path.is_file():
+        errors.append("Missing required repository file: NOTICE")
+    else:
+        notice_text = notice_path.read_text(encoding="utf-8")
+        for required_phrase in ["louaikrara", "https://github.com/louaikrara/study-plan", "LICENSE"]:
+            if required_phrase not in notice_text:
+                errors.append(f"NOTICE missing required attribution phrase: {required_phrase}")
+
+    readme_text = (root / "README.md").read_text(encoding="utf-8") if (root / "README.md").is_file() else ""
     if "source-available" not in readme_text.lower():
         errors.append("README.md must clearly label the project as source-available")
     if "npx " in readme_text.lower():
         errors.append("README.md contains unverified npx claim")
+
+    # Discovery metadata check
+    openai_path = root / "agents" / "openai.yaml"
+    if openai_path.is_file():
+        meta = openai_path.read_text(encoding="utf-8").lower()
+        for required_term in ("courses", "tds", "tps", "optional past exams"):
+            if required_term not in meta:
+                errors.append(f"agents/openai.yaml must explicitly mention {required_term!r}")
 
     if errors:
         for err in errors:
             print(f"AUDIT FAIL: {err}", file=sys.stderr)
         return 1
 
-    print(f"AUDIT OK: checked {len(files)} files with 0 issues.")
+    print(f"AUDIT OK: checked {len(files)} files ({len(tracked_files)} tracked) with 0 issues.")
     return 0
 
 

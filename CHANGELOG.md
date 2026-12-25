@@ -4,6 +4,28 @@ All notable changes to `study-plan` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.0] - 2026-12-25
+
+### Added
+- Authoritative `distribution-manifest.json` declaring explicit `local`, `web`, `release`, and `disposition` memberships for all 28 packaged files (including all 16 Python helpers) and explicit non-packaged rules for docs, examples, tests, tools, and CI config.
+- Full v1.2.0 Python 3.10+ standard-library helper suite under `scripts/`: `subject_state.py`, `intake.py`, `curriculum.py`, `queue_manager.py`, `checkpoints.py`, `evidence.py`, `synthesis.py`, `mock_isolation.py`, `review_flow.py`, `schedule.py`, `markdown_lint.py`, `progress.py`, and `updates.py` (alongside upgraded `inventory.py`, `timer.py`, and `checklist.py`).
+- Numbered Quick and Advanced intake (`scripts/intake.py`) with stable key-to-number map, read-only inherited main/planner rows, four model setups (`Economy`, `Balanced`, `Maximum quality`, `Manual`), role-scoped fallbacks, explicit cross-provider sharing consent, independent strategy/execution/depth/visibility/diagnostic choices, and complete no-exam TD/TP routing.
+- Rolling five-slot queue (`scripts/queue_manager.py`), 12-unit / 5-file batch ceilings, parent-only durable checkpoints (`scripts/checkpoints.py`), cold-start/calibrated adaptive timers (`scripts/timer.py`), bounded lineage retries, `timed_out_unconfirmed` slot reservation, and group-only / zero-slot host disclosures.
+- Two-stage evidence validation and cross-batch reconciliation (`scripts/evidence.py`), exercise families with readable denominators and shared-mark preservation (`scripts/synthesis.py`), canonical mock isolation (`scripts/mock_isolation.py`), fresh matching planner + independent family-formation reviewer + adjudication + `automatic`/`always`/`scripts_only` final-check routing (`scripts/review_flow.py`).
+- Availability windows (net/gross, cutoff clipping, overlap rejection), language-independent schedule index (`- T01 | D1/W1 | 0–25 | 25 min`), code-safe Markdown linter (`scripts/markdown_lint.py`), bracketed filename handling without alias files, `Revision: <n>` positive-union progress sync with revisioned undo and inline-note preservation (`scripts/progress.py`), compact/detailed mobile layouts with persistent `.exam-prep/source-labels.json`, and safe `v1.1.0` migration without executing old scratch scripts.
+- Incremental update classification and smallest-refresh planning, private artifact retirement (`STUDY_SOLUTIONS.md`), compact spoiler-free `HANDOFF.md`, manifest-owned disposable render cleanup (`remove` default), and honest usage reporting separating wall time from summed worker time (`scripts/updates.py`).
+- Reproducible 67-file / 96-page synthetic regression benchmark harness (`tools/benchmark_harness.py`, `tests/fixtures/regression-67-file/`, `docs/benchmark.md`) and frozen `v1.1.0` migration fixture (`tests/fixtures/v1.1.0-synthetic-linear-algebra/`).
+- Release audit mutation guards (E17) verifying `install.sh`, `install.ps1`, built archives (`--dist-dir`), web isolation, `SHA256SUMS.txt`, and pinned download URLs against `VERSION` (exempting `CHANGELOG.md` and `tests/fixtures/`).
+- Release evidence ledger (`docs/release-evidence.md`) separating CI, Host, and Live verification tiers and residual limitations.
+
+### Changed
+- Bumped `VERSION` to `1.2.0` and updated `agents/openai.yaml` and `SKILL.md` to explicitly support courses, TDs, TPs, and optional past exams.
+- Updated `tools/build_release.py` and `tools/audit_repo.py` to load from `distribution-manifest.json` and verify built release archives, web isolation, installer parity, and pinned download URLs.
+- Updated `install.sh` and `install.ps1` to `v1.2.0`, aligned `SKILL_FILES` / `$SkillFiles` to all 28 manifest entries (all 16 helpers), and syntax-check every staged Python helper before replacing an existing installation (without leaving `__pycache__` clutter).
+- Synchronized browser cores (`assets/web-skill/SKILL.md`, `assets/STUDY_PLAN_GEMINI.md`, `assets/STUDY_PLAN_BASIC_CHAT.md`) and all four platform guides with v1.2.0 rules, `<= 8,000`-character budgets, progressive `STUDY_EVIDENCE_<batch>.md` splits, task-boundary continuation, and pinned `v1.2.0` download URLs.
+- Updated `examples/synthetic-linear-algebra/` to v1.2.0 (isolated held Question 2, window coordinates, schedule index, recovery hints).
+- Updated `README.md`, `docs/architecture.md`, `docs/troubleshooting.md` (removed legacy bracket alias-file guidance), `docs/upgrading-and-uninstall.md`, `CONTRIBUTING.md`, and `.github/workflows/ci.yml` (deterministic double build + checksum compare + `--dist-dir` audit + manifest-matching smoke tests).
+
 ## [1.1.0] - 2026-12-24
 
 ### Added

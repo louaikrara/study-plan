@@ -6,26 +6,65 @@ The inventory indexes non-hidden regular files, skipping symlinks, generated roo
 
 Create exams/assignments.json under .exam-prep with path, content hash, page span, predicted assessment ID, owner, units, attempt and status. Group statements, continuation photos and solutions. Exact duplicates share a report. Compare near duplicates by year, question text, numbers and diagrams before counting. Track question aliases even across differently cropped scans. Keep uncertain matches separate and flag them.
 
-Estimate one unit per text page, two per photo or scan, three per dense handwritten or diagram-heavy page. Add half a unit for a correction page. Sample the slowest type early. Give the heaviest group to the least-loaded eligible reader first. Target 6–12 units per batch. Split huge scans by logical pages and reconcile overlapping questions once. Cap live workers at agreed concurrency and host capacity. Let fast workers take the next queued batch. Use small page renders for triage, higher resolution crops for ambiguous detail. Never discard unreadable formulas or diagrams silently.
+## Workload estimation and rolling dispatch
+
+Use the reusable queue helper (`scripts/queue_manager.py`) and persist queue state at `.exam-prep/queue.json` (parent is the sole writer). Never generate subject-specific orchestration scripts for routine batching or dispatch; keep student-provided practical (TP) code registered in `.exam-prep/inventory.json` distinct from runner-created helper scripts.
+
+### Batch sizing and workload estimation
+
+- Score **1.0** unit per text page, **2.0** per ordinary scan or photo, **3.0** per dense or handwritten page, and **+0.5** per correction page.
+- Count shared context once per unique context ID; reference it by ID on later batches rather than repeatedly sending unrelated pages.
+- Initial targets: 3–5 ordinary photographed files, 2–3 dense handwritten pages (including corrections), 6–10 ordinary text PDF pages (up to 8 correction pages), or 4–6 ordinary scan pages (3–4 correction pages).
+- **Hard ceilings override page-count targets:** keep every batch `<= 12.0` units and `<= 5` files (aiming for 6–12 units, allowing smaller tails). Five dense correction pages cost 17.5 units and split into 3 pages (10.5) and 2 pages (7.0).
+- Reject any batch over either limit unless it carries an explicit `indivisible_exception` with non-empty `reason`, `coverage_boundary`, and `checkpoint_plan`.
+- Group strongly matching statements and corrections before dispatch, split large compilations at coherent boundaries (assessment or exercise ranges), and do not split tiny archives merely to occupy five slots.
+- Sample uncertain scans early, prioritize relevant recent papers and long eligible batches to avoid a slow tail, avoid starving older papers (aging promotes skipped older batches), and retain `original_units` alongside measured elapsed time for tuning.
+
+### Rolling five-slot dispatch
+
+- Enforce one global concurrency cap across readers, solution specialists, and retries: `min(5, student_limit, host_capacity, resource_limit)`. The parent never occupies a child slot, and workers cannot delegate further.
+- Count `claimed`, `starting`, `running`, `active`, `cancellation_pending`, and `timed_out_unconfirmed` attempts against the cap until host termination is confirmed.
+- Before launching, atomically claim the next eligible batch with a unique per-attempt `idempotency_key` and persist `.exam-prep/queue.json`. Reconcile crashes between claim and launch against the host without reusing a spent `idempotency_key`.
+- On every per-child terminal event, validate the return, record coverage, queue expensive semantic reconciliation separately (so it never holds a reader slot), release the slot exactly once, and immediately dispatch the next eligible batch within the same event-handling cycle. On simultaneous completions, refill all freed slots exactly once. Ignore duplicate, replayed, and delayed returns without double-releasing or overwriting accepted evidence.
+- Do not dispatch while required approvals are pending, data-sharing grants are missing, provider quota is exhausted, or spending/runtime ceilings are reached. Record explicit `idle_reasons` whenever eligible work waits behind idle slots, and preserve accepted outcomes and pending spans durably.
+- Use `check_run_integrity` to reject undocumented over-limit batches and generated orchestration scripts.
+
+### Group-only hosts and zero-slot fallback
+
+- On `group_only` hosts (results delivered only per whole group), disclose the limitation before dispatch, form small matched-duration groups within the global cap, refill only at the first available group return, and report `execution_mode: "group_only"` with `per_worker_refill_claimed: false`.
+- On zero-slot hosts (`effective_cap == 0`), never spawn delegated children or fail silently; record `idle_reasons` with `zero_slot_manual_fallback` and offer the guided manual route.
+
+Use small page renders for triage, higher resolution crops for ambiguous detail. Never discard unreadable formulas or diagrams silently.
 
 ## Timer protocol
 
-Run from the subject root. Use one ID per attempt. The parent arms and closes it. For example, a six-unit batch with at most three units between saved checkpoints uses
+Run from the subject root (or pass `--root <subject-root>` from any directory; never run from inside `.exam-prep/` without an explicit outer `--root`). Use one ID per attempt. **The parent is the sole writer of shared queue, checkpoint ledger (`.exam-prep/checkpoints.json`), and timer (`.exam-prep/timers/<attempt>.json`) state.** For example, a six-unit scan batch with at most three units between saved checkpoints uses
 
 ```sh
-python3 "$S/scripts/timer.py" arm b03a1 --model "provider/model@actual-effort" --speed standard --effort high --units 6 --largest 3
-python3 "$S/scripts/timer.py" progress b03a1 --completed 1
-python3 "$S/scripts/timer.py" check b03a1
-python3 "$S/scripts/timer.py" done b03a1
+python3 "$S/scripts/timer.py" arm b03a1 --root . --model "provider/model@actual-effort" --speed standard --effort high --content-class ordinary_scan --units 6 --largest 3
+python3 "$S/scripts/timer.py" progress b03a1 --root . --completed 1 --chunk-id c1
+python3 "$S/scripts/timer.py" check b03a1 --root .
+python3 "$S/scripts/timer.py" done b03a1 --root .
 ```
 
-Use fast, standard or slow based on observed model latency, standard if unknown. Map supported effort to low, medium, high, deep or default for estimation only. The helper blends conservative starting estimates with completed runs of that actual model and effort. Use largest planned checkpoint interval, up to full batch if no intermediate reporting. Apply the student's overall time and cost ceiling separately.
+Pass `--now <epoch>` when evaluating against a controlled clock and `--run-ceiling <epoch>` to enforce an overall run ceiling across replacement attempts.
 
-1. At dispatch store host task ID, attempt ID, next_epoch and hard_epoch in state. Arm an allowed host deadline or one-shot timeout at next_epoch, in Unix seconds. Never count a short tool wait returning as a timeout. The script computes and persists deadlines. It cannot wake an agent or cancel provider tasks itself.
-2. Only count durable, distinct completed chunks. With shared files let the worker run progress after each saved chunk using an increasing count. Otherwise the parent records delivered checkpoints. Use a single progress writer. At a permitted deadline event run check. Continue at the returned next deadline if there is new progress. With hard-only host support use hard_epoch. The hard deadline never moves.
-3. At idle or hard expiry first recover finished output and handle a completion racing the event. If still running, cancel by host task ID, confirm termination before reassigning, mark stop instead of done, preserve all completed evidence and split only outstanding chunks. Retry with the authorized model or approved fallback. Retain the retry count of the original group across splits. Never retry a missing key or inaccessible source blindly. On exhaustion save a gap and proceed with independent work.
-4. On normal completion close with done and retire pending alarms. On a failed attempt use stop. For planner, review and optional check use input page equivalents plus expected output sections as units and milestones as checkpoints. A new planner must still match the main settings.
-5. Respect runtime restrictions. In T3 follow delegate_task's returned next and use task_cancel for cancellation. Never poll delegated runs or build a background watcher. If timed callbacks or cancellation are unavailable, tell the student in intake that automatic replacement is limited, use smaller assignments and evaluate stored deadlines at the next host event or resume. Do not claim an active watchdog on such hosts.
+### Cold-start bands and compatible calibration
+
+Cold-start budgets for a standard model at medium effort use gap-free fractional unit bands:
+- **`<= 5.0` units** (light): **180 s (3 min) idle / 480 s (8 min) hard**.
+- **`> 5.0` to `9.0` units** (standard): **300 s (5 min) idle / 900 s (15 min) hard**.
+- **`> 9.0` units or `dense_handwritten`** (heavy): **480 s (8 min) idle / 1500 s (25 min) hard**.
+
+Adjustments account for model speed, effort, largest expected checkpoint, startup overhead, and compatible completed runs via bounded robust medians. Calibration filters strictly on matching model, effort, and normalized content class (`text`, `ordinary_scan`, `dense_handwritten`), so text-only jobs never train scan estimates. Failed/stopped/cancelled runs, cold-start exclusions, and recorded `--human-wait-seconds` are excluded from throughput calibration.
+
+1. At dispatch store host task ID, attempt ID, `next_epoch`, and immovable `hard_epoch` (clamped by `run_ceiling_epoch` when set). Arm an allowed host deadline or one-shot timeout at `next_epoch`, in Unix seconds. Never count a short tool wait returning as a timeout. The script computes and persists deadlines; it cannot wake an agent or cancel provider tasks itself.
+2. Only count durable, validated, distinct checkpoints. Workers **never** mutate shared timer, queue, or ledger state directly; they atomically publish immutable versioned chunks solely to `.exam-prep/exams/batches/<attempt_id>/chunks/<chunk_id>.json` (or return chunks for parent persistence when storage is not shared). The parent reconciles chunks (`scripts/checkpoints.py reconcile`) and advances idle expiry strictly together with newly accepted durable checkpoints. Empty files, malformed JSON, duplicates, stale versions, out-of-range spans, and heartbeat-only messages never reset idle expiry. The hard deadline and run ceiling never move within an attempt.
+3. Nonempty readers cannot close successfully with zero accepted checkpoints or undisposed assigned spans (a summary alone does not count). For an all-unreadable scan or non-question cover-sheet batch (zero questions), a validated span-disposition chunk recording explicit `unreadable` or `excluded` dispositions satisfies the checkpoint requirement and closes cleanly with explicit gaps/exclusions.
+4. At idle or hard expiry, use `handle_timeout_or_stall`: reconcile durable chunks first, check for a racing completion, and request host cancellation where supported. Only after **confirmed** termination may the parent close the timer as `stop` (preserving original deadlines) and reassign uncovered spans. Reserve replacement retries atomically against the original lineage budget (default **2** across all descendant splits). When only **1** retry remains for a multi-part split, issue exactly **1** limit-compliant replacement (`<= 12.0` units, `<= 5` files) for the highest-priority eligible span and record all remaining spans as explicit gaps. At **0** retries left, mark unresolved spans `exhausted` with explicit gaps. Never retry `missing_key`, `unsupported_input`, `denied_access`, `missing_grant`, `quota_exhausted`, `spending_ceiling`, or `runtime_ceiling` without a changed condition. Reject stale writes from cancelled attempts.
+5. When expiry occurs without confirmed termination (including `cancellation_mode: "unsupported"` or `"fail"`), mark the attempt `timed_out_unconfirmed`, preserve its slot reservation in `queue.json`, quarantine its uncovered spans, and allow free slots to continue. Choosing `abandon_unconfirmed` records the quarantined spans as gaps while keeping the slot reserved until host release; delegated planning and review proceed **only when at least 1 child slot remains free**. When **0** slots remain free (e.g., on a 1-slot uncancellable host), abandoning saves partial reconciled evidence and offers waiting for confirmed host termination or exporting the guided manual handoff rather than exceeding the global cap or substituting a parent-authored draft or self-review. Late returns are accepted at most once if still current and wanted, or archived under `late-archive/` until host release confirms termination.
+6. On normal completion close with `done` and retire pending alarms. On crash recovery (`recover_on_resume`), reconcile unlaunched claims (keeping spent `idempotency_key` values retired), keep live host attempts active without duplication, ignore interrupted `.tmp` writes, publish validated/completed attempts so completed workers are never reported as waiting, preserve prior good output revisions, keep unconfirmed attempts blocked across resumes, and report (never auto-delete) nested `.exam-prep` directories and orphaned timers.
+7. Respect runtime restrictions. In T3 follow `delegate_task`'s returned `next` and use `task_cancel` for cancellation. Never poll delegated runs or build a background watcher. When timed callbacks or confirmed cancellation are unavailable (`disclose_host_limitations`), disclose the limitation at intake, recommend smaller batches (e.g., `<= 6.0` units / `<= 3` files), evaluate stored deadlines at the next permitted host event or resume, and **never claim an active watchdog that cannot run**.
 
 ## Provider routing
 

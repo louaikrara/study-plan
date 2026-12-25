@@ -1,0 +1,108 @@
+{
+  "title": "Linear Algebra Exam Plan",
+  "labels": {
+    "extra": "If time remains",
+    "done": "Done when",
+    "help": "If stuck"
+  },
+  "tasks": [
+    {
+      "id": "T01",
+      "day": "D1",
+      "min": 25,
+      "kind": "learn",
+      "topics": ["vectors"],
+      "needs": [],
+      "action": "Write the definitions of span and linear independence from memory, then solve Ex 1.1.",
+      "refs": [
+        {
+          "file": "notes/ch 1 (vectors).md",
+          "part": "Ex 1.1",
+          "qid": "ch1-ex1.1"
+        }
+      ],
+      "done": "You set up the homogeneous system and justify dependence or independence without looking at notes.",
+      "stuck": "Translate c1*v1 + c2*v2 + c3*v3 = 0 into three scalar equations first."
+    },
+    {
+      "id": "T02",
+      "day": "D1",
+      "min": 30,
+      "kind": "practice",
+      "topics": ["vectors"],
+      "needs": ["T01"],
+      "action": "Solve Question 1 from the 2025 paper before checking your work.",
+      "refs": [
+        {
+          "file": "exams/exam-2025.md",
+          "part": "Question 1",
+          "qid": "ex2025-q1"
+        }
+      ],
+      "done": "Basis decision and coordinate vector are both verified by direct substitution."
+    },
+    {
+      "id": "T03",
+      "day": "D2",
+      "min": 20,
+      "kind": "practice",
+      "topics": ["matrices"],
+      "needs": ["T01"],
+      "action": "Complete Ex 2.1 and Ex 2.2 on row reduction and determinant calculation.",
+      "refs": [
+        {
+          "file": "notes/ch 2 — matrices.md",
+          "part": "Ex 2.1–2.2",
+          "qid": "ch2-ex2.1-2.2"
+        }
+      ],
+      "done": "Row-echelon form and determinant sign both match an independent check."
+    },
+    {
+      "id": "T04",
+      "day": "D2",
+      "min": 25,
+      "kind": "mock",
+      "topics": ["matrices"],
+      "needs": ["T02", "T03"],
+      "action": "Timed unseen exam problem under closed-book conditions.",
+      "refs": [
+        {
+          "file": "exams/exam-2025.md",
+          "part": "Question 2",
+          "qid": "ex2025-q2"
+        }
+      ],
+      "done": "Complete written solution produced within 25 minutes without peeking at notes."
+    },
+    {
+      "id": "T05",
+      "day": "D2",
+      "min": 15,
+      "kind": "correction",
+      "topics": ["matrices"],
+      "needs": ["T04"],
+      "action": "Audit your timed Question 2 solution for row-operation or determinant errors.",
+      "refs": [
+        {
+          "file": "exams/exam-2025.md",
+          "part": "Question 2",
+          "qid": "ex2025-q2"
+        }
+      ],
+      "done": "Every mistake is logged with the exact step where it occurred."
+    },
+    {
+      "id": "T06",
+      "day": "extra",
+      "min": 15,
+      "kind": "retry",
+      "topics": ["vectors"],
+      "needs": ["T02"],
+      "action": "Construct a fresh 3-vector independence check from scratch on a blank sheet.",
+      "refs": [],
+      "self_test": true,
+      "done": "You verify your own constructed example in under 15 minutes."
+    }
+  ]
+}

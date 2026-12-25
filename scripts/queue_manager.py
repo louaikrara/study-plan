@@ -1,0 +1,1961 @@
+"""Workload estimation, batch planning, and five-slot rolling dispatch queue (D04)."""
+from __future__ import annotations
+
+import argparse
+import copy
+import json
+import math
+import os
+import re
+import sys
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Callable
+
+try:
+    from scripts import subject_state
+except ImportError:
+    import subject_state
+
+QUEUE_FILENAME = "queue.json"
+MAX_GLOBAL_SLOTS = 5
+MAX_BATCH_UNITS = 12.0
+MIN_TARGET_UNITS = 6.0
+MAX_BATCH_FILES = 5
+
+TEXT_UNIT_RATE = 1.0
+SCAN_UNIT_RATE = 2.0
+DENSE_UNIT_RATE = 3.0
+CORRECTION_BONUS_RATE = 0.5
+
+_DENSE_CLASSES = frozenset({"dense", "handwritten", "dense_handwritten", "diagram_heavy"})
+_SCAN_CLASSES = frozenset({"ordinary_scan", "scan", "photo", "image"})
+_BREAKDOWN_KEYS = (
+    "text_pages",
+    "ordinary_scan_pages",
+    "scan_pages",
+    "dense_pages",
+    "handwritten_pages",
+)
+
+
+class BatchLimitError(ValueError):
+    """Raised when an assignment exceeds unit/file limits without a valid exception."""
+
+
+class QueueStateError(RuntimeError):
+    """Raised for invalid queue transitions, undisclosed host modes, or integrity failures."""
+
+
+class DuplicateClaimError(QueueStateError):
+    """Raised when attempting to reuse an idempotency key or double-claim a batch."""
+
+
+def _nonneg_float(value: Any, field: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{field} must be a non-negative number (got {value!r})")
+    result = float(value)
+    if result < 0:
+        raise ValueError(f"{field} must be >= 0 (got {result})")
+    return result
+
+
+def _item_base_rate(item: dict[str, Any]) -> float:
+    content_class = str(item.get("content_class") or item.get("material_type") or "").strip().casefold()
+    if item.get("dense") or item.get("handwritten") or content_class in _DENSE_CLASSES:
+        return DENSE_UNIT_RATE
+    if (
+        item.get("is_scan")
+        or item.get("scanned") is True
+        or content_class in _SCAN_CLASSES
+        or str(item.get("file_type") or "").casefold() == "image"
+    ):
+        return SCAN_UNIT_RATE
+    return TEXT_UNIT_RATE
+
+
+def _item_is_correction(item: dict[str, Any]) -> bool:
+    return bool(item.get("is_correction")) or str(item.get("role") or "").strip().casefold() == "correction"
+
+
+def _item_page_count(item: dict[str, Any]) -> float:
+    if "pages" in item and item["pages"] is not None:
+        return _nonneg_float(item["pages"], "pages")
+    spans = item.get("spans")
+    if isinstance(spans, list) and spans:
+        page_spans = [
+            s for s in spans
+            if isinstance(s, dict) and s.get("unit") == "page"
+        ]
+        if page_spans:
+            return float(len(page_spans))
+    return 1.0
+
+
+def _shared_context_cost(item: dict[str, Any], seen_context_ids: set[str] | None) -> float:
+    raw_ctx = item.get("shared_context")
+    if isinstance(raw_ctx, dict):
+        ctx_id = raw_ctx.get("id")
+        if "units" in raw_ctx and raw_ctx["units"] is not None:
+            ctx_units = _nonneg_float(raw_ctx["units"], "shared_context.units")
+        else:
+            ctx_units = estimate_units(raw_ctx)
+    else:
+        ctx_id = item.get("shared_context_id")
+        raw_units = item.get("shared_context_units")
+        ctx_units = _nonneg_float(raw_units, "shared_context_units") if raw_units is not None else 0.0
+
+    if ctx_units == 0.0:
+        if ctx_id and seen_context_ids is not None:
+            seen_context_ids.add(str(ctx_id))
+        return 0.0
+    if ctx_id is not None and seen_context_ids is not None:
+        key = str(ctx_id)
+        if key in seen_context_ids:
+            return 0.0
+        seen_context_ids.add(key)
+    return ctx_units
+
+
+def estimate_units(
+    item: dict[str, Any],
+    *,
+    seen_context_ids: set[str] | None = None,
+) -> float:
+    """Estimate workload units for a single source item per D04."""
+    if not isinstance(item, dict):
+        raise ValueError(f"item must be a dict (got {type(item).__name__})")
+
+    has_breakdown = any(item.get(k) is not None for k in _BREAKDOWN_KEYS)
+    if has_breakdown:
+        text_p = _nonneg_float(item.get("text_pages", 0), "text_pages")
+        scan_p = (
+            _nonneg_float(item.get("ordinary_scan_pages", 0), "ordinary_scan_pages")
+            + _nonneg_float(item.get("scan_pages", 0), "scan_pages")
+        )
+        dense_p = (
+            _nonneg_float(item.get("dense_pages", 0), "dense_pages")
+            + _nonneg_float(item.get("handwritten_pages", 0), "handwritten_pages")
+        )
+        base_units = text_p * TEXT_UNIT_RATE + scan_p * SCAN_UNIT_RATE + dense_p * DENSE_UNIT_RATE
+        total_pages = text_p + scan_p + dense_p
+        if item.get("correction_pages") is not None:
+            corr_p = _nonneg_float(item["correction_pages"], "correction_pages")
+        elif _item_is_correction(item):
+            corr_p = total_pages
+        else:
+            corr_p = 0.0
+    else:
+        total_pages = _item_page_count(item)
+        base_units = total_pages * _item_base_rate(item)
+        if item.get("correction_pages") is not None:
+            corr_p = _nonneg_float(item["correction_pages"], "correction_pages")
+        elif _item_is_correction(item):
+            corr_p = total_pages
+        else:
+            corr_p = 0.0
+
+    shared_units = _shared_context_cost(item, seen_context_ids)
+    return round(base_units + corr_p * CORRECTION_BONUS_RATE + shared_units, 6)
+
+
+def _validate_exception(exc: Any, *, label: str) -> dict[str, str]:
+    required = ("reason", "coverage_boundary", "checkpoint_plan")
+    if not isinstance(exc, dict):
+        raise BatchLimitError(
+            f"Batch/item {label!r} exceeds limits ({MAX_BATCH_UNITS} units / {MAX_BATCH_FILES} files) "
+            "without a valid indivisible_exception"
+        )
+    cleaned: dict[str, str] = {}
+    missing = []
+    for field in required:
+        val = exc.get(field)
+        if not isinstance(val, str) or not val.strip():
+            missing.append(field)
+        else:
+            cleaned[field] = val.strip()
+    if missing:
+        raise BatchLimitError(
+            f"indivisible_exception for {label!r} is missing required field(s): {', '.join(missing)}"
+        )
+    return cleaned
+
+
+def _lookup_exception(item: dict[str, Any], exceptions: dict[str, Any] | None) -> Any:
+    if item.get("indivisible_exception") is not None:
+        return item["indivisible_exception"]
+    if not exceptions:
+        return None
+    for key in (item.get("id"), item.get("source_id"), item.get("locator")):
+        if key is not None and str(key) in exceptions:
+            return exceptions[str(key)]
+    return None
+
+
+def _item_file_key(item: dict[str, Any]) -> str:
+    return str(item.get("source_id") or item.get("locator") or item.get("parent_item_id") or item.get("id"))
+
+
+def _expand_per_page_units(item: dict[str, Any]) -> list[float]:
+    has_breakdown = any(item.get(k) is not None for k in _BREAKDOWN_KEYS)
+    if has_breakdown:
+        text_p = int(round(_nonneg_float(item.get("text_pages", 0), "text_pages")))
+        scan_p = int(round(
+            _nonneg_float(item.get("ordinary_scan_pages", 0), "ordinary_scan_pages")
+            + _nonneg_float(item.get("scan_pages", 0), "scan_pages")
+        ))
+        dense_p = int(round(
+            _nonneg_float(item.get("dense_pages", 0), "dense_pages")
+            + _nonneg_float(item.get("handwritten_pages", 0), "handwritten_pages")
+        ))
+        rates = [TEXT_UNIT_RATE] * text_p + [SCAN_UNIT_RATE] * scan_p + [DENSE_UNIT_RATE] * dense_p
+        if item.get("correction_pages") is not None:
+            corr_p = int(round(_nonneg_float(item["correction_pages"], "correction_pages")))
+        elif _item_is_correction(item):
+            corr_p = len(rates)
+        else:
+            corr_p = 0
+        # Apply +0.5 bonus to the trailing correction pages (or all if equal).
+        for idx in range(max(0, len(rates) - corr_p), len(rates)):
+            rates[idx] = round(rates[idx] + CORRECTION_BONUS_RATE, 6)
+        return rates
+
+    total_pages = _item_page_count(item)
+    int_pages = int(math.ceil(total_pages))
+    if int_pages <= 0:
+        return []
+    rate = _item_base_rate(item)
+    corr_p = (
+        _nonneg_float(item["correction_pages"], "correction_pages")
+        if item.get("correction_pages") is not None
+        else (total_pages if _item_is_correction(item) else 0.0)
+    )
+    if total_pages == int_pages and corr_p == int(corr_p):
+        rates = [rate] * int_pages
+        for idx in range(max(0, int_pages - int(corr_p)), int_pages):
+            rates[idx] = round(rates[idx] + CORRECTION_BONUS_RATE, 6)
+        return rates
+    # Fractional fallback spreads uniformly across integer page buckets.
+    per_page = (total_pages * rate + corr_p * CORRECTION_BONUS_RATE) / int_pages
+    return [round(per_page, 6)] * int_pages
+
+
+def _partition_balanced_pages(page_units: list[float], max_units: float) -> list[tuple[int, int, float]]:
+    """Partition page_units into minimum balanced contiguous slices each <= max_units."""
+    n = len(page_units)
+    if n == 0:
+        return []
+    if any(u > max_units for u in page_units):
+        raise BatchLimitError(
+            f"Single page exceeds max batch units ({max(page_units)} > {max_units})"
+        )
+    total = sum(page_units)
+    min_k = max(1, int(math.ceil(total / max_units)))
+
+    for k in range(min_k, n + 1):
+        # Try even distribution of page counts first (matches D04 5->[3,2], 14->[5,5,4]).
+        base, rem = divmod(n, k)
+        sizes = [base + (1 if i < rem else 0) for i in range(k)]
+        slices: list[tuple[int, int, float]] = []
+        pos = 0
+        ok = True
+        for sz in sizes:
+            chunk_u = round(sum(page_units[pos:pos + sz]), 6)
+            if chunk_u > max_units:
+                ok = False
+                break
+            slices.append((pos + 1, pos + sz, chunk_u))
+            pos += sz
+        if ok:
+            return slices
+
+        # Greedy fallback for heterogeneous page rates.
+        greedy: list[tuple[int, int, float]] = []
+        start = 0
+        while start < n:
+            end = start
+            acc = 0.0
+            while end < n and round(acc + page_units[end], 6) <= max_units:
+                acc = round(acc + page_units[end], 6)
+                end += 1
+            greedy.append((start + 1, end, acc))
+            start = end
+        if len(greedy) <= k:
+            return greedy
+
+    return [(i + 1, i + 1, page_units[i]) for i in range(n)]
+
+
+_STEM_SUFFIX_RE = re.compile(
+    r"(?:^|[_\-\s]+)(?:exam|examen|statement|stmt|sujet|correction|corrige|corrigé|solution|solutions|sol|answer|answers|key|rubric|bareme|barème|marking)(?=$|[_\-\s]+)",
+    re.IGNORECASE,
+)
+
+
+def _normalize_pair_stem(item: dict[str, Any]) -> str:
+    locator = str(item.get("locator") or item.get("id") or "")
+    stem = Path(locator).stem.casefold()
+    cleaned = _STEM_SUFFIX_RE.sub(" ", stem)
+    cleaned = re.sub(r"[_\-\s]+", " ", cleaned).strip()
+    return cleaned
+
+
+def _split_item_at_boundaries(
+    item: dict[str, Any],
+    *,
+    item_id: str,
+    total_units: float,
+    shared_units: float,
+    shared_ctx_id: Any,
+) -> list[dict[str, Any]] | None:
+    raw_boundaries = item.get("boundaries")
+    if not isinstance(raw_boundaries, list) or not raw_boundaries:
+        return None
+    segments: list[dict[str, Any]] = []
+    page_units = _expand_per_page_units(item)
+    for b in raw_boundaries:
+        if not isinstance(b, dict):
+            return None
+        sp = b.get("start_page")
+        ep = b.get("end_page")
+        if not isinstance(sp, int) or not isinstance(ep, int) or sp < 1 or ep < sp:
+            return None
+        if b.get("units") is not None:
+            seg_u = _nonneg_float(b["units"], "boundary.units")
+        elif page_units and ep <= len(page_units):
+            seg_u = round(sum(page_units[sp - 1:ep]), 6)
+        else:
+            seg_u = round((ep - sp + 1) * _item_base_rate(item) + (
+                (ep - sp + 1) * CORRECTION_BONUS_RATE if _item_is_correction(item) else 0.0
+            ), 6)
+        segments.append({
+            "start_page": sp,
+            "end_page": ep,
+            "units": seg_u,
+            "label": str(b.get("label") or f"pp {sp}-{ep}"),
+        })
+
+    effective_max = round(MAX_BATCH_UNITS - shared_units, 6) if shared_units > 0 else MAX_BATCH_UNITS
+    if effective_max <= 0:
+        raise BatchLimitError(
+            f"Shared context alone for {item_id!r} leaves no budget under {MAX_BATCH_UNITS} units"
+        )
+
+    # Expand any individual boundary segment exceeding effective_max.
+    expanded: list[dict[str, Any]] = []
+    for seg in segments:
+        if seg["units"] <= effective_max:
+            expanded.append(seg)
+            continue
+        seg_pages = seg["end_page"] - seg["start_page"] + 1
+        if seg_pages <= 1:
+            raise BatchLimitError(
+                f"Boundary {seg['label']!r} in {item_id!r} exceeds {MAX_BATCH_UNITS} units without exception"
+            )
+        sub_rates = (
+            page_units[seg["start_page"] - 1:seg["end_page"]]
+            if page_units and seg["end_page"] <= len(page_units)
+            else [round(seg["units"] / seg_pages, 6)] * seg_pages
+        )
+        for rel_s, rel_e, sub_u in _partition_balanced_pages(sub_rates, effective_max):
+            expanded.append({
+                "start_page": seg["start_page"] + rel_s - 1,
+                "end_page": seg["start_page"] + rel_e - 1,
+                "units": sub_u,
+                "label": seg["label"],
+                "split_from_boundary": True,
+            })
+
+    # Pack consecutive boundary segments greedily while preserving coherence.
+    grouped_segs: list[list[dict[str, Any]]] = []
+    current: list[dict[str, Any]] = []
+    acc = 0.0
+    for seg in expanded:
+        if current and round(acc + seg["units"], 6) > effective_max:
+            grouped_segs.append(current)
+            current = [seg]
+            acc = seg["units"]
+        else:
+            current.append(seg)
+            acc = round(acc + seg["units"], 6)
+    if current:
+        grouped_segs.append(current)
+
+    out: list[dict[str, Any]] = []
+    total_slices = len(grouped_segs)
+    for idx, seg_group in enumerate(grouped_segs, start=1):
+        start_p = seg_group[0]["start_page"]
+        end_p = seg_group[-1]["end_page"]
+        slice_u = round(sum(s["units"] for s in seg_group), 6)
+        rec = copy.deepcopy(item)
+        rec["parent_item_id"] = item_id
+        rec["id"] = f"{item_id}#p{start_p}-{end_p}"
+        rec["page_range"] = [start_p, end_p]
+        rec["pages"] = end_p - start_p + 1
+        rec["boundary_labels"] = [s["label"] for s in seg_group]
+        rec["split_index"] = idx
+        rec["split_total"] = total_slices
+        rec["source_original_units"] = total_units
+        rec_u = round(slice_u + (shared_units if idx == 1 else 0.0), 6)
+        rec["units"] = rec_u
+        rec["original_units"] = rec_u
+        if shared_ctx_id is not None:
+            rec["shared_context_id"] = str(shared_ctx_id)
+            rec["shared_context_units"] = 0.0
+        out.append(rec)
+    return out
+
+
+def _split_item_to_slices(
+    item: dict[str, Any],
+    *,
+    seen_context_ids: set[str],
+    exceptions: dict[str, Any] | None,
+) -> list[dict[str, Any]]:
+    item_id = str(item.get("id") or item.get("source_id") or item.get("locator"))
+    raw_exc = _lookup_exception(item, exceptions)
+    units = estimate_units(item, seen_context_ids=seen_context_ids)
+    shared_ctx_id = None
+    if isinstance(item.get("shared_context"), dict):
+        shared_ctx_id = item["shared_context"].get("id")
+    elif item.get("shared_context_id") is not None:
+        shared_ctx_id = item.get("shared_context_id")
+
+    if item.get("indivisible") is True or item.get("can_split") is False:
+        if units > MAX_BATCH_UNITS:
+            exc = _validate_exception(raw_exc, label=item_id)
+            rec = copy.deepcopy(item)
+            rec["id"] = item_id
+            rec["units"] = units
+            rec["original_units"] = units
+            rec["indivisible_exception"] = exc
+            return [rec]
+        rec = copy.deepcopy(item)
+        rec["id"] = item_id
+        rec["units"] = units
+        rec["original_units"] = units
+        return [rec]
+
+    if units <= MAX_BATCH_UNITS:
+        rec = copy.deepcopy(item)
+        rec["id"] = item_id
+        rec["units"] = units
+        rec["original_units"] = units
+        return [rec]
+
+    if raw_exc is not None:
+        exc = _validate_exception(raw_exc, label=item_id)
+        rec = copy.deepcopy(item)
+        rec["id"] = item_id
+        rec["units"] = units
+        rec["original_units"] = units
+        rec["indivisible_exception"] = exc
+        return [rec]
+
+    page_units = _expand_per_page_units(item)
+    shared_units = round(units - sum(page_units), 6) if page_units else units
+    boundary_slices = _split_item_at_boundaries(
+        item,
+        item_id=item_id,
+        total_units=units,
+        shared_units=shared_units,
+        shared_ctx_id=shared_ctx_id,
+    )
+    if boundary_slices is not None:
+        return boundary_slices
+
+    if len(page_units) <= 1:
+        raise BatchLimitError(
+            f"Item {item_id!r} costs {units} units (> {MAX_BATCH_UNITS}) and cannot be split "
+            "without an indivisible_exception"
+        )
+
+    effective_max = round(MAX_BATCH_UNITS - shared_units, 6) if shared_units > 0 else MAX_BATCH_UNITS
+    if effective_max <= 0:
+        raise BatchLimitError(
+            f"Shared context alone for {item_id!r} leaves no budget under {MAX_BATCH_UNITS} units"
+        )
+
+    slices = _partition_balanced_pages(page_units, effective_max)
+    total_slices = len(slices)
+    out: list[dict[str, Any]] = []
+    for idx, (start_p, end_p, slice_u) in enumerate(slices, start=1):
+        rec = copy.deepcopy(item)
+        rec["parent_item_id"] = item_id
+        rec["id"] = f"{item_id}#p{start_p}-{end_p}"
+        rec["page_range"] = [start_p, end_p]
+        rec["pages"] = end_p - start_p + 1
+        rec["split_index"] = idx
+        rec["split_total"] = total_slices
+        rec["source_original_units"] = units
+        rec_u = round(slice_u + (shared_units if idx == 1 else 0.0), 6)
+        rec["units"] = rec_u
+        rec["original_units"] = rec_u
+        if shared_ctx_id is not None:
+            rec["shared_context_id"] = str(shared_ctx_id)
+            rec["shared_context_units"] = 0.0
+        out.append(rec)
+    return out
+
+
+def _group_items(items: list[dict[str, Any]], groupings: list[Any] | None) -> list[tuple[list[dict[str, Any]], bool, str | None]]:
+    """Cluster strongly matching items using union-find without merging unrelated papers."""
+    n = len(items)
+    if n == 0:
+        return []
+    parent = list(range(n))
+    strict_roots: dict[int, str | None] = {}
+
+    def find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def union(a: int, b: int) -> None:
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            if ra < rb:
+                parent[rb] = ra
+            else:
+                parent[ra] = rb
+
+    key_to_idx: dict[str, int] = {}
+    for idx, item in enumerate(items):
+        for key_field in ("id", "source_id", "locator"):
+            val = item.get(key_field)
+            if val is not None:
+                key_to_idx[str(val)] = idx
+
+    # 1. Explicit groupings (lists of IDs or dicts with item_ids/strict_group/group_id).
+    for grp in groupings or []:
+        if isinstance(grp, dict):
+            ids = grp.get("item_ids") or grp.get("ids") or []
+            is_strict = bool(grp.get("strict_group") or grp.get("indivisible"))
+            gid = str(grp["group_id"]) if grp.get("group_id") is not None else None
+        elif isinstance(grp, (list, tuple)):
+            ids = list(grp)
+            is_strict = False
+            gid = None
+        else:
+            continue
+        idxs = [key_to_idx[str(i)] for i in ids if str(i) in key_to_idx]
+        for other in idxs[1:]:
+            union(idxs[0], other)
+        if idxs and is_strict:
+            strict_roots[find(idxs[0])] = gid or str(ids[0])
+
+    # 2. Shared explicit group_id or assessment_id.
+    by_group_key: dict[str, int] = {}
+    for idx, item in enumerate(items):
+        for field in ("group_id", "assessment_id"):
+            val = item.get(field)
+            if val is not None and str(val).strip():
+                gk = f"{field}:{str(val).strip()}"
+                if gk in by_group_key:
+                    union(by_group_key[gk], idx)
+                else:
+                    by_group_key[gk] = idx
+
+    # 3. Explicit pairwise links (pairs_with, correction_of, statement_id, linked_source_id).
+    for idx, item in enumerate(items):
+        for field in ("pairs_with", "correction_of", "statement_id", "linked_source_id"):
+            target = item.get(field)
+            if target is None:
+                continue
+            targets = target if isinstance(target, (list, tuple)) else [target]
+            for t in targets:
+                t_key = str(t)
+                if t_key in key_to_idx:
+                    union(idx, key_to_idx[t_key])
+
+    # 4. Unambiguous normalized stem match between an exam/statement and a correction.
+    exams_by_stem: dict[str, list[int]] = {}
+    corrs_by_stem: dict[str, list[int]] = {}
+    for idx, item in enumerate(items):
+        stem = _normalize_pair_stem(item)
+        if not stem:
+            continue
+        role = str(item.get("role") or "").strip().casefold()
+        if role == "exam":
+            exams_by_stem.setdefault(stem, []).append(idx)
+        elif _item_is_correction(item):
+            corrs_by_stem.setdefault(stem, []).append(idx)
+    for stem, e_idxs in exams_by_stem.items():
+        c_idxs = corrs_by_stem.get(stem, [])
+        if len(e_idxs) == 1 and len(c_idxs) == 1:
+            union(e_idxs[0], c_idxs[0])
+
+    clusters: dict[int, list[dict[str, Any]]] = {}
+    cluster_strict: dict[int, tuple[bool, str | None]] = {}
+    for idx, item in enumerate(items):
+        r = find(idx)
+        clusters.setdefault(r, []).append(item)
+        if r in strict_roots:
+            cluster_strict[r] = (True, strict_roots[r])
+    return [
+        (members, cluster_strict.get(root, (False, None))[0], cluster_strict.get(root, (False, None))[1])
+        for root, members in sorted(clusters.items(), key=lambda kv: kv[0])
+    ]
+
+
+def _pack_slices_into_groups(slices: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
+    """Pack slices from one matching group into balanced batches respecting unit & file ceilings."""
+    if not slices:
+        return []
+    total_units = round(sum(float(s["units"]) for s in slices), 6)
+    unique_files: list[str] = []
+    for s in slices:
+        fk = _item_file_key(s)
+        if fk not in unique_files:
+            unique_files.append(fk)
+    if total_units <= MAX_BATCH_UNITS and len(unique_files) <= MAX_BATCH_FILES:
+        return [slices]
+
+    # Single indivisible-exception slice stays alone.
+    if len(slices) == 1 and slices[0].get("indivisible_exception") is not None:
+        return [slices]
+
+    # Choose minimum balanced group count k keeping every bucket <= MAX_BATCH_UNITS and <= MAX_BATCH_FILES.
+    n = len(slices)
+    min_k = max(
+        int(math.ceil(total_units / MAX_BATCH_UNITS)) if total_units > 0 else 1,
+        int(math.ceil(len(unique_files) / MAX_BATCH_FILES)) if unique_files else 1,
+        1,
+    )
+    for k in range(min_k, n + 1):
+        base, rem = divmod(n, k)
+        sizes = [base + (1 if i < rem else 0) for i in range(k)]
+        buckets: list[list[dict[str, Any]]] = []
+        pos = 0
+        ok = True
+        for sz in sizes:
+            chunk = slices[pos:pos + sz]
+            chunk_u = round(sum(float(s["units"]) for s in chunk), 6)
+            chunk_files = {_item_file_key(s) for s in chunk}
+            if chunk_u > MAX_BATCH_UNITS or len(chunk_files) > MAX_BATCH_FILES:
+                ok = False
+                break
+            buckets.append(chunk)
+            pos += sz
+        if ok:
+            return buckets
+
+    # Greedy fallback preserving order.
+    packed: list[list[dict[str, Any]]] = []
+    cur: list[dict[str, Any]] = []
+    cur_u = 0.0
+    cur_files: set[str] = set()
+    for s in slices:
+        su = float(s["units"])
+        sf = _item_file_key(s)
+        next_files = cur_files | {sf}
+        if cur and (round(cur_u + su, 6) > MAX_BATCH_UNITS or len(next_files) > MAX_BATCH_FILES):
+            packed.append(cur)
+            cur = [s]
+            cur_u = su
+            cur_files = {sf}
+        else:
+            cur.append(s)
+            cur_u = round(cur_u + su, 6)
+            cur_files = next_files
+    if cur:
+        packed.append(cur)
+    return packed
+
+
+def _batch_priority_key(batch: dict[str, Any]) -> tuple[int, int, int, int, float, int]:
+    """Uncertain scans early, relevant before non-relevant, long/recent early, FIFO tiebreak."""
+    return (
+        0 if batch["is_uncertain_scan"] else 1,
+        0 if batch["is_relevant"] else 1,
+        0 if batch["units"] >= 9.0 else 1,
+        -(batch["year"] if isinstance(batch["year"], int) else 0),
+        -float(batch["units"]),
+        int(batch["enqueue_seq"]),
+    )
+
+
+def _make_batch(batch_id: str, items: list[dict[str, Any]], *, enqueue_seq: int) -> dict[str, Any]:
+    units = round(sum(float(it["units"]) for it in items), 6)
+    file_keys: list[str] = []
+    for it in items:
+        fk = _item_file_key(it)
+        if fk not in file_keys:
+            file_keys.append(fk)
+    exc = None
+    for it in items:
+        if it.get("indivisible_exception") is not None:
+            exc = copy.deepcopy(it["indivisible_exception"])
+            break
+    if (units > MAX_BATCH_UNITS or len(file_keys) > MAX_BATCH_FILES) and exc is None:
+        raise BatchLimitError(
+            f"Batch {batch_id!r} exceeds limits ({units} units, {len(file_keys)} files)"
+        )
+    shared_refs: list[str] = []
+    for it in items:
+        ref = it.get("shared_context_id")
+        if ref is None and isinstance(it.get("shared_context"), dict):
+            ref = it["shared_context"].get("id")
+        if ref is not None and str(ref) not in shared_refs:
+            shared_refs.append(str(ref))
+    role = str(items[0].get("worker_role") or "exam_reader")
+    years = [it["year"] for it in items if isinstance(it.get("year"), int) and not isinstance(it.get("year"), bool)]
+    is_uncertain = any(
+        bool(it.get("uncertain_scan") or it.get("needs_visual_escalation") or it.get("readability") == "uncertain")
+        for it in items
+    )
+    is_relevant = any(it.get("relevant", True) is not False for it in items)
+    return {
+        "batch_id": batch_id,
+        "role": role,
+        "status": "pending",
+        "items": items,
+        "files": file_keys,
+        "file_count": len(file_keys),
+        "units": units,
+        "original_units": units,
+        "shared_context_refs": shared_refs,
+        "indivisible_exception": exc,
+        "is_uncertain_scan": is_uncertain,
+        "is_relevant": is_relevant,
+        "year": max(years) if years else None,
+        "enqueue_seq": enqueue_seq,
+        "skipped_count": 0,
+        "attempt_count": 0,
+    }
+
+
+def plan_batches(
+    items: list[dict[str, Any]],
+    groupings: list[Any] | None = None,
+    exceptions: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Plan bounded reader/solution batches enforcing D04 limits, grouping, and priority."""
+    seen_context_ids: set[str] = set()
+    raw_batches: list[dict[str, Any]] = []
+    seq = 0
+    for members, is_strict, strict_id in _group_items(items, groupings):
+        if is_strict:
+            sliced_members: list[dict[str, Any]] = []
+            for m in members:
+                u = estimate_units(m, seen_context_ids=seen_context_ids)
+                rec = copy.deepcopy(m)
+                rec["id"] = str(m.get("id") or m.get("source_id") or m.get("locator"))
+                rec["units"] = u
+                rec["original_units"] = u
+                sliced_members.append(rec)
+            total_u = round(sum(float(x["units"]) for x in sliced_members), 6)
+            unique_files = {_item_file_key(x) for x in sliced_members}
+            if total_u > MAX_BATCH_UNITS or len(unique_files) > MAX_BATCH_FILES:
+                raw_exc = (exceptions or {}).get(strict_id or "") if strict_id else None
+                if raw_exc is None:
+                    for m in members:
+                        raw_exc = _lookup_exception(m, exceptions)
+                        if raw_exc is not None:
+                            break
+                exc = _validate_exception(raw_exc, label=strict_id or sliced_members[0]["id"])
+                sliced_members[0]["indivisible_exception"] = exc
+            seq += 1
+            raw_batches.append(_make_batch(f"B{seq:03d}", sliced_members, enqueue_seq=seq - 1))
+            continue
+
+        group_slices: list[dict[str, Any]] = []
+        for member in members:
+            group_slices.extend(
+                _split_item_to_slices(
+                    member,
+                    seen_context_ids=seen_context_ids,
+                    exceptions=exceptions,
+                )
+            )
+        for bucket in _pack_slices_into_groups(group_slices):
+            seq += 1
+            raw_batches.append(_make_batch(f"B{seq:03d}", bucket, enqueue_seq=seq - 1))
+
+    raw_batches.sort(key=_batch_priority_key)
+    for idx, batch in enumerate(raw_batches, start=1):
+        batch["batch_id"] = f"B{idx:03d}"
+    return raw_batches
+
+
+ALLOWED_BATCH_STATES: tuple[str, ...] = (
+    "pending",
+    "claimed",
+    "active",
+    "cancellation_pending",
+    "blocked",
+    "retryable",
+    "accepted",
+    "exhausted",
+)
+ACTIVE_SLOT_STATES: frozenset[str] = frozenset({
+    "claimed",
+    "starting",
+    "running",
+    "active",
+    "cancellation_pending",
+    "timed_out_unconfirmed",
+})
+TERMINAL_OUTCOMES: frozenset[str] = frozenset({"completed", "failed", "cancelled", "timed_out"})
+_DONE_BATCH_STATES: frozenset[str] = frozenset({"accepted", "excluded", "duplicate", "exhausted", "gap"})
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _parse_event(
+    event_or_attempt_id: Any,
+    *,
+    outcome: str | None,
+    result: dict[str, Any] | None,
+    coverage: Any,
+    event_id: str | int | None,
+    replayed: bool,
+) -> dict[str, Any]:
+    if isinstance(event_or_attempt_id, str):
+        if outcome is None:
+            raise ValueError("outcome is required when passing attempt_id as a string")
+        return {
+            "attempt_id": event_or_attempt_id,
+            "outcome": outcome,
+            "result": copy.deepcopy(result) if isinstance(result, dict) else ({} if result is None else result),
+            "coverage": copy.deepcopy(coverage),
+            "event_id": str(event_id) if event_id is not None else None,
+            "replayed": bool(replayed),
+        }
+    if isinstance(event_or_attempt_id, dict):
+        ev_type = event_or_attempt_id.get("outcome") or event_or_attempt_id.get("event_type") or outcome
+        ev_payload = event_or_attempt_id.get("payload") if isinstance(event_or_attempt_id.get("payload"), dict) else {}
+        ev_result = result if result is not None else (
+            event_or_attempt_id.get("result") if "result" in event_or_attempt_id else ev_payload.get("result", {})
+        )
+        ev_id = event_id if event_id is not None else event_or_attempt_id.get("seq", event_or_attempt_id.get("event_id"))
+        return {
+            "attempt_id": event_or_attempt_id.get("attempt_id"),
+            "outcome": ev_type,
+            "result": copy.deepcopy(ev_result),
+            "coverage": copy.deepcopy(coverage if coverage is not None else ev_payload.get("coverage")),
+            "event_id": str(ev_id) if ev_id is not None else None,
+            "replayed": bool(replayed or event_or_attempt_id.get("replayed", False)),
+        }
+    # HostEvent dataclass-compatible object (from tests/sim_host.py).
+    ev_payload = getattr(event_or_attempt_id, "payload", None) or {}
+    ev_type = outcome or getattr(event_or_attempt_id, "event_type", None)
+    ev_result = result if result is not None else ev_payload.get("result", {})
+    ev_id = event_id if event_id is not None else getattr(event_or_attempt_id, "seq", None)
+    return {
+        "attempt_id": getattr(event_or_attempt_id, "attempt_id", None),
+        "outcome": ev_type,
+        "result": copy.deepcopy(ev_result),
+        "coverage": copy.deepcopy(coverage if coverage is not None else ev_payload.get("coverage")),
+        "event_id": str(ev_id) if ev_id is not None else None,
+        "replayed": bool(replayed or getattr(event_or_attempt_id, "replayed", False)),
+    }
+
+
+def _validate_limit(value: int | None, name: str) -> int:
+    if value is None:
+        return MAX_GLOBAL_SLOTS
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f"{name} must be an integer >= 0 (got {value!r})")
+    return value
+
+
+class DispatchQueue:
+    """Single-writer rolling dispatch queue persisted to .exam-prep/queue.json."""
+
+    def __init__(
+        self,
+        root: str | Path,
+        *,
+        batches: list[dict[str, Any]] | None = None,
+        student_limit: int = MAX_GLOBAL_SLOTS,
+        host_capacity: int = MAX_GLOBAL_SLOTS,
+        resource_limit: int | None = None,
+        delivery_mode: str = "event_driven",
+        owner_role: str = "parent",
+        starvation_threshold: int = 3,
+        run_id: str | None = None,
+        load_existing: bool = True,
+    ) -> None:
+        self.root = subject_state.resolve_subject_root(root)
+        self.owner_role = owner_role
+        self.path = self.root / subject_state.STATE_DIR_NAME / QUEUE_FILENAME
+
+        if delivery_mode not in {"event_driven", "group_only"}:
+            raise ValueError(f"Unsupported delivery_mode: {delivery_mode!r}")
+
+        self.student_limit = _validate_limit(student_limit, "student_limit")
+        self.host_capacity = _validate_limit(host_capacity, "host_capacity")
+        self.resource_limit = _validate_limit(resource_limit, "resource_limit")
+        self.effective_cap = max(
+            0,
+            min(MAX_GLOBAL_SLOTS, self.student_limit, self.host_capacity, self.resource_limit),
+        )
+        self.delivery_mode = delivery_mode
+        self.starvation_threshold = max(0, int(starvation_threshold))
+        self.run_id = run_id or f"run-{uuid.uuid4().hex[:8]}"
+
+        self.batches: dict[str, dict[str, Any]] = {}
+        self.batch_order: list[str] = []
+        self.attempts: dict[str, dict[str, Any]] = {}
+        self.idempotency_keys: set[str] = set()
+        self.processed_event_keys: set[str] = set()
+        self.reconciliation_queue: list[dict[str, Any]] = []
+        self.idle_reasons: list[dict[str, Any]] = []
+        self.blockers: dict[str, Any] = {
+            "pending_approvals": [],
+            "missing_grants": [],
+            "spending_ceiling": False,
+            "runtime_ceiling": False,
+            "quota_exhausted": False,
+            "details": {},
+        }
+        self.peak_concurrency = 0
+        self.group_only_disclosed = False
+        self.group_only_disclosure = ""
+        self.group_history: list[dict[str, Any]] = []
+        self._group_seq = 0
+        self._active_group_id: str | None = None
+        self._active_group_attempts: list[str] = []
+
+        if batches is not None:
+            for b in batches:
+                rec = copy.deepcopy(b)
+                bid = str(rec["batch_id"])
+                rec.setdefault("status", "pending")
+                rec.setdefault("role", "exam_reader")
+                rec.setdefault("skipped_count", 0)
+                rec.setdefault("attempt_count", 0)
+                rec.setdefault("enqueue_seq", len(self.batch_order))
+                rec.setdefault("original_units", rec.get("units", 0.0))
+                self.batches[bid] = rec
+                self.batch_order.append(bid)
+            if self.owner_role == "parent":
+                self.save()
+        elif load_existing and self.path.is_file():
+            self._load_from_disk()
+
+    def _require_parent_writer(self, *, requester_role: str = "parent") -> None:
+        if self.owner_role != "parent":
+            raise subject_state.WriterOwnershipError(
+                f"Only owner_role='parent' may mutate queue state (got {self.owner_role!r})"
+            )
+        if requester_role != "parent":
+            raise subject_state.WriterOwnershipError(
+                f"Workers cannot delegate or mutate queue state (requester_role={requester_role!r})"
+            )
+
+    def _load_from_disk(self) -> None:
+        data = json.loads(self.path.read_text(encoding="utf-8"))
+        self.run_id = str(data.get("run_id") or self.run_id)
+        self.student_limit = int(data.get("student_limit", self.student_limit))
+        self.host_capacity = int(data.get("host_capacity", self.host_capacity))
+        self.resource_limit = int(data.get("resource_limit", self.resource_limit))
+        self.effective_cap = max(
+            0,
+            min(MAX_GLOBAL_SLOTS, self.student_limit, self.host_capacity, self.resource_limit),
+        )
+        self.delivery_mode = str(data.get("delivery_mode") or self.delivery_mode)
+        self.starvation_threshold = int(data.get("starvation_threshold", self.starvation_threshold))
+        self.batches = dict(data.get("batches") or {})
+        self.batch_order = list(data.get("batch_order") or list(self.batches.keys()))
+        self.attempts = dict(data.get("attempts") or {})
+        self.idempotency_keys = set(data.get("idempotency_keys") or [])
+        self.processed_event_keys = set(data.get("processed_event_keys") or [])
+        self.reconciliation_queue = list(data.get("reconciliation_queue") or [])
+        self.idle_reasons = list(data.get("idle_reasons") or [])
+        loaded_blockers = data.get("blockers")
+        if isinstance(loaded_blockers, dict):
+            self.blockers = {
+                "pending_approvals": list(loaded_blockers.get("pending_approvals") or []),
+                "missing_grants": list(loaded_blockers.get("missing_grants") or []),
+                "spending_ceiling": bool(loaded_blockers.get("spending_ceiling", False)),
+                "runtime_ceiling": bool(loaded_blockers.get("runtime_ceiling", False)),
+                "quota_exhausted": bool(loaded_blockers.get("quota_exhausted", False)),
+                "details": dict(loaded_blockers.get("details") or {}),
+            }
+        self.peak_concurrency = int(data.get("peak_concurrency", 0))
+        self.group_only_disclosed = bool(data.get("group_only_disclosed", False))
+        self.group_only_disclosure = str(data.get("group_only_disclosure") or "")
+        self.group_history = list(data.get("group_history") or [])
+        self._group_seq = int(data.get("group_seq", len(self.group_history)))
+        self._active_group_id = data.get("active_group_id")
+        self._active_group_attempts = list(data.get("active_group_attempts") or [])
+
+    @classmethod
+    def load(cls, root: str | Path, *, owner_role: str = "parent") -> "DispatchQueue":
+        q = cls(root, owner_role=owner_role, load_existing=True)
+        if not q.path.is_file():
+            raise FileNotFoundError(f"Queue state not found: {q.path.as_posix()}")
+        return q
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema_version": subject_state.SCHEMA_VERSION,
+            "owner_role": "parent",
+            "run_id": self.run_id,
+            "student_limit": self.student_limit,
+            "host_capacity": self.host_capacity,
+            "resource_limit": self.resource_limit,
+            "effective_cap": self.effective_cap,
+            "delivery_mode": self.delivery_mode,
+            "execution_mode": self._execution_mode(),
+            "starvation_threshold": self.starvation_threshold,
+            "peak_concurrency": self.peak_concurrency,
+            "batch_order": list(self.batch_order),
+            "batches": copy.deepcopy(self.batches),
+            "attempts": copy.deepcopy(self.attempts),
+            "idempotency_keys": sorted(self.idempotency_keys),
+            "processed_event_keys": sorted(self.processed_event_keys),
+            "reconciliation_queue": copy.deepcopy(self.reconciliation_queue),
+            "idle_reasons": copy.deepcopy(self.idle_reasons),
+            "blockers": copy.deepcopy(self.blockers),
+            "group_only_disclosed": self.group_only_disclosed,
+            "group_only_disclosure": self.group_only_disclosure,
+            "group_history": copy.deepcopy(self.group_history),
+            "group_seq": self._group_seq,
+            "active_group_id": self._active_group_id,
+            "active_group_attempts": list(self._active_group_attempts),
+            "updated_at": _utc_now(),
+        }
+
+    def save(self) -> Path:
+        self._require_parent_writer()
+        subject_state.ensure_state_dir(self.root)
+        return subject_state.atomic_write_json(self.path, self.to_dict())
+
+    def _execution_mode(self) -> str:
+        if self.effective_cap == 0:
+            return "guided_manual_fallback"
+        return self.delivery_mode
+
+    def active_attempts(self) -> list[dict[str, Any]]:
+        return [
+            att for att in self.attempts.values()
+            if att.get("status") in ACTIVE_SLOT_STATES
+        ]
+
+    @property
+    def active_count(self) -> int:
+        return len(self.active_attempts())
+
+    @property
+    def available_slots(self) -> int:
+        return max(0, self.effective_cap - self.active_count)
+
+    def set_blocker(
+        self,
+        kind: str,
+        value: Any,
+        *,
+        detail: str = "",
+        requester_role: str = "parent",
+    ) -> None:
+        """Record an explicit dispatch blocker and persist state immediately."""
+        self._require_parent_writer(requester_role=requester_role)
+        if kind in {"pending_approvals", "missing_grants"}:
+            items = [str(v) for v in (value if isinstance(value, (list, tuple, set)) else ([value] if value else []))]
+            self.blockers[kind] = sorted(set(items))
+        elif kind in {"spending_ceiling", "runtime_ceiling", "quota_exhausted"}:
+            self.blockers[kind] = bool(value)
+        else:
+            raise ValueError(f"Unsupported blocker kind: {kind!r}")
+        if detail:
+            self.blockers["details"][kind] = str(detail)
+        elif not self.blockers[kind]:
+            self.blockers["details"].pop(kind, None)
+        self._refresh_idle_reasons()
+        self.save()
+
+    def clear_blocker(self, kind: str, *, requester_role: str = "parent") -> None:
+        """Clear a previously recorded dispatch blocker."""
+        if kind in {"pending_approvals", "missing_grants"}:
+            self.set_blocker(kind, [], detail="", requester_role=requester_role)
+        elif kind in {"spending_ceiling", "runtime_ceiling", "quota_exhausted"}:
+            self.set_blocker(kind, False, detail="", requester_role=requester_role)
+        else:
+            raise ValueError(f"Unsupported blocker kind: {kind!r}")
+
+    def _global_stop_blocker(self) -> tuple[str | None, str]:
+        details = self.blockers.get("details") or {}
+        if self.blockers.get("spending_ceiling"):
+            return ("spending_ceiling", details.get("spending_ceiling") or "Spending ceiling reached")
+        if self.blockers.get("quota_exhausted"):
+            return ("quota_exhausted", details.get("quota_exhausted") or "Provider quota exhausted")
+        if self.blockers.get("runtime_ceiling"):
+            return ("runtime_ceiling", details.get("runtime_ceiling") or "AI runtime ceiling reached")
+        pending_approvals = self.blockers.get("pending_approvals") or []
+        if pending_approvals:
+            return (
+                "pending_approval",
+                details.get("pending_approvals") or f"Pending approval gate(s): {', '.join(pending_approvals)}",
+            )
+        return (None, "")
+
+    def _batch_missing_grants(self, batch: dict[str, Any]) -> list[str]:
+        missing = set(self.blockers.get("missing_grants") or [])
+        if not missing:
+            return []
+        needed: set[str] = set()
+        if batch.get("required_grant"):
+            needed.add(str(batch["required_grant"]))
+        for it in batch.get("items") or []:
+            if isinstance(it, dict) and it.get("required_grant"):
+                needed.add(str(it["required_grant"]))
+        return sorted(needed & missing)
+
+    def _waiting_batch_ids(self) -> list[str]:
+        return [
+            bid for bid in self.batch_order
+            if self.batches[bid].get("status") in {"pending", "retryable"}
+        ]
+
+    def _eligible_batch_ids(self) -> list[str]:
+        eligible: list[str] = []
+        for bid in self._waiting_batch_ids():
+            batch = self.batches[bid]
+            if self._batch_missing_grants(batch):
+                continue
+            eligible.append(bid)
+        return eligible
+
+    def _refresh_idle_reasons(self) -> None:
+        waiting = self._waiting_batch_ids()
+        if self.available_slots <= 0 and self.effective_cap > 0:
+            self.idle_reasons = []
+            return
+        if self.effective_cap == 0:
+            if waiting:
+                _, msg = self._manual_fallback_info()
+                self._record_idle_reason("zero_slot_manual_fallback", msg, eligible_batch_ids=waiting)
+            else:
+                self.idle_reasons = []
+            return
+        if not waiting:
+            self.idle_reasons = []
+            return
+        stop_reason, stop_detail = self._global_stop_blocker()
+        if stop_reason is not None:
+            self._record_idle_reason(stop_reason, stop_detail, eligible_batch_ids=waiting)
+            return
+        blocked_by_grant = [bid for bid in waiting if self._batch_missing_grants(self.batches[bid])]
+        if blocked_by_grant:
+            grants = sorted({g for bid in blocked_by_grant for g in self._batch_missing_grants(self.batches[bid])})
+            detail = (self.blockers.get("details") or {}).get("missing_grants") or f"Missing data grant(s): {', '.join(grants)}"
+            self._record_idle_reason("missing_grant", f"{detail} ({', '.join(grants)})", eligible_batch_ids=blocked_by_grant)
+            return
+        self.idle_reasons = []
+
+    def _pick_next_batch_id(self, eligible: list[str]) -> str:
+        starved = [
+            bid for bid in eligible
+            if self.batches[bid].get("skipped_count", 0) >= self.starvation_threshold
+            and self.starvation_threshold > 0
+        ]
+        if starved:
+            starved.sort(key=lambda bid: (self.batches[bid].get("enqueue_seq", 0), self.batch_order.index(bid)))
+            return starved[0]
+        return eligible[0]
+
+    def _record_idle_reason(self, reason: str, detail: str, *, eligible_batch_ids: list[str] | None = None) -> None:
+        entry = {
+            "reason": reason,
+            "detail": detail,
+            "slots_idle": self.available_slots,
+            "eligible_batch_ids": list(eligible_batch_ids or []),
+        }
+        self.idle_reasons = [entry]
+
+    def _manual_fallback_info(self) -> tuple[bool, str]:
+        if self.effective_cap == 0:
+            return (
+                True,
+                "Host supports 0 concurrent delegated workers; offer the guided manual workflow instead of spawning children.",
+            )
+        return (False, "")
+
+    def disclose_group_only(self, message: str | None = None, *, requester_role: str = "parent") -> str:
+        """Record mandatory disclosure before dispatching on a group_only host."""
+        self._require_parent_writer(requester_role=requester_role)
+        text = message or (
+            "Host reports completions only per whole group (group_only mode); "
+            "per-worker mid-group refill is unavailable. Dispatching small matched-duration "
+            f"groups up to the {self.effective_cap}-slot cap and refilling at the first group return."
+        )
+        self.group_only_disclosed = True
+        self.group_only_disclosure = text
+        self.save()
+        return text
+
+    def _batch_duration_estimate(self, batch: dict[str, Any]) -> float:
+        raw = batch.get("estimated_duration")
+        if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+            return float(raw)
+        return float(batch.get("units", 0.0))
+
+    def _select_matched_group(self, eligible: list[str], max_size: int) -> list[str]:
+        """Select up to max_size eligible batches with similar estimated durations."""
+        if not eligible or max_size <= 0:
+            return []
+        anchor_id = self._pick_next_batch_id(eligible)
+        anchor_dur = self._batch_duration_estimate(self.batches[anchor_id])
+        tolerance = max(3.0, anchor_dur * 0.5)
+        candidates = [bid for bid in eligible if bid != anchor_id]
+        matched = [
+            bid for bid in candidates
+            if abs(self._batch_duration_estimate(self.batches[bid]) - anchor_dur) <= tolerance
+        ]
+        matched.sort(
+            key=lambda bid: (
+                abs(self._batch_duration_estimate(self.batches[bid]) - anchor_dur),
+                self.batch_order.index(bid),
+            )
+        )
+        return [anchor_id] + matched[: max(0, max_size - 1)]
+
+    def _claim_specific_batch(
+        self,
+        chosen_id: str,
+        eligible: list[str],
+        *,
+        now: float | None = None,
+        idempotency_key: str | None = None,
+        group_id: str | None = None,
+    ) -> dict[str, Any]:
+        chosen_seq = int(self.batches[chosen_id].get("enqueue_seq", 0))
+        for other_id in eligible:
+            if other_id != chosen_id and int(self.batches[other_id].get("enqueue_seq", 0)) < chosen_seq:
+                self.batches[other_id]["skipped_count"] = self.batches[other_id].get("skipped_count", 0) + 1
+
+        batch = self.batches[chosen_id]
+        attempt_num = int(batch.get("attempt_count", 0)) + 1
+        attempt_id = f"{chosen_id}-a{attempt_num}"
+        key = idempotency_key or f"{self.run_id}:{attempt_id}:{uuid.uuid4().hex[:8]}"
+        if key in self.idempotency_keys:
+            raise DuplicateClaimError(f"Duplicate idempotency_key: {key!r}")
+
+        batch["status"] = "claimed"
+        batch["attempt_count"] = attempt_num
+        batch["skipped_count"] = 0
+        batch["active_attempt_id"] = attempt_id
+
+        attempt: dict[str, Any] = {
+            "attempt_id": attempt_id,
+            "batch_id": chosen_id,
+            "role": batch.get("role", "exam_reader"),
+            "status": "claimed",
+            "idempotency_key": key,
+            "group_id": group_id,
+            "units": batch.get("units", 0.0),
+            "original_units": batch.get("original_units", batch.get("units", 0.0)),
+            "claimed_at": now,
+            "started_at": now,
+            "finished_at": None,
+            "outcome": None,
+        }
+        self.attempts[attempt_id] = attempt
+        self.idempotency_keys.add(key)
+        self.peak_concurrency = max(self.peak_concurrency, self.active_count)
+        return attempt
+
+    def enqueue_replacement(
+        self,
+        batch: dict[str, Any],
+        *,
+        replaces_batch_id: str | None = None,
+        requester_role: str = "parent",
+    ) -> dict[str, Any]:
+        """Enqueue a limit-compliant replacement batch and retire any superseded batch."""
+        self._require_parent_writer(requester_role=requester_role)
+        rec = copy.deepcopy(batch)
+        bid = str(rec["batch_id"])
+        if bid in self.batches:
+            raise QueueStateError(f"Replacement batch_id already exists: {bid!r}")
+        units = float(rec.get("units", 0.0))
+        items = rec.get("items") or []
+        if items:
+            file_count = len({_item_file_key(it) for it in items if isinstance(it, dict)})
+        else:
+            file_count = int(rec.get("file_count", len(rec.get("files") or [])))
+        if units > MAX_BATCH_UNITS or file_count > MAX_BATCH_FILES:
+            _validate_exception(rec.get("indivisible_exception"), label=bid)
+        rec.setdefault("status", "pending")
+        rec.setdefault("role", "exam_reader")
+        rec.setdefault("skipped_count", 0)
+        rec.setdefault("attempt_count", 0)
+        rec.setdefault("enqueue_seq", len(self.batch_order))
+        rec.setdefault("original_units", units)
+        rec["file_count"] = file_count
+        if replaces_batch_id is not None:
+            rec["replaces_batch_id"] = str(replaces_batch_id)
+            if str(replaces_batch_id) in self.batches:
+                orig = self.batches[str(replaces_batch_id)]
+                orig["status"] = "exhausted"
+                sup = list(orig.get("superseded_by") or [])
+                if bid not in sup:
+                    sup.append(bid)
+                orig["superseded_by"] = sup
+                orig["active_attempt_id"] = None
+        self.batches[bid] = rec
+        self.batch_order.append(bid)
+        self._refresh_idle_reasons()
+        self.save()
+        return copy.deepcopy(rec)
+
+    def claim_next_eligible(
+        self,
+        *,
+        now: float | None = None,
+        requester_role: str = "parent",
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Atomically claim the next eligible batch if a global slot is open."""
+        self._require_parent_writer(requester_role=requester_role)
+        waiting = self._waiting_batch_ids()
+        if self.effective_cap == 0:
+            if waiting:
+                self._refresh_idle_reasons()
+                self.save()
+            return None
+        stop_reason, _ = self._global_stop_blocker()
+        if stop_reason is not None:
+            self._refresh_idle_reasons()
+            self.save()
+            return None
+        if self.available_slots <= 0:
+            return None
+        eligible = self._eligible_batch_ids()
+        if not eligible:
+            self._refresh_idle_reasons()
+            self.save()
+            return None
+
+        chosen_id = self._pick_next_batch_id(eligible)
+        attempt = self._claim_specific_batch(
+            chosen_id,
+            eligible,
+            now=now,
+            idempotency_key=idempotency_key,
+        )
+        self._refresh_idle_reasons()
+        self.save()
+        return {**copy.deepcopy(attempt), "batch": copy.deepcopy(self.batches[chosen_id])}
+
+    def _active_group_still_open(self) -> bool:
+        if not self._active_group_id:
+            return False
+        return any(
+            self.attempts.get(aid, {}).get("status") in ACTIVE_SLOT_STATES
+            for aid in self._active_group_attempts
+        )
+
+    def dispatch_available(
+        self,
+        spawn_fn: Callable[[dict[str, Any]], Any] | None = None,
+        *,
+        now: float | None = None,
+        requester_role: str = "parent",
+    ) -> list[dict[str, Any]]:
+        """Fill all currently free slots up to effective_cap."""
+        self._require_parent_writer(requester_role=requester_role)
+        self._refresh_idle_reasons()
+        if self.effective_cap == 0 or self._global_stop_blocker()[0] is not None:
+            self.save()
+            return []
+
+        if self.delivery_mode == "group_only":
+            if not self.group_only_disclosed:
+                raise QueueStateError(
+                    "group_only host limitation must be disclosed via disclose_group_only() before dispatch"
+                )
+            if self._active_group_still_open():
+                return []
+            eligible = self._eligible_batch_ids()
+            if not eligible or self.available_slots <= 0:
+                self.save()
+                return []
+            chosen_ids = self._select_matched_group(eligible, self.available_slots)
+            self._group_seq += 1
+            group_id = f"G{self._group_seq:03d}"
+            self._active_group_id = group_id
+            self._active_group_attempts = []
+            dispatched: list[dict[str, Any]] = []
+            remaining_eligible = list(eligible)
+            for bid in chosen_ids:
+                attempt = self._claim_specific_batch(bid, remaining_eligible, now=now, group_id=group_id)
+                remaining_eligible.remove(bid)
+                claim = {**copy.deepcopy(attempt), "batch": copy.deepcopy(self.batches[bid])}
+                if spawn_fn is not None:
+                    spawn_fn(claim)
+                self.attempts[attempt["attempt_id"]]["status"] = "active"
+                self.batches[bid]["status"] = "active"
+                self._active_group_attempts.append(attempt["attempt_id"])
+                claim["status"] = "active"
+                dispatched.append(claim)
+            self.group_history.append({
+                "group_id": group_id,
+                "dispatched_at": now,
+                "batch_ids": list(chosen_ids),
+                "attempt_ids": list(self._active_group_attempts),
+                "units": [self.batches[bid]["units"] for bid in chosen_ids],
+            })
+            self._refresh_idle_reasons()
+            self.save()
+            return dispatched
+
+        dispatched = []
+        while self.available_slots > 0:
+            claim = self.claim_next_eligible(now=now, requester_role=requester_role)
+            if claim is None:
+                break
+            if spawn_fn is not None:
+                spawn_fn(claim)
+            self.attempts[claim["attempt_id"]]["status"] = "active"
+            self.batches[claim["batch_id"]]["status"] = "active"
+            self._refresh_idle_reasons()
+            self.save()
+            claim["status"] = "active"
+            dispatched.append(claim)
+        self._refresh_idle_reasons()
+        self.save()
+        return dispatched
+
+    def on_terminal_event(
+        self,
+        event_or_attempt_id: Any,
+        *,
+        outcome: str | None = None,
+        result: dict[str, Any] | None = None,
+        coverage: Any = None,
+        event_id: str | int | None = None,
+        now: float | None = None,
+        spawn_fn: Callable[[dict[str, Any]], Any] | None = None,
+        validate_fn: Callable[[dict[str, Any]], bool] | None = None,
+        replayed: bool = False,
+        requester_role: str = "parent",
+    ) -> dict[str, Any]:
+        """Validate return, record coverage, release slot, and immediately refill."""
+        self._require_parent_writer(requester_role=requester_role)
+        ev = _parse_event(
+            event_or_attempt_id,
+            outcome=outcome,
+            result=result,
+            coverage=coverage,
+            event_id=event_id,
+            replayed=replayed,
+        )
+        attempt_id = ev["attempt_id"]
+        ev_outcome = str(ev["outcome"] or "")
+        if not attempt_id or attempt_id not in self.attempts:
+            return {"status": "ignored_unknown", "attempt_id": attempt_id, "released": False, "dispatched": []}
+
+        dedup_key = f"{attempt_id}:{ev_outcome}:{ev['event_id'] or ''}"
+        attempt = self.attempts[attempt_id]
+        if ev["replayed"] or attempt.get("outcome") is not None or dedup_key in self.processed_event_keys:
+            return {"status": "ignored_duplicate", "attempt_id": attempt_id, "released": False, "dispatched": []}
+
+        if ev_outcome not in TERMINAL_OUTCOMES:
+            raise ValueError(f"Unsupported terminal outcome: {ev_outcome!r}")
+
+        if validate_fn is not None and not validate_fn(ev):
+            ev_outcome = "failed"
+
+        batch_id = attempt["batch_id"]
+        batch = self.batches[batch_id]
+        attempt["outcome"] = ev_outcome
+        attempt["status"] = ev_outcome
+        attempt["finished_at"] = now
+        if attempt.get("started_at") is not None and now is not None:
+            attempt["measured_elapsed"] = round(float(now) - float(attempt["started_at"]), 6)
+
+        self.processed_event_keys.add(dedup_key)
+
+        if ev_outcome == "completed":
+            if attempt.get("user_abandoned"):
+                attempt["late_archived"] = True
+            else:
+                batch["status"] = "accepted"
+                batch["coverage"] = ev["coverage"] if ev["coverage"] is not None else ev["result"]
+                batch["measured_elapsed"] = attempt.get("measured_elapsed")
+                self.reconciliation_queue.append({
+                    "attempt_id": attempt_id,
+                    "batch_id": batch_id,
+                    "status": "pending",
+                    "enqueued_at": now,
+                })
+        elif not attempt.get("user_abandoned"):
+            batch["status"] = "retryable"
+        batch["active_attempt_id"] = None
+        if self._active_group_id and not self._active_group_still_open():
+            self._active_group_id = None
+            self._active_group_attempts = []
+        self._refresh_idle_reasons()
+        self.save()
+
+        dispatched = self.dispatch_available(spawn_fn=spawn_fn, now=now, requester_role=requester_role) if spawn_fn is not None else []
+        return {
+            "status": "processed",
+            "attempt_id": attempt_id,
+            "batch_id": batch_id,
+            "outcome": ev_outcome,
+            "released": True,
+            "reconciliation_enqueued": ev_outcome == "completed",
+            "dispatched": dispatched,
+            "active_count": self.active_count,
+            "idle_reasons": copy.deepcopy(self.idle_reasons),
+        }
+
+    def on_terminal_events(
+        self,
+        events: list[Any],
+        *,
+        now: float | None = None,
+        spawn_fn: Callable[[dict[str, Any]], Any] | None = None,
+        validate_fn: Callable[[dict[str, Any]], bool] | None = None,
+        requester_role: str = "parent",
+    ) -> dict[str, Any]:
+        """Process simultaneous terminal events once each, then refill all freed slots."""
+        self._require_parent_writer(requester_role=requester_role)
+        receipts: list[dict[str, Any]] = []
+        released_count = 0
+        for ev in events:
+            rec = self.on_terminal_event(
+                ev,
+                now=now,
+                spawn_fn=None,
+                validate_fn=validate_fn,
+                requester_role=requester_role,
+            )
+            receipts.append(rec)
+            if rec.get("released"):
+                released_count += 1
+        dispatched = (
+            self.dispatch_available(spawn_fn=spawn_fn, now=now, requester_role=requester_role)
+            if spawn_fn is not None
+            else []
+        )
+        return {
+            "receipts": receipts,
+            "released_count": released_count,
+            "dispatched": dispatched,
+            "active_count": self.active_count,
+            "idle_reasons": copy.deepcopy(self.idle_reasons),
+        }
+
+    def mark_launched(
+        self,
+        attempt_id: str,
+        *,
+        host_task_id: str | None = None,
+        now: float | None = None,
+        requester_role: str = "parent",
+    ) -> dict[str, Any]:
+        """Transition a claimed attempt to active once host launch is confirmed."""
+        self._require_parent_writer(requester_role=requester_role)
+        if attempt_id not in self.attempts:
+            raise KeyError(f"Unknown attempt_id: {attempt_id!r}")
+        attempt = self.attempts[attempt_id]
+        attempt["status"] = "active"
+        if host_task_id is not None:
+            attempt["host_task_id"] = host_task_id
+        if now is not None:
+            attempt["launched_at"] = now
+        self.batches[attempt["batch_id"]]["status"] = "active"
+        self.save()
+        return copy.deepcopy(attempt)
+
+    def reconcile_unlaunched_claim(
+        self,
+        attempt_id: str,
+        *,
+        host_known_attempt_ids: set[str] | frozenset[str],
+        now: float | None = None,
+        requester_role: str = "parent",
+    ) -> dict[str, Any]:
+        """Reconcile a claim interrupted by a crash between claim and host launch."""
+        self._require_parent_writer(requester_role=requester_role)
+        if attempt_id not in self.attempts:
+            raise KeyError(f"Unknown attempt_id: {attempt_id!r}")
+        attempt = self.attempts[attempt_id]
+        batch = self.batches[attempt["batch_id"]]
+        if attempt.get("status") != "claimed":
+            return {"action": "noop", "attempt_id": attempt_id, "status": attempt.get("status")}
+        if attempt_id in host_known_attempt_ids:
+            attempt["status"] = "active"
+            batch["status"] = "active"
+            self.save()
+            return {"action": "promoted_active", "attempt_id": attempt_id}
+        attempt["status"] = "cancelled"
+        attempt["outcome"] = "cancelled"
+        attempt["finished_at"] = now
+        attempt["reconcile_note"] = "crash_before_launch"
+        batch["status"] = "pending"
+        batch["active_attempt_id"] = None
+        # Keep idempotency_key spent so it can never be reused.
+        self.save()
+        return {"action": "released_unlaunched", "attempt_id": attempt_id, "batch_id": batch["batch_id"]}
+
+    def mark_timed_out_unconfirmed(
+        self,
+        attempt_id: str,
+        *,
+        quarantined_spans: list[Any] | None = None,
+        now: float | None = None,
+        requester_role: str = "parent",
+    ) -> dict[str, Any]:
+        """Quarantine an expired attempt while keeping its slot reservation intact."""
+        self._require_parent_writer(requester_role=requester_role)
+        if attempt_id not in self.attempts:
+            raise KeyError(f"Unknown attempt_id: {attempt_id!r}")
+        attempt = self.attempts[attempt_id]
+        if attempt.get("outcome") is not None:
+            raise QueueStateError(f"Attempt {attempt_id!r} already has terminal outcome {attempt['outcome']!r}")
+        attempt["status"] = "timed_out_unconfirmed"
+        attempt["outcome"] = None
+        attempt["timed_out_at"] = now
+        attempt["quarantined_spans"] = copy.deepcopy(quarantined_spans or [])
+        batch = self.batches[attempt["batch_id"]]
+        batch["status"] = "blocked"
+        batch["quarantined_spans"] = copy.deepcopy(quarantined_spans or [])
+        self._refresh_idle_reasons()
+        self.save()
+        return copy.deepcopy(attempt)
+
+    def mark_unconfirmed_abandoned(
+        self,
+        attempt_id: str,
+        *,
+        gaps: list[Any] | None = None,
+        now: float | None = None,
+        requester_role: str = "parent",
+    ) -> dict[str, Any]:
+        """Mark a timed_out_unconfirmed attempt user-abandoned with gaps while holding its slot."""
+        self._require_parent_writer(requester_role=requester_role)
+        if attempt_id not in self.attempts:
+            raise KeyError(f"Unknown attempt_id: {attempt_id!r}")
+        attempt = self.attempts[attempt_id]
+        if attempt.get("status") != "timed_out_unconfirmed":
+            raise QueueStateError(
+                f"Only timed_out_unconfirmed attempts can be abandoned (got {attempt.get('status')!r})"
+            )
+        attempt["user_abandoned"] = True
+        attempt["abandoned_at"] = now
+        recorded_gaps = copy.deepcopy(gaps if gaps is not None else (attempt.get("quarantined_spans") or []))
+        batch = self.batches[attempt["batch_id"]]
+        batch["status"] = "exhausted"
+        batch["gaps"] = recorded_gaps
+        batch["active_attempt_id"] = None
+        self._refresh_idle_reasons()
+        self.save()
+        return copy.deepcopy(attempt)
+
+    def release_unconfirmed_attempt(
+        self,
+        attempt_id: str,
+        *,
+        outcome: str = "timed_out",
+        now: float | None = None,
+        requester_role: str = "parent",
+    ) -> dict[str, Any]:
+        """Release a quarantined slot ONLY after confirmed host termination."""
+        self._require_parent_writer(requester_role=requester_role)
+        if attempt_id not in self.attempts:
+            raise KeyError(f"Unknown attempt_id: {attempt_id!r}")
+        if outcome not in TERMINAL_OUTCOMES:
+            raise ValueError(f"Unsupported terminal outcome: {outcome!r}")
+        attempt = self.attempts[attempt_id]
+        attempt["status"] = outcome
+        attempt["outcome"] = outcome
+        attempt["finished_at"] = now
+        batch = self.batches[attempt["batch_id"]]
+        if not attempt.get("user_abandoned") and batch.get("status") == "blocked":
+            batch["status"] = "retryable"
+            batch["active_attempt_id"] = None
+        self._refresh_idle_reasons()
+        self.save()
+        return copy.deepcopy(attempt)
+
+    def is_complete(self) -> bool:
+        for att in self.active_attempts():
+            if att.get("status") == "timed_out_unconfirmed" and att.get("user_abandoned") is True:
+                continue
+            return False
+        return all(
+            self.batches[bid].get("status") in _DONE_BATCH_STATES
+            for bid in self.batch_order
+        )
+
+    def report(self) -> dict[str, Any]:
+        counts: dict[str, int] = {}
+        for b in self.batches.values():
+            st = str(b.get("status"))
+            counts[st] = counts.get(st, 0) + 1
+        manual_required, manual_msg = self._manual_fallback_info()
+        stop_reason, stop_detail = self._global_stop_blocker()
+        pending_ids = self._waiting_batch_ids()
+        return {
+            "run_id": self.run_id,
+            "execution_mode": self._execution_mode(),
+            "effective_cap": self.effective_cap,
+            "peak_concurrency": self.peak_concurrency,
+            "total_batches": len(self.batches),
+            "accepted_batches": counts.get("accepted", 0),
+            "pending_batch_ids": pending_ids,
+            "status_counts": counts,
+            "active_count": self.active_count,
+            "pending_reconciliation": len([r for r in self.reconciliation_queue if r.get("status") == "pending"]),
+            "idle_reasons": copy.deepcopy(self.idle_reasons),
+            "stop_reason": stop_reason,
+            "stop_detail": stop_detail,
+            "manual_fallback_required": manual_required,
+            "manual_fallback_message": manual_msg,
+            "per_worker_refill_claimed": self.delivery_mode == "event_driven" and self.effective_cap > 0,
+            "group_only_disclosed": self.group_only_disclosed,
+            "group_only_disclosure": self.group_only_disclosure,
+            "group_history": copy.deepcopy(self.group_history),
+            "complete": self.is_complete(),
+        }
+
+
+_SCRIPT_EXTS: frozenset[str] = frozenset({
+    ".py", ".sh", ".ps1", ".js", ".mjs", ".ts", ".bat", ".cmd",
+})
+_ORCH_NAME_RE = re.compile(
+    r"(?:orchestrat|dispatch|batch_runner|run_batches|run_queue|run_exams|exam_runner|queue_helper|worker_pool|spawn_workers)",
+    re.IGNORECASE,
+)
+_ORCH_CONTENT_RE = re.compile(
+    r"(?:delegate_task|queue_manager|DispatchQueue|spawn_worker|\.exam-prep/queue|\.exam-prep/exams/batches)",
+)
+_SKIP_SCAN_DIRS: frozenset[str] = frozenset({".git", "__pycache__", "node_modules", ".venv", "venv"})
+
+
+def _load_inventory_source_locators(root: Path) -> set[str]:
+    inv_path = root / subject_state.STATE_DIR_NAME / "inventory.json"
+    if not inv_path.is_file():
+        return set()
+    try:
+        data = json.loads(inv_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+        return set()
+    files = data.get("files") if isinstance(data, dict) else None
+    if not isinstance(files, dict):
+        return set()
+    return {subject_state.normalize_rel_posix(k) for k in files if isinstance(k, str)}
+
+
+def check_run_integrity(
+    batches: list[dict[str, Any]],
+    *,
+    root: str | Path | None = None,
+    source_locators: set[str] | list[str] | tuple[str, ...] | None = None,
+    raise_on_error: bool = False,
+) -> dict[str, Any]:
+    """Reject undocumented over-limit batches and generated orchestration scripts."""
+    violations: list[dict[str, Any]] = []
+
+    for batch in batches:
+        bid = str(batch.get("batch_id") or "unknown")
+        units = float(batch.get("units", 0.0))
+        items = batch.get("items") or []
+        if items:
+            file_count = len({_item_file_key(it) for it in items if isinstance(it, dict)})
+        else:
+            file_count = int(batch.get("file_count", len(batch.get("files") or [])))
+        if units > MAX_BATCH_UNITS or file_count > MAX_BATCH_FILES:
+            exc = batch.get("indivisible_exception")
+            try:
+                _validate_exception(exc, label=bid)
+            except BatchLimitError as err:
+                violations.append({
+                    "kind": "over_limit_batch",
+                    "batch_id": bid,
+                    "units": units,
+                    "file_count": file_count,
+                    "detail": str(err),
+                })
+
+    if root is not None:
+        canonical = subject_state.resolve_subject_root(root)
+        allowed_sources = _load_inventory_source_locators(canonical)
+        if source_locators is not None:
+            for loc in source_locators:
+                allowed_sources.add(subject_state.normalize_rel_posix(loc))
+
+        # 1. Any script created inside .exam-prep/ is flagged as generated orchestration code.
+        state_dir = canonical / subject_state.STATE_DIR_NAME
+        if state_dir.is_dir():
+            for dirpath, dirnames, filenames in os.walk(state_dir):
+                dirnames[:] = sorted(d for d in dirnames if d not in _SKIP_SCAN_DIRS)
+                for name in sorted(filenames):
+                    p = Path(dirpath) / name
+                    if p.suffix.lower() in _SCRIPT_EXTS:
+                        rel = p.relative_to(canonical).as_posix()
+                        violations.append({
+                            "kind": "generated_orchestration_script",
+                            "path": rel,
+                            "detail": "Script found inside internal .exam-prep/ state directory",
+                        })
+
+        # 2. Outside .exam-prep/, allow student-provided inventory code; flag unregistered orchestration scripts.
+        if canonical.is_dir():
+            for dirpath, dirnames, filenames in os.walk(canonical):
+                dirnames[:] = sorted(
+                    d for d in dirnames
+                    if d not in _SKIP_SCAN_DIRS and d != subject_state.STATE_DIR_NAME
+                )
+                for name in sorted(filenames):
+                    p = Path(dirpath) / name
+                    if p.suffix.lower() not in _SCRIPT_EXTS:
+                        continue
+                    rel = p.relative_to(canonical).as_posix()
+                    if rel in allowed_sources:
+                        continue
+                    flagged_reason = ""
+                    if _ORCH_NAME_RE.search(name):
+                        flagged_reason = f"Unregistered script matches orchestration naming: {name}"
+                    else:
+                        try:
+                            text = p.read_text(encoding="utf-8", errors="ignore")
+                        except OSError:
+                            text = ""
+                        if _ORCH_CONTENT_RE.search(text):
+                            flagged_reason = f"Unregistered script references orchestration helpers: {rel}"
+                    if flagged_reason:
+                        violations.append({
+                            "kind": "generated_orchestration_script",
+                            "path": rel,
+                            "detail": flagged_reason,
+                        })
+
+    result = {"ok": len(violations) == 0, "violations": violations}
+    if raise_on_error and violations:
+        summary = "; ".join(v["detail"] for v in violations)
+        raise QueueStateError(f"Run-integrity check failed: {summary}")
+    return result
+
+
+def _configure_stdio() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
+
+
+def _load_json_file(path_str: str) -> Any:
+    return json.loads(Path(path_str).read_text(encoding="utf-8"))
+
+
+def _emit(payload: dict[str, Any], *, as_json: bool) -> None:
+    if as_json:
+        print(json.dumps(payload, ensure_ascii=False))
+    else:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+
+
+def main(argv: list[str] | None = None) -> int:
+    _configure_stdio()
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="op", required=True)
+
+    p_est = sub.add_parser("estimate", help="Estimate workload units for item(s) in a JSON file.")
+    p_est.add_argument("--input", required=True, help="JSON file containing an item dict or list of items.")
+    p_est.add_argument("--json", action="store_true", dest="as_json")
+
+    p_plan = sub.add_parser("plan", help="Plan bounded batches and persist .exam-prep/queue.json.")
+    p_plan.add_argument("--root", default=None, help="Explicit subject root directory.")
+    p_plan.add_argument("--input", required=True, help="JSON file containing a list of source items.")
+    p_plan.add_argument("--groupings", default=None, help="Optional JSON file with explicit groupings.")
+    p_plan.add_argument("--exceptions", default=None, help="Optional JSON file with indivisible exceptions.")
+    p_plan.add_argument("--student-limit", type=int, default=MAX_GLOBAL_SLOTS)
+    p_plan.add_argument("--host-capacity", type=int, default=MAX_GLOBAL_SLOTS)
+    p_plan.add_argument("--resource-limit", type=int, default=None)
+    p_plan.add_argument("--delivery-mode", choices=["event_driven", "group_only"], default="event_driven")
+    p_plan.add_argument("--json", action="store_true", dest="as_json")
+
+    p_status = sub.add_parser("status", help="Show persisted queue status.")
+    p_status.add_argument("--root", default=None, help="Explicit subject root directory.")
+    p_status.add_argument("--json", action="store_true", dest="as_json")
+
+    p_chk = sub.add_parser("check-integrity", help="Check batch limits and orchestration script hygiene.")
+    p_chk.add_argument("--root", default=None, help="Explicit subject root directory.")
+    p_chk.add_argument("--json", action="store_true", dest="as_json")
+
+    args = parser.parse_args(argv)
+    try:
+        if args.op == "estimate":
+            raw = _load_json_file(args.input)
+            seen: set[str] = set()
+            if isinstance(raw, dict):
+                payload = {"ok": True, "units": estimate_units(raw, seen_context_ids=seen)}
+            elif isinstance(raw, list):
+                per_item = [
+                    {"id": it.get("id"), "units": estimate_units(it, seen_context_ids=seen)}
+                    for it in raw
+                ]
+                payload = {
+                    "ok": True,
+                    "items": per_item,
+                    "total_units": round(sum(float(x["units"]) for x in per_item), 6),
+                }
+            else:
+                raise ValueError("Input JSON must be an object or list")
+            _emit(payload, as_json=args.as_json)
+            return 0
+
+        root = subject_state.resolve_subject_root(args.root)
+        if args.op == "plan":
+            items = _load_json_file(args.input)
+            if not isinstance(items, list):
+                raise ValueError("plan --input must be a JSON list of items")
+            groupings = _load_json_file(args.groupings) if args.groupings else None
+            exceptions = _load_json_file(args.exceptions) if args.exceptions else None
+            batches = plan_batches(items, groupings=groupings, exceptions=exceptions)
+            queue = DispatchQueue(
+                root,
+                batches=batches,
+                student_limit=args.student_limit,
+                host_capacity=args.host_capacity,
+                resource_limit=args.resource_limit,
+                delivery_mode=args.delivery_mode,
+            )
+            payload = {
+                "ok": True,
+                "root": root.as_posix(),
+                "batch_count": len(batches),
+                "total_units": round(sum(float(b["units"]) for b in batches), 6),
+                "effective_cap": queue.effective_cap,
+                "execution_mode": queue.report()["execution_mode"],
+                "batches": batches,
+            }
+            _emit(payload, as_json=args.as_json)
+            return 0
+
+        if args.op == "status":
+            queue = DispatchQueue.load(root)
+            _emit({"ok": True, "root": root.as_posix(), **queue.report()}, as_json=args.as_json)
+            return 0
+
+        if args.op == "check-integrity":
+            queue = DispatchQueue.load(root)
+            res = check_run_integrity(list(queue.batches.values()), root=root)
+            _emit({"root": root.as_posix(), **res}, as_json=args.as_json)
+            return 0 if res["ok"] else 2
+    except (
+        subject_state.UnsafeRootError,
+        subject_state.WriterOwnershipError,
+        BatchLimitError,
+        QueueStateError,
+        FileNotFoundError,
+        ValueError,
+    ) as exc:
+        _emit({"ok": False, "error": str(exc)}, as_json=args.as_json)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

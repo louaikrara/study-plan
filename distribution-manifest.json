@@ -1,0 +1,222 @@
+{
+  "schema_version": 1,
+  "version": "1.2.0",
+  "repository": "https://github.com/louaikrara/study-plan",
+  "release": {
+    "local_zip": {
+      "name_template": "study-plan-v{version}.zip",
+      "root_prefix": "study-plan"
+    },
+    "web_zip": {
+      "name_template": "study-plan-web-skill-v{version}.zip",
+      "root_prefix": "study-plan"
+    },
+    "checksums": "SHA256SUMS.txt"
+  },
+  "files": {
+    "SKILL.md": {
+      "disposition": "skill_core",
+      "local": true,
+      "web": false,
+      "release": true
+    },
+    "VERSION": {
+      "disposition": "skill_core",
+      "local": true,
+      "web": false,
+      "release": true
+    },
+    "LICENSE": {
+      "disposition": "legal",
+      "local": true,
+      "web": true,
+      "release": true,
+      "web_archive_path": "study-plan/LICENSE.txt"
+    },
+    "NOTICE": {
+      "disposition": "legal",
+      "local": true,
+      "web": true,
+      "release": true,
+      "web_archive_path": "study-plan/NOTICE.txt"
+    },
+    "agents/openai.yaml": {
+      "disposition": "skill_metadata",
+      "local": true,
+      "web": false,
+      "release": true
+    },
+    "assets/STUDY_PLAN_GEMINI.md": {
+      "disposition": "standalone_web_asset",
+      "local": true,
+      "web": false,
+      "release": true,
+      "standalone_artifact": "STUDY_PLAN_GEMINI.md"
+    },
+    "assets/STUDY_PLAN_BASIC_CHAT.md": {
+      "disposition": "standalone_web_asset",
+      "local": true,
+      "web": false,
+      "release": true,
+      "standalone_artifact": "STUDY_PLAN_BASIC_CHAT.md"
+    },
+    "assets/web-skill/SKILL.md": {
+      "disposition": "web_skill_asset",
+      "local": true,
+      "web": true,
+      "release": true,
+      "web_archive_path": "study-plan/SKILL.md"
+    },
+    "references/delegation.md": {
+      "disposition": "reference",
+      "local": true,
+      "web": false,
+      "release": true
+    },
+    "references/intake.md": {
+      "disposition": "reference",
+      "local": true,
+      "web": false,
+      "release": true
+    },
+    "references/outputs.md": {
+      "disposition": "reference",
+      "local": true,
+      "web": false,
+      "release": true
+    },
+    "references/planning.md": {
+      "disposition": "reference",
+      "local": true,
+      "web": false,
+      "release": true
+    },
+    "scripts/checklist.py": {
+      "disposition": "runtime_helper",
+      "local": true,
+      "web": false,
+      "release": true
+    },
+    "scripts/checkpoints.py": {
+      "disposition": "runtime_helper",
+      "local": true,
+      "web": false,
+      "release": true
+    },
+    "scripts/curriculum.py": {
+      "disposition": "runtime_helper",
+      "local": true,
+      "web": false,
+      "release": true
+    },
+    "scripts/evidence.py": {
+      "disposition": "runtime_helper",
+      "local": true,
+      "web": false,
+      "release": true
+    },
+    "scripts/intake.py": {
+      "disposition": "runtime_helper",
+      "local": true,
+      "web": false,
+      "release": true
+    },
+    "scripts/inventory.py": {
+      "disposition": "runtime_helper",
+      "local": true,
+      "web": false,
+      "release": true
+    },
+    "scripts/markdown_lint.py": {
+      "disposition": "runtime_helper",
+      "local": true,
+      "web": false,
+      "release": true
+    },
+    "scripts/mock_isolation.py": {
+      "disposition": "runtime_helper",
+      "local": true,
+      "web": false,
+      "release": true
+    },
+    "scripts/progress.py": {
+      "disposition": "runtime_helper",
+      "local": true,
+      "web": false,
+      "release": true
+    },
+    "scripts/queue_manager.py": {
+      "disposition": "runtime_helper",
+      "local": true,
+      "web": false,
+      "release": true
+    },
+    "scripts/review_flow.py": {
+      "disposition": "runtime_helper",
+      "local": true,
+      "web": false,
+      "release": true
+    },
+    "scripts/schedule.py": {
+      "disposition": "runtime_helper",
+      "local": true,
+      "web": false,
+      "release": true
+    },
+    "scripts/subject_state.py": {
+      "disposition": "runtime_helper",
+      "local": true,
+      "web": false,
+      "release": true
+    },
+    "scripts/synthesis.py": {
+      "disposition": "runtime_helper",
+      "local": true,
+      "web": false,
+      "release": true
+    },
+    "scripts/timer.py": {
+      "disposition": "runtime_helper",
+      "local": true,
+      "web": false,
+      "release": true
+    },
+    "scripts/updates.py": {
+      "disposition": "runtime_helper",
+      "local": true,
+      "web": false,
+      "release": true
+    }
+  },
+  "non_packaged": {
+    "exact": {
+      "README.md": "documentation",
+      "CHANGELOG.md": "changelog",
+      "CONTRIBUTING.md": "documentation",
+      "install.sh": "installer",
+      "install.ps1": "installer",
+      "distribution-manifest.json": "distribution_manifest",
+      ".gitignore": "repo_config"
+    },
+    "prefixes": {
+      "docs/": "documentation",
+      "examples/": "example",
+      "tests/": "development_test",
+      "tools/": "release_tooling",
+      ".github/": "ci_config"
+    }
+  },
+  "url_audit": {
+    "exempt_paths": [
+      "CHANGELOG.md"
+    ],
+    "exempt_prefixes": [
+      "tests/fixtures/"
+    ],
+    "allow_main_branch_markers": [
+      "--ref main",
+      "-Ref main",
+      "track latest main"
+    ]
+  }
+}
