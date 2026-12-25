@@ -490,6 +490,12 @@ def disable_solutions(root: str | Path, *, owner_role: str = "parent") -> dict[s
         if stripped:
             subject_state.atomic_write_json(tasks_path, doc)
         result["stripped_answer_refs"] = stripped
+    profile_path = canonical / subject_state.STATE_DIR_NAME / "student-profile.json"
+    profile = _read_json(profile_path)
+    if isinstance(profile, dict) and profile.get("answer_visibility") != "none":
+        profile["answer_visibility"] = "none"
+        subject_state.atomic_write_json(profile_path, profile)
+        result["profile_updated"] = True
     plan = classify_update(["disable_solutions"])
     result["classification"] = plan["classification"]
     result["reasons"] = plan["reasons"]
@@ -937,6 +943,11 @@ def build_run_report(
     cache_reuse: dict[str, Any] | None = None,
     role_models: list[dict[str, Any]] | None = None,
     provider_usage: list[dict[str, Any]] | None = None,
+    stage_durations: dict[str, Any] | None = None,
+    solution_audits: list[Any] | None = None,
+    review_decisions: list[Any] | None = None,
+    validation_status: str | dict[str, Any] | None = None,
+    execution_constraints: list[Any] | dict[str, Any] | None = None,
     root: str | Path | None = None,
 ) -> dict[str, Any]:
     """Build an honest run report: wall vs summed worker time, provider counters only (D16)."""
@@ -980,6 +991,51 @@ def build_run_report(
             "effective_model_status": "reported" if effective.get("model_id") else "unavailable",
         })
 
+    clean_stage_durations: dict[str, Any] | None = None
+    if isinstance(stage_durations, dict):
+        clean_stage_durations = {
+            str(k): (
+                _clean_number(float(v))
+                if isinstance(v, (int, float)) and not isinstance(v, bool)
+                else _scrub_value(v)
+            )
+            for k, v in stage_durations.items()
+        }
+    clean_solution_audits = (
+        _scrub_value(list(solution_audits))
+        if isinstance(solution_audits, (list, tuple))
+        else []
+    )
+    clean_review_decisions = (
+        _scrub_value(list(review_decisions))
+        if isinstance(review_decisions, (list, tuple))
+        else []
+    )
+    clean_validation_status = (
+        _scrub_value(validation_status)
+        if isinstance(validation_status, (dict, str))
+        else None
+    )
+    if isinstance(execution_constraints, dict):
+        clean_constraints: list[Any] | dict[str, Any] = _scrub_value(execution_constraints)
+    elif isinstance(execution_constraints, (list, tuple)):
+        clean_constraints = _scrub_value(list(execution_constraints))
+    else:
+        clean_constraints = []
+
+    if isinstance(clean_validation_status, dict):
+        validation_label = str(
+            clean_validation_status.get("overall")
+            or clean_validation_status.get("status")
+            or "recorded"
+        )
+    elif isinstance(clean_validation_status, str) and clean_validation_status.strip():
+        validation_label = clean_validation_status.strip()
+    else:
+        validation_label = "unavailable"
+    constraints_count = len(clean_constraints) if isinstance(clean_constraints, (list, dict)) else 0
+    constraints_label = f"{constraints_count} recorded" if constraints_count else "none reported"
+
     def _fmt(value: Any, suffix: str = "s") -> str:
         return f"{value}{suffix}" if isinstance(value, (int, float)) else "unavailable"
 
@@ -994,6 +1050,8 @@ def build_run_report(
         f"- Peak concurrency: {peak_concurrency if peak_concurrency is not None else 'unavailable'}",
         f"- Retries: {retries}",
         f"- Skipped duplicates: {skipped_duplicates}",
+        f"- Validation status: {validation_label}",
+        f"- Execution constraints: {constraints_label}",
         f"- Input tokens: {usage['input_tokens']['value'] if usage['input_tokens']['value'] is not None else 'unavailable'} ({usage['input_tokens']['unit']})",
         f"- Output tokens: {usage['output_tokens']['value'] if usage['output_tokens']['value'] is not None else 'unavailable'} ({usage['output_tokens']['unit']})",
         f"- Cached tokens: {usage['cached_tokens']['value'] if usage['cached_tokens']['value'] is not None else 'unavailable'} ({usage['cached_tokens']['unit']})",
@@ -1016,6 +1074,11 @@ def build_run_report(
         "skipped_duplicates": skipped_duplicates,
         "gaps": _handoff_list(gaps),
         "cache_reuse": _scrub_value(cache_reuse) if isinstance(cache_reuse, dict) else cache_reuse,
+        "stage_durations": clean_stage_durations,
+        "solution_audits": clean_solution_audits,
+        "review_decisions": clean_review_decisions,
+        "validation_status": clean_validation_status,
+        "execution_constraints": clean_constraints,
         "attempts": copy.deepcopy(attempts or []),
         "roles": roles,
         "usage": usage,

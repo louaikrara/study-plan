@@ -10,7 +10,7 @@ import textwrap
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote, unquote
+from urllib.parse import unquote
 
 try:
     from scripts import markdown_lint, mock_isolation, progress, schedule, subject_state
@@ -21,7 +21,7 @@ except ImportError:
     import schedule
     import subject_state
 
-BASE = Path(".exam-prep")
+BASE = Path(subject_state.STATE_DIR_NAME)
 PLAN = Path("STUDY_PLAN.md")
 MD = Path("STUDY_CHECKLIST.md")
 TXT = Path("STUDY_CHECKLIST_MOBILE.txt")
@@ -46,7 +46,7 @@ def configure_stdio() -> None:
 def _paths(root: Path | None = None) -> tuple[Path, Path, Path, Path]:
     if root is None:
         return BASE, PLAN, MD, TXT
-    return root / ".exam-prep", root / "STUDY_PLAN.md", root / "STUDY_CHECKLIST.md", root / "STUDY_CHECKLIST_MOBILE.txt"
+    return root / subject_state.STATE_DIR_NAME, root / "STUDY_PLAN.md", root / "STUDY_CHECKLIST.md", root / "STUDY_CHECKLIST_MOBILE.txt"
 
 
 def read(name: str, *, base: Path | None = None) -> Any:
@@ -83,7 +83,7 @@ def require(ok: Any, msg: str) -> None:
 
 
 def link(path: str) -> str:
-    return quote(path, safe="/-._~")
+    return markdown_lint.encode_md_link_target(path)
 
 
 def check_md(body: str, *, root: Path | None = None) -> None:
@@ -1064,10 +1064,10 @@ def _make_v12(
         mock_isolation.validate_solution_config(
             sol_depth or "balanced",
             ans_vis or "hints",
-            model_setup=profile.get("model_setup"),
+            model_setup=profile.get("model_setup") or profile.get("preset"),
             raise_on_error=True,
         )
-    if ans_vis is not None and str(ans_vis).strip().casefold() == "none":
+    if ans_vis is not None and mock_isolation.normalize_answer_visibility(ans_vis) == "none":
         require(
             not (subject_root / "STUDY_SOLUTIONS.md").is_file(),
             "STUDY_SOLUTIONS.md must be omitted or retired when answer_visibility is 'none'",
@@ -1329,7 +1329,10 @@ def make(
             kind in {"learn", "practice", "review", "mock", "correction", "diagnostic", "retry"},
             f"{i} invalid kind",
         )
-        require(kind != "diagnostic" or profile.get("diagnostic") is True, f"{i} diagnostic not authorized")
+        require(
+            kind != "diagnostic" or schedule.is_diagnostic_authorized(profile.get("diagnostic")),
+            f"{i} diagnostic not authorized",
+        )
         require(type(n) is int and n > 0, f"{i} invalid duration")
         require(t["topics"] and set(t["topics"]) <= allowed, f"{i} topic outside scope")
         require(set(t["needs"]) <= seen, f"{i} missing or late prerequisite")

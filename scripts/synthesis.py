@@ -1493,7 +1493,7 @@ def build_instructor_grading_notes(
                     "locator": ans.get("locator") or q.get("source_locator"),
                     "held": is_held,
                 })
-            elif status in {"math_error", "logic_error"}:
+            elif status in {"math_error", "logic_error", "mathematical_error", "logical_error"}:
                 verified_errors.append({
                     "canonical_id": cid,
                     "answer_id": ans.get("answer_id"),

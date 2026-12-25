@@ -47,6 +47,8 @@ class TestBashInstaller(unittest.TestCase):
                 ["bash", str(install_sh), "--source", str(ROOT), "--target", str(target), "--backup-dir", str(backup_dir)],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
             )
             self.assertEqual(r1.returncode, 0, r1.stdout + r1.stderr)
             self._assert_matches_manifest(target)
@@ -64,6 +66,8 @@ class TestBashInstaller(unittest.TestCase):
                 ["bash", str(install_sh), "--source", str(artifacts["zip"]), "--target", str(target), "--backup-dir", str(backup_dir)],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
             )
             self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
             self._assert_matches_manifest(target)
@@ -77,6 +81,8 @@ class TestBashInstaller(unittest.TestCase):
                 ["bash", str(install_sh), "--uninstall", "--target", str(target), "--backup-dir", str(backup_dir)],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
             )
             self.assertEqual(r3.returncode, 0, r3.stdout + r3.stderr)
             self.assertFalse(target.exists())
@@ -87,6 +93,8 @@ class TestBashInstaller(unittest.TestCase):
                 ["bash", str(install_sh), "--uninstall", "--target", str(target)],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
             )
             self.assertEqual(r4.returncode, 0, r4.stdout + r4.stderr)
             self.assertIn("Nothing to uninstall", r4.stdout)
@@ -100,6 +108,8 @@ class TestBashInstaller(unittest.TestCase):
                 ["bash", str(install_sh), "--source", str(ROOT), "--target", str(unrelated), "--backup-dir", str(backup_dir)],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
             )
             self.assertNotEqual(r5.returncode, 0)
             self.assertTrue((unrelated / "important.txt").is_file())
@@ -108,6 +118,8 @@ class TestBashInstaller(unittest.TestCase):
                 ["bash", str(install_sh), "--uninstall", "--target", str(unrelated)],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
             )
             self.assertNotEqual(r6.returncode, 0)
             self.assertTrue((unrelated / "important.txt").is_file())
@@ -117,6 +129,8 @@ class TestBashInstaller(unittest.TestCase):
                 ["bash", str(install_sh), "--source", str(ROOT), "--target", str(unrelated), "--backup-dir", str(backup_dir), "--force"],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
             )
             self.assertEqual(r7.returncode, 0, r7.stdout + r7.stderr)
             self.assertTrue((unrelated / "SKILL.md").is_file())
@@ -127,6 +141,8 @@ class TestBashInstaller(unittest.TestCase):
                 ["bash", str(install_sh), "--uninstall", "--target", "/"],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
             )
             self.assertNotEqual(r8.returncode, 0)
 
@@ -143,6 +159,8 @@ class TestBashInstaller(unittest.TestCase):
                 ["bash", str(install_sh), "--source", str(ROOT), "--target", str(target), "--backup-dir", str(backup_dir)],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
             )
             self.assertEqual(r1.returncode, 0, r1.stdout + r1.stderr)
             good_updates_bytes = (target / "scripts" / "updates.py").read_bytes()
@@ -159,6 +177,8 @@ class TestBashInstaller(unittest.TestCase):
                 ["bash", str(install_sh), "--source", str(bad_src), "--target", str(target), "--backup-dir", str(backup_dir)],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
             )
             self.assertNotEqual(r2.returncode, 0, "Installer must reject syntax error in scripts/updates.py")
             self.assertEqual((target / "scripts" / "updates.py").read_bytes(), good_updates_bytes)

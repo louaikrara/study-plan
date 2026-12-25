@@ -2149,7 +2149,8 @@ def plan_td_tp_solution_batches(
     retry_limit: int = DEFAULT_MAX_RETRIES,
 ) -> dict[str, Any]:
     """Plan TD/TP solution_specialist batches for no-exam runs without exam readers."""
-    depth = str(solution_depth).strip().lower()
+    raw_depth = str(solution_depth).strip().lower()
+    depth = "maximum" if raw_depth == "max" else raw_depth
     if depth not in {"economy", "balanced", "maximum"}:
         raise ValueError(f"Unsupported solution_depth: {solution_depth!r}")
     if student_limit < 0 or host_capacity < 0:
@@ -2308,7 +2309,7 @@ def main(argv: list[str] | None = None) -> int:
     p_sol = subparsers.add_parser("solution-batches", help="Plan TD/TP solution_specialist batches.")
     _add_common_args(p_sol)
     p_sol.add_argument("--course-map", default=None, help="Optional path to course-map JSON.")
-    p_sol.add_argument("--depth", default="balanced", choices=("economy", "balanced", "maximum"))
+    p_sol.add_argument("--depth", default="balanced", choices=("economy", "balanced", "max", "maximum"))
     p_sol.add_argument("--worker-limit", type=int, default=MAX_GLOBAL_WORKERS)
     p_sol.add_argument("--host-cap", type=int, default=MAX_GLOBAL_WORKERS)
     p_sol.add_argument("--retry-limit", type=int, default=DEFAULT_MAX_RETRIES)

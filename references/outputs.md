@@ -45,7 +45,7 @@ Example tasks.json. Use stable IDs that never change meaning. Labels can be loca
  ]}
 ```
 
-- Kinds are learn, practice, review, diagnostic, mock, correction and retry. Every exercise reference needs part and qid. For a PDF include pages as [first,last]. Other sources need a filename and useful locator. Only original recall, practice or reflection with no source may use self_test. Supply needs for all actual prerequisites. Put extras last, never required for core.
+- Kinds are learn, practice, practical, review, diagnostic, mock, correction and retry. Every exercise reference needs part and qid. For a PDF include pages as [first,last]. Other sources need a filename and useful locator. Only original recall, practice or reflection with no source may use self_test. Supply needs for all actual prerequisites. Put extras last, never required for core.
 - Use held only for scheduled unseen questions. For mocks and corrections give one reference per question, including qid. Use self_test only for original items with no source. A held ID first appears in a mock reference, then only in correction or retry. Do not leak its content through reading ranges, answer keys, aliases, adjacent photos, draft summaries or the plan. Check these semantically.
 - inventory.py reports missing page counts if pdfinfo is absent. Verify those and authorized locked documents with a reader before supplying status indexed and pages in inventory.json. Never invent coverage. Keep original filenames intact (including literal brackets and Unicode): Markdown links use `(` and `)` display labels with `%5B`/`%5D` percent-encoded targets, and plain-text mobile output keeps intact brackets without creating alias files.
 
