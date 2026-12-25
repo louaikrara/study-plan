@@ -2,7 +2,7 @@
 
 Use `study-plan` directly in **Google Gemini on the web** ([gemini.google.com](https://gemini.google.com)) with **native Gemini Skills**—no terminal, no Python, no local coding-agent CLI, and no legacy Gems setup required.
 
-> **Web Skills vs. Local Agent CLI Skills:** Gemini Web Skills are built into `gemini.google.com` (and the Gemini mobile and Mac apps) for browser conversations. They are separate from the local coding-agent skill installed by `install.sh` / `install.ps1` (which uses local Python scripts). **Do not upload the local agent `study-plan-v1.1.0.zip` to Gemini Web**—use the manual 3-field setup or the web-only [`assets/web-skill/SKILL.md`](../assets/web-skill/SKILL.md) below.
+> **Web Skills vs. Local Agent CLI Skills:** Gemini Web Skills are built into `gemini.google.com` (and the Gemini mobile and Mac apps) for browser conversations. They are separate from the local coding-agent skill installed by `install.sh` / `install.ps1` (which uses local Python scripts). **Do not upload the local agent `study-plan-v1.2.0.zip` to Gemini Web**—use the manual 3-field setup or the web-only [`assets/web-skill/SKILL.md`](../assets/web-skill/SKILL.md) below.
 
 ---
 
@@ -119,7 +119,7 @@ Attribution: `study-plan` by `louaikrara` (https://github.com/louaikrara/study-p
 If you prefer file import over copy-pasting:
 
 1. Download the raw web skill file (keeps the required exact filename `SKILL.md`):
-   - [`assets/web-skill/SKILL.md`](https://raw.githubusercontent.com/louaikrara/study-plan/v1.1.0/assets/web-skill/SKILL.md)
+   - [`assets/web-skill/SKILL.md`](https://raw.githubusercontent.com/louaikrara/study-plan/v1.2.0/assets/web-skill/SKILL.md)
 2. On the Gemini **Skills** page, click **Create** -> **Upload** and select `SKILL.md`.
 3. Review the prefilled **Name**, **Description**, and **Instructions** (leave extra files empty) and click **Create**.
 
@@ -154,7 +154,7 @@ If you prefer file import over copy-pasting:
 
 If your Gemini account does not have **Skills** enabled (for example under-18 restrictions, workspace policy, or staged rollout):
 
-- **Fallback 1 (Chat with file attachment):** Open a new Gemini chat, attach [`STUDY_PLAN_GEMINI.md`](https://github.com/louaikrara/study-plan/releases/download/v1.1.0/STUDY_PLAN_GEMINI.md) (or paste the **Instructions** block above), and send `"Start a study plan using these instructions."`
+- **Fallback 1 (Chat with file attachment):** Open a new Gemini chat, attach [`STUDY_PLAN_GEMINI.md`](https://github.com/louaikrara/study-plan/releases/download/v1.2.0/STUDY_PLAN_GEMINI.md) (or paste the **Instructions** block above), and send `"Start a study plan using these instructions."`
 - **Fallback 2 (No attachments or file downloads):** Use the [Basic Chat Guide](basic-chat-guide.md) (`STUDY_PLAN_BASIC_CHAT.md`).
 
 ---

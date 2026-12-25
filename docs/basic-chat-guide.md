@@ -5,7 +5,7 @@ Use `study-plan` in **any browser chatbot**—even one with **no skills, no cust
 > **Fallback position (checked 2026-12-24):** this is the fallback when a vendor feature is absent — no Skills, no Projects, no uploads/downloads, or no saved instructions. If your chatbot gains file upload/download later, keep using these same three prompts; they also tell the assistant to emit downloadable/copyable files with the exact names below.
 
 - **Ready-to-copy prompt file (raw):** [`assets/STUDY_PLAN_BASIC_CHAT.md`](../assets/STUDY_PLAN_BASIC_CHAT.md)
-- **Release download:** [`STUDY_PLAN_BASIC_CHAT.md` (v1.1.0)](https://github.com/louaikrara/study-plan/releases/download/v1.1.0/STUDY_PLAN_BASIC_CHAT.md)
+- **Release download:** [`STUDY_PLAN_BASIC_CHAT.md` (v1.2.0)](https://github.com/louaikrara/study-plan/releases/download/v1.2.0/STUDY_PLAN_BASIC_CHAT.md)
 
 ---
 

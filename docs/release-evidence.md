@@ -1,0 +1,103 @@
+# v1.2.0 Release Evidence & Limitations
+
+**Version:** `1.2.0` · **Recorded:** `2026-12-25` · **Environment:** Linux `x86_64` (`7.3.9-1-cachyos`), Python `3.14.10`, Bash, `pdfinfo` present, `pwsh`/`powershell` absent.
+
+This document separates **actually executed verification** (CI, Host simulation, deterministic builds, and Linux smoke tests) from **unrun OS, PowerShell, and Live checks** with their residual risks. No unrun check is reported as passed.
+
+---
+
+## 1. Executed Checks (Verified)
+
+### Deterministic Double Build & SHA-256 Comparison
+
+Two independent builds (`python3 tools/build_release.py --out-dir <dir>`) produced byte-for-byte identical artifacts and identical `SHA256SUMS.txt`:
+
+| Artifact | Size (bytes) | SHA-256 |
+|---|---:|---|
+| `study-plan-v1.2.0.zip` | `280778` | `dca1d9cbbac3f6ad143ac5496dc4a7be6f6e729fc7e8f17b9fdb186678d17738` |
+| `study-plan-web-skill-v1.2.0.zip` | `7358` | `142a60035ee6916f406acd38b15628a88508fc9f6ac981effda1b3bb47ba88b7` |
+| `STUDY_PLAN_GEMINI.md` | `9416` | `2e9ea5dcb83fd276bcb575de2b3b1f6c328902a0ef002ef0695dacefecc41812` |
+| `STUDY_PLAN_BASIC_CHAT.md` | `12486` | `1d3ab0018e58aca6fe247faf822f6da4687022a6befd283ee1c3e4c4abb51e71` |
+
+Web skill ZIP contains strictly 3 plain-text entries (`study-plan/SKILL.md`, `study-plan/LICENSE.txt`, `study-plan/NOTICE.txt`) with zero local scripts and zero hidden files. Local agent ZIP contains strictly the 28 files with `local: true` in [`distribution-manifest.json`](../distribution-manifest.json) (including all 16 Python helpers).
+
+### Repository, Manifest, Archive & Mutation Audit (E11, E12, E17)
+
+- `python3 tools/audit_repo.py --dist-dir <build_dir>`: **`AUDIT OK: checked 92 files with 0 issues.`**
+- Automated E17 mutation guards in `tests/test_validation.py::TestValidationAndRelease::test_release_audit_mutation_guards_e17` independently verified failure for:
+  1. Omitting `scripts/updates.py` from `install.sh`
+  2. Omitting `scripts/updates.py` from `install.ps1`
+  3. Omitting `scripts/updates.py` from built `study-plan-v1.2.0.zip` (even after updating `SHA256SUMS.txt`)
+  4. Leaving an outdated `v1.1.0` pinned download URL in `docs/gemini-web-guide.md`
+  5. Adding an undeclared runtime helper under `scripts/`
+  6. Placing `scripts/inventory.py` into `web` membership in `distribution-manifest.json`
+  7. Corrupting `SHA256SUMS.txt`
+  8. Confirmed exemption: historical `v1.0.0` URL inside `CHANGELOG.md` passes audit.
+- Browser instruction budgets and parity (`tests/test_validation.py`): canonical web skill (`assets/web-skill/SKILL.md`) and basic starter (`assets/STUDY_PLAN_BASIC_CHAT.md`) stay `<= 8,000` chars, carry required v1.2.0 directives, omit local-runtime controls, and keep exact 3-field parity across `assets/STUDY_PLAN_GEMINI.md` and `docs/gemini-web-guide.md`.
+
+### Linux Installer Smoke Test (`install.sh`)
+
+- `bash -n install.sh`: passed.
+- `./install.sh --source <build>/study-plan-v1.2.0.zip --target "<tmp>/Agent Skills/study-plan"` (path with spaces):
+  - Installed **29 files** (exact match to 28 manifest `local` files + `.study-plan-install.json`, zero `__pycache__` clutter).
+  - Syntax-verified all **16** Python helpers in staging with `python3`.
+- `./install.sh --uninstall --target "<tmp>/Agent Skills/study-plan"`: saved backup and removed target cleanly.
+- `tests/test_installers.py::TestBashInstaller`: verified local install, ZIP update with backup, idempotent uninstall, unrelated-folder protection, `--force` backup-then-replace, unsafe root rejection, and rejection of a syntax error in `scripts/updates.py` without clobbering an existing good install.
+
+### Offline Regression Benchmark (Simulation Only — C04)
+
+Command: `python3 tools/benchmark_harness.py --repeats 3 --seed 42 --format markdown`
+
+- **Fixture:** 67 synthetic assessment files / 96 pages + separate 3-file course/TD/TP no-exam control.
+- **Cold/warm summary** (`n=3` per phase, median `[min-max]`):
+  - `v110_three_group_baseline` (cold): wall `636.714s [635.544-640.844]`, queue wait `10710.586s`, peak `5.0`, checkpoints `36.0`, `67/67` files, `96/96` pages, `95/95` subparts.
+  - `v120_rolling_5` (cold): wall `375.801s [372.719-378.143]`, queue wait `5518.565s`, peak `5.0`, checkpoints `36.0`, `67/67` files, `96/96` pages, `95/95` subparts.
+  - `v110_three_group_baseline` (warm): wall `565.473s [555.42-566.631]`, peak `5.0`.
+  - `v120_rolling_5` (warm): wall `324.399s [320.813-326.321]`, peak `5.0`.
+  - `v120_one_worker` (cold/warm): peak `1.0` (`1822.147s` / `1541.891s`).
+  - `v120_delayed_worker` (cold/warm): peak `5.0` (`451.567s` / `416.442s`).
+  - `v120_retry` (cold/warm): retries `1.0`, retry units `6.0`, checkpoints `37.0`.
+  - `v120_duplicate` (cold/warm): identical to `v120_rolling_5` (`0.0` retries, `36.0` checkpoints).
+  - `v120_interruption` (cold/warm): `0.0` retries, `67/67` files, `96/96` pages, `95/95` subparts.
+- **Ground-truth accuracy:** `span_dispositions 96/96`, `cross_batch_matches 3/3`, `uncertain_matches 1/1`, `exercise_families 3/3` (exact canonical indeterminate IDs `A_UNC_A, A_UNREAD`), `exclusions 2/2`, `hidden_mocks 1/1`, planted errors (`math=1`, `logic=1`, `conventions_preserved=1`), `shared_marks_preserved=True (8.0)`, planted deterministic defects rejected **`10/10`**.
+- **No-exam control:** `regime=course_td_tp`, `exam_readers=0`, `exam_timers=0`, `invariants_ok=True`.
+- **Tokens / cost:** `unavailable` (no live provider usage observed). Simulation results validate scheduling and runtime invariants only—do **not** cite simulated wall times as live latency speedups.
+
+### Automated Unit & Integration Test Suite (CI + Host Tiers)
+
+Final post-#17 suite: **`Ran 230 tests in 32.414s — OK (skipped=1)`** (`test_powershell_install_update_safety_and_uninstall` skipped because `pwsh`/`powershell` is not installed). Baseline before #17 changes: `225 tests` OK (`1 skipped`).
+
+Automated coverage across `tests/`:
+- **CI tier:** `test_intake.py`, `test_inventory_root.py`, `test_curriculum.py`, `test_evidence.py`, `test_synthesis.py`, `test_mock_isolation.py`, `test_schedule.py`, `test_markdown_mobile.py`, `test_progress_migration.py`, `test_scripts.py`, `test_installers.py`, `test_validation.py`, `test_incremental_updates.py`.
+- **Host tier (offline simulated host & clock via `tests/sim_host.py`):** `test_queue.py`, `test_checkpoints_recovery.py`, `test_review_flow.py`, `test_benchmark_harness.py`, `test_incremental_updates.py` (covers A02/A04/A05/A06/A08/A10/A11/A13, B01/B10/B11, C01–C16, D13/D20/D21, E02/E04/E16).
+
+---
+
+## 2. Unrun Checks & Limitations (Not Verified Here)
+
+| Check / Tier | Status | Reason | Residual Risk |
+|---|---|---|---|
+| **Python 3.10 & 3.12 matrix** | Unrun locally | Only Python `3.14.10` is installed in this checkout; matrix is configured in `.github/workflows/ci.yml`. | Syntax or stdlib edge cases specific to Python 3.10/3.12 require a GitHub Actions CI run before tagging. |
+| **macOS (`macos-latest`)** | Unrun locally | Executed on Linux `x86_64` only. | Case-insensitive FS, `shasum`, and macOS path quoting require CI verification. |
+| **Windows (`windows-latest`) & `install.ps1`** | Unrun locally | `pwsh` / `powershell` is not installed (`test_powershell_install_update_safety_and_uninstall` skipped). | PowerShell parser syntax, staged `compile()` quoting, and Windows ZIP extraction/backup/uninstall must pass on Windows CI before release. |
+| **Remote HTTPS release download & checksum check** | Unrun | No `v1.2.0` release published yet (local `--source` ZIP installs verified). | Remote URL availability and `SHA256SUMS.txt` fetch depend on publishing the GitHub Release matching `v1.2.0`. |
+| **Live Zed preview rendering** | Unrun | No GUI Zed session available. | Percent-encoded bracketed links and Unicode tables are linted offline (`markdown_lint.py`), not visually rendered in Zed. |
+| **Live web chatbot runs (E07–E10, E18, E19)** | Unrun | No live Gemini/ChatGPT/Claude/plain-chat vendor calls in offline verification. | Prompt adherence, UI menus (last checked `2026-12-24`), and copy/download handling remain unverified live. |
+| **Live coding-agent runs (A01–A03, A07–A10, A12–A13, B01–B09, B12, D02, D04–D07, D09–D12, D15, D17–D18, E06)** | Unrun | Offline CI/Host only; no live model API calls. | Live model instruction-following, real latency, token counts, and costs are unverified. |
+
+---
+
+## 3. Definition of Done Status
+
+- **Verified (CI / Host):**
+  - Quick and Advanced stable number map, deterministic reply resolution, visible inherited settings and consent boundaries (`test_intake.py`).
+  - Window index, breaks, hard cutoffs, localized parsing, and equal-total timing-drift rejection (`test_schedule.py`).
+  - Parent-only shared-state writes, `timed_out_unconfirmed` slot retention, and `group_only` host disclosure (`test_queue.py`, `test_checkpoints_recovery.py`).
+  - Independent reviewer family-formation audit, source eligibility, TD/TP transfers, and `unverified_final_check` blocking (`test_review_flow.py`).
+  - Source/artifact registry surviving rescans, code-safe Markdown rendering, undo preserving exposure and notes, and safe `v1.1.0` migration (`test_inventory_root.py`, `test_markdown_mobile.py`, `test_progress_migration.py`, `test_incremental_updates.py`).
+  - Authoritative `distribution-manifest.json` driving `build_release.py`, `audit_repo.py`, `install.sh`, and `install.ps1` with E17 mutation guards, deterministic double builds, and Linux smoke tests (`test_validation.py`, `test_installers.py`).
+  - 67-file / 96-page ground-truth regression benchmark + no-exam control (`tools/benchmark_harness.py`, `test_benchmark_harness.py`).
+  - License and attribution intact (`LICENSE`, `NOTICE`, `README.md` source-available label).
+- **Pending external verification (recorded honestly as unrun above):**
+  - Cross-OS / Python 3.10 & 3.12 GitHub Actions CI matrix run (including Windows PowerShell `install.ps1`).
+  - Live Zed preview and live browser/coding-agent acceptance scenarios (rubrics documented in each browser guide and spec Testing Decisions).

@@ -2,7 +2,7 @@
 
 Use `study-plan` directly in **Claude on the web** ([claude.ai](https://claude.ai)) with **native Claude Skills** (ZIP upload) or **Claude Projects**—no local terminal, no Python, and no Claude Code CLI required.
 
-> **Claude Web vs. Claude Code / API:** This guide is strictly for the `claude.ai` website. If you use **Claude Code** locally in a terminal, use the local installer (`./install.sh --agent claude`) in [README.md](../README.md) instead. **Do not upload the local agent archive (`study-plan-v1.1.0.zip`) to `claude.ai`**—it instructs local Python scripts and local subagents that browser chats cannot run. Use the dedicated web-compatible skill ZIP below.
+> **Claude Web vs. Claude Code / API:** This guide is strictly for the `claude.ai` website. If you use **Claude Code** locally in a terminal, use the local installer (`./install.sh --agent claude`) in [README.md](../README.md) instead. **Do not upload the local agent archive (`study-plan-v1.2.0.zip`) to `claude.ai`**—it instructs local Python scripts and local subagents that browser chats cannot run. Use the dedicated web-compatible skill ZIP below.
 
 ---
 
@@ -16,12 +16,12 @@ Use `study-plan` directly in **Claude on the web** ([claude.ai](https://claude.a
 ### Install Steps
 
 1. **Download the web-compatible Skill ZIP:**
-   - [`study-plan-web-skill-v1.1.0.zip`](https://github.com/louaikrara/study-plan/releases/download/v1.1.0/study-plan-web-skill-v1.1.0.zip) (verify with [`SHA256SUMS.txt`](https://github.com/louaikrara/study-plan/releases/download/v1.1.0/SHA256SUMS.txt))
+   - [`study-plan-web-skill-v1.2.0.zip`](https://github.com/louaikrara/study-plan/releases/download/v1.2.0/study-plan-web-skill-v1.2.0.zip) (verify with [`SHA256SUMS.txt`](https://github.com/louaikrara/study-plan/releases/download/v1.2.0/SHA256SUMS.txt))
    - Packaged to Anthropic's documented structure ([How to create custom skills](https://support.claude.com/en/articles/12512198-how-to-create-custom-skills)): exactly `study-plan/SKILL.md` (with valid YAML frontmatter: `name` <= 64 chars, `description` <= 1,024 chars), `study-plan/LICENSE.txt`, and `study-plan/NOTICE.txt` — plain-text files only, well under Claude's 200 MB ZIP limit, and with zero local scripts (the ZIP is regenerated from [`assets/web-skill/SKILL.md`](../assets/web-skill/SKILL.md) by the release build; if an older ZIP is cached, re-download it rather than editing the copy in Claude).
 2. **Enable code execution / file creation:**
    - On individual plans (Free, Pro, Max, Ultra): open **Settings -> Capabilities** and turn on **Code execution and file creation** (or **Create and edit files**).
 3. **Upload the ZIP:**
-   - Click **Plugins** in the sidebar (or visit `claude.ai/plugins`) -> click **Add** -> select **Upload plugin** -> upload `study-plan-web-skill-v1.1.0.zip`.
+   - Click **Plugins** in the sidebar (or visit `claude.ai/plugins`) -> click **Add** -> select **Upload plugin** -> upload `study-plan-web-skill-v1.2.0.zip`.
    - *(If your sidebar still shows **Customize**, go to **Customize -> Skills** -> click **+** -> **+ Create skill** -> **Upload a skill**.)*
 4. Confirm `study-plan` is enabled in your skills/plugins list. Do **not** pack your personal course PDFs or past exams into the skill ZIP; upload them inside each subject's chat when Claude asks.
 
