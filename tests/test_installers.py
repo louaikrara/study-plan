@@ -224,6 +224,38 @@ class TestPowerShellInstaller(unittest.TestCase):
             self.assertNotEqual(r5.returncode, 0)
             self.assertTrue((unrelated / "important.txt").is_file())
 
+    def test_syntax_check_rejects_broken_helper_without_clobbering_existing_install(self) -> None:
+        ps = self._ps_exe()
+        if not ps:
+            self.skipTest("PowerShell not available in this environment")
+        install_ps1 = ROOT / "install.ps1"
+
+        def run_ps(*args: str) -> subprocess.CompletedProcess[str]:
+            cmd = [ps, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(install_ps1), *args]
+            return subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            target = base / "skills" / "study-plan"
+            backup_dir = base / "backups"
+
+            # First install a valid copy
+            r1 = run_ps("-Source", str(ROOT), "-Target", str(target), "-BackupDir", str(backup_dir))
+            self.assertEqual(r1.returncode, 0, r1.stdout + r1.stderr)
+            good_updates_bytes = (target / "scripts" / "updates.py").read_bytes()
+
+            # Build a broken source copy with a syntax error in a non-legacy helper (scripts/updates.py)
+            bad_src = base / "bad-source"
+            for rel in build_release.load_local_files():
+                dst = bad_src / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(ROOT / rel, dst)
+            (bad_src / "scripts" / "updates.py").write_text("def broken(:\n    pass\n", encoding="utf-8")
+
+            r2 = run_ps("-Source", str(bad_src), "-Target", str(target), "-BackupDir", str(backup_dir))
+            self.assertNotEqual(r2.returncode, 0, "Installer must reject syntax error in scripts/updates.py")
+            self.assertEqual((target / "scripts" / "updates.py").read_bytes(), good_updates_bytes)
+
 
 if __name__ == "__main__":
     unittest.main()
