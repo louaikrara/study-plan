@@ -336,6 +336,37 @@ class TestSolutionRetirementD22(unittest.TestCase):
             inv = _scan(root)
             self.assertNotIn("STUDY_SOLUTIONS.md", inv["files"])
 
+    def test_disable_solutions_updates_profile_answer_visibility_to_none(self) -> None:
+        from scripts import updates
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "subj"
+            root.mkdir()
+            self._solutions_subject(root, owned=True)
+            profile_path = root / ".exam-prep" / "student-profile.json"
+            profile = json.loads(profile_path.read_text(encoding="utf-8"))
+            profile["answer_visibility"] = "hints_and_answers"
+            profile_path.write_text(json.dumps(profile) + "\n", encoding="utf-8")
+
+            res = updates.disable_solutions(root)
+            self.assertTrue(res["ok"], res)
+            updated = json.loads(profile_path.read_text(encoding="utf-8"))
+            self.assertEqual(updated["answer_visibility"], "none")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "subj-unowned"
+            root.mkdir()
+            self._solutions_subject(root, owned=False)
+            profile_path = root / ".exam-prep" / "student-profile.json"
+            profile = json.loads(profile_path.read_text(encoding="utf-8"))
+            profile["answer_visibility"] = "hints_and_answers"
+            profile_path.write_text(json.dumps(profile) + "\n", encoding="utf-8")
+
+            res = updates.disable_solutions(root)
+            self.assertFalse(res["ok"])
+            unchanged = json.loads(profile_path.read_text(encoding="utf-8"))
+            self.assertEqual(unchanged["answer_visibility"], "hints_and_answers")
+
     def test_d22_never_deletes_unowned_student_file(self) -> None:
         from scripts import updates
 
@@ -1228,6 +1259,40 @@ class TestRunReport(unittest.TestCase):
             cleanup = updates.cleanup_disposable_renders(root, retention="remove", validated=True)
             self.assertTrue(cleanup["ok"], cleanup)
             self.assertFalse((root / reg["locator"]).exists())
+
+    def test_report_records_d16_optional_fields_and_defaults_without_fabricating(self) -> None:
+        from scripts import updates
+
+        defaults = updates.build_run_report(wall_seconds=12)
+        self.assertIsNone(defaults["stage_durations"])
+        self.assertEqual(defaults["solution_audits"], [])
+        self.assertEqual(defaults["review_decisions"], [])
+        self.assertIsNone(defaults["validation_status"])
+        self.assertEqual(defaults["execution_constraints"], [])
+        self.assertIn("Validation status: unavailable", defaults["summary_text"])
+
+        full = updates.build_run_report(
+            wall_seconds=90,
+            stage_durations={"intake": 5.0, "evidence_synthesis": 32.5, "draft": 40},
+            solution_audits=[
+                {"qid": "2024-q1", "issue_category": "math_error", "private_reasoning": "drop me"},
+            ],
+            review_decisions=[
+                {"finding_id": "F1", "decision": "accept", "reason": "Confirmed by rubric."},
+            ],
+            validation_status={"overall": "passed", "checks": ["schedule", "markdown_lint"]},
+            execution_constraints=[
+                {"kind": "unavailable_callback", "detail": "Host did not expose idle timer callbacks."},
+            ],
+        )
+        self.assertEqual(full["stage_durations"], {"intake": 5, "evidence_synthesis": 32.5, "draft": 40})
+        self.assertEqual(len(full["solution_audits"]), 1)
+        self.assertNotIn("private_reasoning", full["solution_audits"][0])
+        self.assertEqual(full["review_decisions"][0]["decision"], "accept")
+        self.assertEqual(full["validation_status"]["overall"], "passed")
+        self.assertEqual(full["execution_constraints"][0]["kind"], "unavailable_callback")
+        self.assertIn("Validation status: passed", full["summary_text"])
+        self.assertIn("Execution constraints: 1 recorded", full["summary_text"])
 
 
 class TestUpdatesCli(unittest.TestCase):

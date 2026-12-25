@@ -29,7 +29,7 @@ Before dispatch, block:
 - cross-provider transfers lacking an explicit per-provider grant (default `A No`; default denial triggers one targeted clarification, while an explicit denial stands without re-asking permission),
 - inferred consent for external sharing, new spending, diagnostics, or destructive actions.
 
-Keep **study strategy** (`A`/`B`), **execution** (`autonomous`/`interactive`), **solution depth** (`economy`/`balanced`/`max`), **answer visibility** (`none`/`hints`/`hints_and_answers`/`full`), and **diagnostic** (`none`/`live`/`self_scored`) strictly independent.
+Keep **study strategy** (`A`/`B`), **execution** (`autonomous`/`interactive`), **solution depth** (`economy`/`balanced`/`max`, alias `maximum`), **answer visibility** (`none`/`hints`/`hints_and_answers`, alias `hints_answers`/`full`), and **diagnostic** (`none`/`live`/`self_scored`) strictly independent. Downstream helpers normalize `max_quality`/`maximum_quality`, `max`/`maximum`, and `hints_and_answers`/`hints_answers` interchangeably.
 
 If a model disappears mid-run, pick only an approved compatible fallback for that same role; otherwise pause that role with a recovery instruction while independent work continues. If delegation capacity is `0`, disclose it and offer the guided manual route (`assets/web-skill/SKILL.md` or standalone browser workflow files) during intake without switching silently.
 

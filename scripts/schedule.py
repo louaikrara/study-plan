@@ -1647,6 +1647,15 @@ def _normalize_tasks_for_traceability(tasks: list[dict[str, Any]]) -> list[dict[
     return normalized
 
 
+def is_diagnostic_authorized(value: Any) -> bool:
+    """Return True only when diagnostic consent is explicitly True, 'live', or 'self_scored'."""
+    if value is True:
+        return True
+    if isinstance(value, str):
+        return value.strip().casefold() in {"live", "self_scored"}
+    return False
+
+
 def validate_schedule(
     availability: dict[str, Any],
     tasks_doc: dict[str, Any] | list[dict[str, Any]],
@@ -1727,7 +1736,7 @@ def validate_schedule(
         if "topics" in profile:
             allowed_topics = set(profile.get("topics") or ()) - set(profile.get("excluded") or ())
         if "diagnostic" in profile:
-            diagnostic_allowed = bool(profile.get("diagnostic") is True)
+            diagnostic_allowed = is_diagnostic_authorized(profile.get("diagnostic"))
 
     task_rules_res = validate_task_rules(
         tasks,

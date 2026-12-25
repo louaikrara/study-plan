@@ -1422,6 +1422,7 @@ def _match_natural_language(clause: str, catalog: list[dict[str, Any]]) -> list[
             "b": "hints",
             "hints": "hints",
             "c": "hints_and_answers",
+            "hints_answers": "hints_and_answers",
             "hints and final answers": "hints_and_answers",
             "d": "full",
             "full": "full",

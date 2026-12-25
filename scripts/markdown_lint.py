@@ -68,10 +68,6 @@ def format_mobile_path(path: str) -> str:
     return path
 
 
-def _encode_target(path: str) -> str:
-    return encode_md_link_target(path)
-
-
 def _is_valid_local_file(name: str, *, root: Path | None = None) -> bool:
     if not name or "\\" in name or name.startswith("/"):
         return False
@@ -397,7 +393,7 @@ def lint_markdown(
             for target in targets:
                 links.append(target)
                 path = unquote(target)
-                if target != _encode_target(path) or not _is_valid_local_file(path, root=root):
+                if target != encode_md_link_target(path) or not _is_valid_local_file(path, root=root):
                     violations.append(
                         _violation("invalid_local_link", f"invalid local link {target}", line=lineno, target=target)
                     )

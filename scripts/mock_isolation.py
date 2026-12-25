@@ -41,6 +41,34 @@ SYNTHETIC_PAPER_TYPES: frozenset[str] = frozenset({"newly_generated", "difficult
 SOLUTION_DEPTHS: tuple[str, ...] = ("economy", "balanced", "maximum")
 ANSWER_VISIBILITIES: tuple[str, ...] = ("none", "hints", "hints_answers", "full")
 MODEL_SETUPS: tuple[str, ...] = ("economy", "balanced", "maximum_quality", "manual")
+_SOLUTION_DEPTH_ALIASES: dict[str, str] = {"max": "maximum"}
+_ANSWER_VISIBILITY_ALIASES: dict[str, str] = {"hints_and_answers": "hints_answers"}
+_MODEL_SETUP_ALIASES: dict[str, str] = {"max_quality": "maximum_quality"}
+_ISSUE_CATEGORY_ALIASES: dict[str, str] = {
+    "math_error": "mathematical_error",
+    "logic_error": "logical_error",
+    "generated_unverified": "generated_awaiting_verification",
+}
+
+
+def normalize_issue_category(value: Any) -> str:
+    raw = str(value or "").strip().casefold()
+    return _ISSUE_CATEGORY_ALIASES.get(raw, raw)
+
+
+def normalize_solution_depth(value: Any) -> str:
+    raw = str(value or "").strip().casefold()
+    return _SOLUTION_DEPTH_ALIASES.get(raw, raw)
+
+
+def normalize_answer_visibility(value: Any) -> str:
+    raw = str(value or "").strip().casefold()
+    return _ANSWER_VISIBILITY_ALIASES.get(raw, raw)
+
+
+def normalize_model_setup(value: Any) -> str:
+    raw = str(value or "").strip().casefold()
+    return _MODEL_SETUP_ALIASES.get(raw, raw)
 AUDIT_PROVENANCES: frozenset[str] = frozenset(
     {"official", "instructor_correction", "textbook", "student_note", "generated", "unknown"}
 )
@@ -1053,9 +1081,9 @@ def validate_solution_config(
 ) -> dict[str, Any]:
     """Validate independent solution depth x answer visibility independent of model setup."""
     violations: list[dict[str, Any]] = []
-    depth = str(solution_depth or "").strip().casefold()
-    vis = str(answer_visibility or "").strip().casefold()
-    setup = str(model_setup).strip().casefold() if model_setup is not None else None
+    depth = normalize_solution_depth(solution_depth)
+    vis = normalize_answer_visibility(answer_visibility)
+    setup = normalize_model_setup(model_setup) if model_setup is not None else None
 
     if depth not in SOLUTION_DEPTHS:
         violations.append(
@@ -1115,7 +1143,7 @@ def validate_solutions_coverage(
 ) -> dict[str, Any]:
     """Check whether correction audits and unsolved items satisfy the selected solution depth."""
     violations: list[dict[str, Any]] = []
-    depth = str(solution_depth or "").strip().casefold()
+    depth = normalize_solution_depth(solution_depth)
     if depth not in SOLUTION_DEPTHS:
         violations.append(
             _violation("invalid_solution_depth", f"solution_depth {solution_depth!r} must be one of {', '.join(SOLUTION_DEPTHS)}.")
@@ -1186,7 +1214,7 @@ def _format_solution_badges(entry: dict[str, Any]) -> list[str]:
     badges: list[str] = []
     prov = str(entry.get("provenance") or "unknown").strip().casefold()
     ver = str(entry.get("verification_status") or "unverified").strip().casefold()
-    cat = str(entry.get("issue_category") or "").strip().casefold()
+    cat = normalize_issue_category(entry.get("issue_category"))
     ver_src = str(entry.get("verification_source") or "").strip().casefold()
     independent = entry.get("independent")
 
@@ -1389,7 +1417,7 @@ def validate_audit_finding(
 
     prov = str(finding.get("provenance") or "").strip().casefold()
     ver = str(finding.get("verification_status") or "").strip().casefold()
-    cat = str(finding.get("issue_category") or "").strip().casefold()
+    cat = normalize_issue_category(finding.get("issue_category"))
 
     if not prov:
         violations.append(_violation("missing_provenance", "Audit finding requires a separate provenance field."))
@@ -1629,7 +1657,7 @@ def validate_answer_refs(
         all_artifacts = {}
 
     eff_index = hold_index if hold_index is not None else build_hold_index(inventory_files=inv)
-    vis = str(answer_visibility).strip().casefold() if answer_visibility is not None else None
+    vis = normalize_answer_visibility(answer_visibility) if answer_visibility is not None else None
     resolved: list[dict[str, Any]] = []
 
     for ref in answer_refs:
