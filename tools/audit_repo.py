@@ -343,6 +343,9 @@ def audit_dist_dir(root: Path, dist_dir: Path, manifest: dict, version: str, err
 
 
 def main(argv: list[str] | None = None) -> int:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", default=str(ROOT), help="Repository root to audit")
     parser.add_argument("--dist-dir", default=None, help="Optional built release directory to verify against manifest")

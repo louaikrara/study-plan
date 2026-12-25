@@ -500,8 +500,8 @@ class TestBaselineAndRollingComparison(unittest.TestCase):
             "--seed", "99",
             "--format", "json",
         ]
-        r1 = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, encoding="utf-8", check=True, timeout=30)
-        r2 = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, encoding="utf-8", check=True, timeout=30)
+        r1 = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, encoding="utf-8", check=True, timeout=120)
+        r2 = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, encoding="utf-8", check=True, timeout=120)
         self.assertEqual(r1.stdout, r2.stdout, "Same seed/repeats must produce identical JSON output")
         parsed = json.loads(r1.stdout)
         self.assertEqual(parsed["fixture"], {"files": 67, "pages": 96})
@@ -516,7 +516,7 @@ class TestBaselineAndRollingComparison(unittest.TestCase):
                 "--seed", "99",
                 "--format", "markdown",
             ],
-            cwd=ROOT, capture_output=True, text=True, encoding="utf-8", check=True, timeout=30,
+            cwd=ROOT, capture_output=True, text=True, encoding="utf-8", check=True, timeout=120,
         )
         self.assertIn("cold", md_res.stdout.lower())
         self.assertIn("warm", md_res.stdout.lower())

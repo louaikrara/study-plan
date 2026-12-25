@@ -1193,6 +1193,15 @@ class TestChecklistIntegrationD22(unittest.TestCase):
         # Confirm generated mock/marking/solutions stay out of source inventory
         for gen in ("STUDY_MOCK_M01.md", "STUDY_MARKING_M01.md", "STUDY_SOLUTIONS.md"):
             self.assertNotIn(gen, inv_doc["files"])
+        # On CI runners without pdfinfo, inventory.py marks PDFs "needs page count".
+        # Populate the known 3-page span of the synthetic sheet.pdf so checklist tests
+        # exercise mock-isolation span checks deterministically regardless of pdfinfo.
+        pdf_entry = inv_doc["files"].get("exams/sheet.pdf")
+        if isinstance(pdf_entry, dict) and pdf_entry.get("status") != "indexed":
+            pdf_entry["status"] = "indexed"
+            pdf_entry["pages"] = 3
+            pdf_entry["spans"] = [{"kind": "page", "start": 1, "end": 3}]
+            mock_isolation.subject_state.atomic_write_json(ep / "inventory.json", inv_doc)
 
         reg = mock_isolation.subject_state.ArtifactRegistry(root)
         reg.register(artifact_id="mock-m01", kind="STUDY_MOCK_M01.md", revision=2, locator="STUDY_MOCK_M01.md", status="staged")

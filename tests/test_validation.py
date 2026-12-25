@@ -81,6 +81,7 @@ class TestValidationAndRelease(unittest.TestCase):
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
+                errors="replace",
             )
             self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
             self.assertIn(f"checked {len(tracked)} files", ok.stdout)
@@ -98,6 +99,7 @@ class TestValidationAndRelease(unittest.TestCase):
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
+                errors="replace",
             )
             self.assertNotEqual(bad.returncode, 0, f"Forbidden pattern in {sample} must fail audit")
             self.assertIn(sample, bad.stderr)
@@ -126,6 +128,7 @@ class TestValidationAndRelease(unittest.TestCase):
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
+                errors="replace",
             )
 
         with tempfile.TemporaryDirectory() as tmp:
