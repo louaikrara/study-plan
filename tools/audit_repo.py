@@ -48,24 +48,29 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def tracked_or_repo_files(root: Path) -> list[Path]:
+def git_ls_files(root: Path, *extra_args: str) -> list[Path]:
     result = subprocess.run(
-        ["git", "ls-files", "--cached", "--others", "--exclude-standard"],
+        ["git", "ls-files", "-z", *extra_args],
         cwd=root,
         capture_output=True,
-        text=True,
-        encoding="utf-8",
         check=True,
     )
-    paths = []
-    for line in result.stdout.splitlines():
-        line = line.strip()
-        if not line:
+    paths: list[Path] = []
+    for raw in result.stdout.split(b"\0"):
+        if not raw:
             continue
-        p = root / line
+        rel = raw.decode("utf-8")
+        p = root / rel
         if p.is_file():
             paths.append(p)
     return sorted(paths)
+
+
+def tracked_or_repo_files(root: Path) -> list[Path]:
+    return sorted(
+        set(git_ls_files(root, "--cached"))
+        | set(git_ls_files(root, "--others", "--exclude-standard"))
+    )
 
 
 def parse_sh_skill_files(text: str) -> list[str] | None:
@@ -96,7 +101,13 @@ def check_list_parity(label: str, actual: list[str] | None, expected: list[str],
         errors.append(f"{label}: entry order differs from distribution manifest.")
 
 
-def audit_manifest_and_installers(root: Path, files: list[Path], version: str, errors: list[str]) -> dict | None:
+def audit_manifest_and_installers(
+    root: Path,
+    tracked_files: list[Path],
+    version: str,
+    errors: list[str],
+    untracked_files: list[Path] | None = None,
+) -> dict | None:
     manifest_path = root / MANIFEST_NAME
     if not manifest_path.is_file():
         errors.append(f"Missing required authoritative manifest: {MANIFEST_NAME}")
@@ -143,7 +154,7 @@ def audit_manifest_and_installers(root: Path, files: list[Path], version: str, e
     non_pkg = manifest.get("non_packaged", {})
     non_pkg_exact = non_pkg.get("exact", {})
     non_pkg_prefixes = non_pkg.get("prefixes", {})
-    for p in files:
+    for p in tracked_files:
         rel = p.relative_to(root).as_posix()
         if rel in declared:
             continue
@@ -153,6 +164,14 @@ def audit_manifest_and_installers(root: Path, files: list[Path], version: str, e
         if rel in non_pkg_exact or any(rel.startswith(pref) for pref in non_pkg_prefixes):
             continue
         errors.append(f"{MANIFEST_NAME}: tracked file has no declared disposition: {rel}")
+
+    # Retain detection of undeclared new files dropped into packaged directories
+    for p in untracked_files or ():
+        rel = p.relative_to(root).as_posix()
+        if rel in declared:
+            continue
+        if rel.startswith(PACKAGED_DIRS):
+            errors.append(f"{MANIFEST_NAME}: undeclared packaged-directory file: {rel}")
 
     local_expected = [rel for rel, entry in declared.items() if isinstance(entry, dict) and entry.get("local")]
     py_helpers = [rel for rel in local_expected if rel.endswith(".py")]
@@ -339,8 +358,14 @@ def main(argv: list[str] | None = None) -> int:
     else:
         version = version_path.read_text(encoding="utf-8").strip().lstrip("v")
 
-    files = tracked_or_repo_files(root)
-    manifest = audit_manifest_and_installers(root, files, version, errors) if version else None
+    tracked_files = git_ls_files(root, "--cached")
+    untracked_files = git_ls_files(root, "--others", "--exclude-standard")
+    files = sorted(set(tracked_files) | set(untracked_files))
+    manifest = (
+        audit_manifest_and_installers(root, tracked_files, version, errors, untracked_files=untracked_files)
+        if version
+        else None
+    )
 
     for p in files:
         rel = p.relative_to(root).as_posix()
@@ -420,7 +445,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"AUDIT FAIL: {err}", file=sys.stderr)
         return 1
 
-    print(f"AUDIT OK: checked {len(files)} files with 0 issues.")
+    print(f"AUDIT OK: checked {len(files)} files ({len(tracked_files)} tracked) with 0 issues.")
     return 0
 
 

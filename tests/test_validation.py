@@ -54,6 +54,112 @@ class TestValidationAndRelease(unittest.TestCase):
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
         self.assertIn("AUDIT OK", res.stdout)
 
+    def test_audit_repo_handles_non_ascii_tracked_paths(self) -> None:
+        raw = subprocess.run(
+            ["git", "ls-files", "-z", "--cached"],
+            cwd=ROOT,
+            capture_output=True,
+            check=True,
+        ).stdout
+        tracked = [p.decode("utf-8") for p in raw.split(b"\0") if p]
+        non_ascii = [p for p in tracked if not p.isascii()]
+        self.assertTrue(non_ascii, "Expected at least one non-ASCII tracked fixture path")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            for rel in tracked:
+                target = repo / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(ROOT / rel, target)
+            subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+            subprocess.run(["git", "add", "."], cwd=repo, check=True)
+
+            # Baseline check must count every tracked file including non-ASCII paths.
+            ok = subprocess.run(
+                [sys.executable, str(ROOT / "tools" / "audit_repo.py"), "--root", str(repo)],
+                cwd=repo,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+            )
+            self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
+            self.assertIn(f"checked {len(tracked)} files", ok.stdout)
+
+            # Injecting a forbidden pattern into a non-ASCII tracked file must be caught.
+            sample = non_ascii[0]
+            sample_path = repo / sample
+            sample_path.write_text(
+                sample_path.read_text(encoding="utf-8") + "\n" + "/".join(["", "home", "alice", "secret.txt"]) + "\n",
+                encoding="utf-8",
+            )
+            bad = subprocess.run(
+                [sys.executable, str(ROOT / "tools" / "audit_repo.py"), "--root", str(repo)],
+                cwd=repo,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+            )
+            self.assertNotEqual(bad.returncode, 0, f"Forbidden pattern in {sample} must fail audit")
+            self.assertIn(sample, bad.stderr)
+
+    def test_audit_allows_untracked_local_metadata_but_flags_undeclared_tracked_and_helpers(self) -> None:
+        raw = subprocess.run(
+            ["git", "ls-files", "-z", "--cached"],
+            cwd=ROOT,
+            capture_output=True,
+            check=True,
+        ).stdout
+        tracked = [p.decode("utf-8") for p in raw.split(b"\0") if p]
+
+        def copy_tracked(dest: Path) -> None:
+            for rel in tracked:
+                target = dest / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(ROOT / rel, target)
+            subprocess.run(["git", "init", "-q"], cwd=dest, check=True)
+            subprocess.run(["git", "add", "."], cwd=dest, check=True)
+
+        def run_audit(repo_dir: Path) -> subprocess.CompletedProcess[str]:
+            return subprocess.run(
+                [sys.executable, str(ROOT / "tools" / "audit_repo.py"), "--root", str(repo_dir)],
+                cwd=repo_dir,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+
+            # Untracked local metadata outside packaged dirs must pass audit.
+            r_meta = base / "untracked-meta"
+            copy_tracked(r_meta)
+            (r_meta / ".scratch" / "v1.2.0").mkdir(parents=True)
+            (r_meta / ".scratch" / "v1.2.0" / "notes.md").write_text("local scratch note\n", encoding="utf-8")
+            (r_meta / "AGENTS.md").write_text("local agent instructions\n", encoding="utf-8")
+            (r_meta / "docs" / "agents").mkdir(parents=True, exist_ok=True)
+            (r_meta / "docs" / "agents" / "local.md").write_text("local doc note\n", encoding="utf-8")
+            ok = run_audit(r_meta)
+            self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
+            self.assertIn("AUDIT OK", ok.stdout)
+
+            # Untracked new runtime helper in scripts/ must still fail audit.
+            r_helper = base / "untracked-helper"
+            copy_tracked(r_helper)
+            (r_helper / "scripts" / "untracked_helper.py").write_text('"""Undeclared."""\n', encoding="utf-8")
+            bad_helper = run_audit(r_helper)
+            self.assertNotEqual(bad_helper.returncode, 0, "Untracked runtime helper must fail audit")
+            self.assertIn("untracked_helper.py", bad_helper.stderr)
+
+            # Tracked undeclared file outside packaged dirs must fail audit.
+            r_tracked = base / "tracked-undeclared"
+            copy_tracked(r_tracked)
+            (r_tracked / "NEW_TRACKED.md").write_text("undeclared tracked file\n", encoding="utf-8")
+            subprocess.run(["git", "add", "NEW_TRACKED.md"], cwd=r_tracked, check=True)
+            bad_tracked = run_audit(r_tracked)
+            self.assertNotEqual(bad_tracked.returncode, 0, "Tracked undeclared file must fail audit")
+            self.assertIn("NEW_TRACKED.md", bad_tracked.stderr)
+
     def test_distribution_manifest_is_authoritative_and_excludes_dev_from_web(self) -> None:
         manifest_path = ROOT / "distribution-manifest.json"
         self.assertTrue(manifest_path.is_file(), "Missing authoritative distribution-manifest.json")
@@ -102,19 +208,19 @@ class TestValidationAndRelease(unittest.TestCase):
             self.assertIn(token, skill, f"SKILL.md missing v1.2.0 reference: {token}")
 
     def test_release_audit_mutation_guards_e17(self) -> None:
+        raw_tracked = subprocess.run(
+            ["git", "ls-files", "-z", "--cached"],
+            cwd=ROOT,
+            capture_output=True,
+            check=True,
+        ).stdout
+        tracked_rel = [p.decode("utf-8") for p in raw_tracked.split(b"\0") if p]
+
         def copy_repo(dest: Path) -> None:
-            result = subprocess.run(
-                ["git", "ls-files", "--cached", "--others", "--exclude-standard"],
-                cwd=ROOT,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                check=True,
-            )
-            for rel in result.stdout.splitlines():
-                src = ROOT / rel.strip()
-                if rel.strip() and src.is_file():
-                    target = dest / rel.strip()
+            for rel in tracked_rel:
+                src = ROOT / rel
+                if src.is_file():
+                    target = dest / rel
                     target.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copy2(src, target)
             subprocess.run(["git", "init", "-q"], cwd=dest, check=True)
@@ -136,6 +242,7 @@ class TestValidationAndRelease(unittest.TestCase):
             build_release.build_release(base_dist)
             r_ok = run_audit(baseline, base_dist)
             self.assertEqual(r_ok.returncode, 0, r_ok.stdout + r_ok.stderr)
+            self.assertIn(f"({len(tracked_rel)} tracked)", r_ok.stdout)
 
             # 1. Omit a helper from install.sh
             m1 = base / "m1-sh"
