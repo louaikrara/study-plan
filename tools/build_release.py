@@ -66,13 +66,21 @@ def sha256_file(path: Path) -> str:
 
 
 def _write_deterministic_zip(zip_path: Path, entries: list[tuple[str, Path]]) -> None:
-    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+    # Use ZIP_STORED and pin all metadata fields so ZIP bytes stay identical across
+    # zlib vs zlib-ng builds, Python versions, and host OSes (ZIP 2.0 compatible).
+    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_STORED) as zf:
         for arcname, src in sorted(entries, key=lambda item: item[0]):
             if not src.is_file():
                 raise FileNotFoundError(f"Missing required release file: {src}")
             info = zipfile.ZipInfo(filename=arcname, date_time=(2026, 1, 1, 0, 0, 0))
-            info.compress_type = zipfile.ZIP_DEFLATED
+            info.compress_type = zipfile.ZIP_STORED
+            info.create_system = 3
+            info.create_version = 20
+            info.extract_version = 20
+            info.internal_attr = 0
             info.external_attr = 0o644 << 16
+            info.extra = b""
+            info.comment = b""
             zf.writestr(info, src.read_bytes())
 
 

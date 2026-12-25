@@ -1,6 +1,6 @@
 # v1.2.0 Release Evidence & Limitations
 
-**Version:** `1.2.0` · **Recorded:** `2026-12-25` · **Environment:** Linux `x86_64` (`7.3.9-1-cachyos`), Python `3.14.10`, Bash, `pdfinfo` present, `pwsh`/`powershell` absent.
+**Version:** `1.2.0` · **Recorded:** `2026-12-25` · **Environment:** Linux `x86_64` (`7.3.9-1-cachyos`), Python `3.14.10` (`zlib-ng 2.3.3` / `1.3.1.zlib-ng`), plus isolated Linux Python `3.10.22` (`zlib 1.3.2`) and `3.12.16` (`zlib 1.4`), Bash, `unzip`, `pdfinfo` present, `pwsh`/`powershell` absent.
 
 This document separates **actually executed verification** (CI, Host simulation, deterministic builds, and Linux smoke tests) from **unrun OS, PowerShell, and Live checks** with their residual risks. No unrun check is reported as passed.
 
@@ -8,16 +8,23 @@ This document separates **actually executed verification** (CI, Host simulation,
 
 ## 1. Executed Checks (Verified)
 
-### Deterministic Double Build & SHA-256 Comparison
+### Deterministic Double Build & Cross-Runtime SHA-256 Comparison
 
-Two independent builds (`python3 tools/build_release.py --out-dir <dir>`) produced byte-for-byte identical artifacts and identical `SHA256SUMS.txt`:
+Two independent builds per runtime (`python3 tools/build_release.py --out-dir <dir>`) across Linux Python `3.10.22` (`zlib 1.3.2`), `3.12.16` (`zlib 1.4`), and system `3.14.10` (`1.3.1.zlib-ng` / `zlib-ng 2.3.3`)—6 builds total—produced byte-for-byte identical artifacts and identical `SHA256SUMS.txt` using `ZIP_STORED` and pinned ZIP 2.0 metadata (`create_system=3`, `create_version=20`, `extract_version=20`, `internal_attr=0`, `external_attr=0o644 << 16`, `extra=b""`, `comment=b""`, `date_time=(2026, 1, 1, 0, 0, 0)`):
 
 | Artifact | Size (bytes) | SHA-256 |
 |---|---:|---|
-| `study-plan-v1.2.0.zip` | `280778` | `dca1d9cbbac3f6ad143ac5496dc4a7be6f6e729fc7e8f17b9fdb186678d17738` |
-| `study-plan-web-skill-v1.2.0.zip` | `7358` | `142a60035ee6916f406acd38b15628a88508fc9f6ac981effda1b3bb47ba88b7` |
+| `study-plan-v1.2.0.zip` | `1186278` | `c7ee5728061f24aeb4508feaee6c4a99bcdd867434a95250b546d6d178322d5a` |
+| `study-plan-web-skill-v1.2.0.zip` | `14589` | `be87741691029405e1625a9d44bf0f7ab5d893c4d414e6f365b89cfe25c68055` |
 | `STUDY_PLAN_GEMINI.md` | `9416` | `2e9ea5dcb83fd276bcb575de2b3b1f6c328902a0ef002ef0695dacefecc41812` |
 | `STUDY_PLAN_BASIC_CHAT.md` | `12486` | `1d3ab0018e58aca6fe247faf822f6da4687022a6befd283ee1c3e4c4abb51e71` |
+
+#### Cross-Runtime Investigation & Pre-Fix Supplemental Results (`9eec245`)
+
+- **Pre-fix clean checkout `9eec245` (Linux):** Isolated Python `3.10.22` (`zlib 1.3.2`) and `3.12.16` (`zlib 1.4`) each ran `230` tests (`229` passed, `1` PowerShell skip), `audit_repo.py`, and double builds cleanly; both produced identical `ZIP_DEFLATED` archives (`study-plan-v1.2.0.zip` `280645` bytes / `431311cf85b80533315f2370b7cd12c78251e5ca5ca139c85ae55649629d5859`, `study-plan-web-skill-v1.2.0.zip` `7344` bytes / `c184bead58161cfc3e0fc9dba126dbe856410149494f027f2e9f54e0e9394f0c`).
+- **Pre-fix system Python `3.14.10` (`1.3.1.zlib-ng` / `zlib-ng 2.3.3`):** Double builds passed with identical raw Markdown hashes, identical CRC-32 values, and identical ZIP metadata (except `compress_size` and resulting `header_offset`), but produced different `ZIP_DEFLATED` bitstreams (`study-plan-v1.2.0.zip` `280778` bytes / `dca1d9cbbac3f6ad143ac5496dc4a7be6f6e729fc7e8f17b9fdb186678d17738`, `study-plan-web-skill-v1.2.0.zip` `7358` bytes / `142a60035ee6916f406acd38b15628a88508fc9f6ac981effda1b3bb47ba88b7`).
+- **Fix & trade-off:** Switched `tools/build_release.py` to `zipfile.ZIP_STORED` (portable stdlib, zero runtime dependencies, immune to `zlib` vs `zlib-ng` and library version differences) and explicitly pinned ZIP 2.0 header fields. Local ZIP grows from `280645` bytes (`274.1 KiB`) to `1186278` bytes (`1.13 MiB`); web skill ZIP grows from `7344` bytes (`7.2 KiB`) to `14589` bytes (`14.2 KiB`, well under the 1 MB test budget, 100 MB Gemini limit, and 200 MB Claude limit).
+- **Post-fix cross-runtime verification:** Across Linux Python `3.10.22`, `3.12.16`, and `3.14.10`, `audit_repo.py` passed (`AUDIT OK: checked 93 files with 0 issues.`), `tests/test_release_reproducibility.py`, `tests/test_validation.py`, and `tests/test_installers.py` passed (`20` tests: `19` passed, `1` PowerShell skip on each runtime), `unzip -t` validated both ZIPs, `install.sh` smoke-installed/verified/uninstalled the `ZIP_STORED` local ZIP, and `diff -ru` confirmed all 6 build outputs are byte-for-byte identical.
 
 Web skill ZIP contains strictly 3 plain-text entries (`study-plan/SKILL.md`, `study-plan/LICENSE.txt`, `study-plan/NOTICE.txt`) with zero local scripts and zero hidden files. Local agent ZIP contains strictly the 28 files with `local: true` in [`distribution-manifest.json`](../distribution-manifest.json) (including all 16 Python helpers).
 
@@ -77,7 +84,7 @@ Automated coverage across `tests/`:
 
 | Check / Tier | Status | Reason | Residual Risk |
 |---|---|---|---|
-| **Python 3.10 & 3.12 matrix** | Unrun locally | Only Python `3.14.10` is installed in this checkout; matrix is configured in `.github/workflows/ci.yml`. | Syntax or stdlib edge cases specific to Python 3.10/3.12 require a GitHub Actions CI run before tagging. |
+| **Python 3.10 & 3.12 (Linux vs other OSes)** | Linux verified; macOS/Windows unrun | Full `230`-test suite (`229` passed, `1` skip) passed on clean `9eec245` with isolated Linux Python `3.10.22` and `3.12.16`; post-fix bounded checks (`20` tests, `audit_repo.py`, double builds, cross-runtime byte diff) passed on Linux `3.10.22`, `3.12.16`, and `3.14.10`. | Post-fix full suite on `3.10`/`3.12` and cross-OS matrix (`macos-latest`, `windows-latest`) still require GitHub Actions CI before tagging. |
 | **macOS (`macos-latest`)** | Unrun locally | Executed on Linux `x86_64` only. | Case-insensitive FS, `shasum`, and macOS path quoting require CI verification. |
 | **Windows (`windows-latest`) & `install.ps1`** | Unrun locally | `pwsh` / `powershell` is not installed (`test_powershell_install_update_safety_and_uninstall` skipped). | PowerShell parser syntax, staged `compile()` quoting, and Windows ZIP extraction/backup/uninstall must pass on Windows CI before release. |
 | **Remote HTTPS release download & checksum check** | Unrun | No `v1.2.0` release published yet (local `--source` ZIP installs verified). | Remote URL availability and `SHA256SUMS.txt` fetch depend on publishing the GitHub Release matching `v1.2.0`. |
@@ -99,5 +106,5 @@ Automated coverage across `tests/`:
   - 67-file / 96-page ground-truth regression benchmark + no-exam control (`tools/benchmark_harness.py`, `test_benchmark_harness.py`).
   - License and attribution intact (`LICENSE`, `NOTICE`, `README.md` source-available label).
 - **Pending external verification (recorded honestly as unrun above):**
-  - Cross-OS / Python 3.10 & 3.12 GitHub Actions CI matrix run (including Windows PowerShell `install.ps1`).
+  - Cross-OS GitHub Actions CI matrix run (macOS and Windows PowerShell `install.ps1`) and post-fix full-suite runs on Python `3.10`/`3.12`.
   - Live Zed preview and live browser/coding-agent acceptance scenarios (rubrics documented in each browser guide and spec Testing Decisions).
