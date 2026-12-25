@@ -10,7 +10,7 @@
   License: Study-Plan Source-Available Attribution and No-Sale License (v1.0)
 
 .EXAMPLE
-  irm https://raw.githubusercontent.com/louaikrara/study-plan/v1.1.0/install.ps1 | iex
+  irm https://raw.githubusercontent.com/louaikrara/study-plan/v1.2.0/install.ps1 | iex
 
 .EXAMPLE
   .\install.ps1 -Agent codex
@@ -28,7 +28,7 @@ param(
     [string]$Agent = "agents",
     [string]$SkillsDir = "",
     [string]$Target = "",
-    [string]$Ref = "v1.1.0",
+    [string]$Ref = "v1.2.0",
     [string]$Source = "",
     [string]$BackupDir = "",
     [switch]$Uninstall,
@@ -59,8 +59,21 @@ $SkillFiles = @(
     "references/outputs.md",
     "references/planning.md",
     "scripts/checklist.py",
+    "scripts/checkpoints.py",
+    "scripts/curriculum.py",
+    "scripts/evidence.py",
+    "scripts/intake.py",
     "scripts/inventory.py",
-    "scripts/timer.py"
+    "scripts/markdown_lint.py",
+    "scripts/mock_isolation.py",
+    "scripts/progress.py",
+    "scripts/queue_manager.py",
+    "scripts/review_flow.py",
+    "scripts/schedule.py",
+    "scripts/subject_state.py",
+    "scripts/synthesis.py",
+    "scripts/timer.py",
+    "scripts/updates.py"
 )
 
 if ($Help) {
@@ -77,7 +90,7 @@ Options:
                       antigravity  -> `$HOME\.gemini\antigravity\skills\study-plan
   -SkillsDir DIR    Parent skills directory (installs to DIR\study-plan)
   -Target DIR       Exact destination directory for the skill
-  -Ref REF          Git tag or branch to download (default: v1.1.0)
+  -Ref REF          Git tag or branch to download (default: v1.2.0)
   -Source PATH      Install from a local repo directory or portable .zip file
   -BackupDir DIR    Directory where backups of previous installs are stored
   -NoBackup         Skip creating a backup before update or uninstall
@@ -360,6 +373,28 @@ try {
     $Utf8NoBom = New-Object System.Text.UTF8Encoding $false
     [System.IO.File]::WriteAllText((Join-Path $StageDir ".study-plan-install.json"), $ManifestJson, $Utf8NoBom)
 
+    $PyVerifiedMessage = ""
+    $PyCmd = @(Find-PythonCommand)
+    if ($PyCmd.Count -gt 0) {
+        $PyExe = $PyCmd[0]
+        $PyArgs = @()
+        if ($PyCmd.Count -gt 1) {
+            $PyArgs += $PyCmd[1..($PyCmd.Count - 1)]
+        }
+        $PyHelpers = @($SkillFiles | Where-Object { $_ -like '*.py' } | ForEach-Object { Join-Path $StageDir ($_ -replace '/', '\') })
+        if ($PyHelpers.Count -gt 0) {
+            $CheckCode = "import pathlib, sys; [compile(pathlib.Path(p).read_bytes(), p, 'exec') for p in sys.argv[1:]]"
+            $PyArgs += @("-c", $CheckCode) + $PyHelpers
+            & $PyExe @PyArgs
+            if ($LASTEXITCODE -ne 0) {
+                Fail "Python syntax verification failed for staged helper scripts."
+            }
+            $PyVerifiedMessage = "Verified $($PyHelpers.Count) Python 3.10+ helper scripts with $($PyCmd -join ' ')."
+        }
+    } else {
+        Write-Warning "Python 3.10+ not found on PATH. Install Python 3.10+ to run the local helper scripts."
+    }
+
     if (Test-Path -LiteralPath $TargetDir) {
         $Item = Get-Item -LiteralPath $TargetDir -Force
         if (-not $Item.PSIsContainer -or ($Item.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) {
@@ -376,27 +411,8 @@ try {
     Copy-Item -LiteralPath $StageDir -Destination $TargetDir -Recurse -Force
 
     Write-Output "Installed study-plan v$InstalledVersion to: $TargetDir"
-
-    $PyCmd = @(Find-PythonCommand)
-    if ($PyCmd.Count -gt 0) {
-        $PyExe = $PyCmd[0]
-        $PyArgs = @()
-        if ($PyCmd.Count -gt 1) {
-            $PyArgs += $PyCmd[1..($PyCmd.Count - 1)]
-        }
-        $PyArgs += @(
-            "-m", "py_compile",
-            (Join-Path $TargetDir "scripts\inventory.py"),
-            (Join-Path $TargetDir "scripts\timer.py"),
-            (Join-Path $TargetDir "scripts\checklist.py")
-        )
-        & $PyExe @PyArgs
-        if ($LASTEXITCODE -ne 0) {
-            Fail "Python syntax verification failed for installed helper scripts."
-        }
-        Write-Output "Verified Python 3.10+ helper scripts with $($PyCmd -join ' ')."
-    } else {
-        Write-Warning "Python 3.10+ not found on PATH. Install Python 3.10+ to run the local helper scripts."
+    if ($PyVerifiedMessage) {
+        Write-Output $PyVerifiedMessage
     }
 
     Write-Output 'Next step: open your subject folder in your agent and run $study-plan'

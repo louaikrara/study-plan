@@ -31,11 +31,21 @@ jobs:
       - name: Run unit and integration test suite
         run: python -m unittest discover -s tests -v
 
-      - name: Run repository audit
-        run: python tools/audit_repo.py
+      - name: Build deterministic release artifacts twice and compare SHA-256
+        shell: python
+        run: |
+          import pathlib, subprocess, sys, tempfile
+          subprocess.check_call([sys.executable, "tools/build_release.py", "--out-dir", "dist"])
+          with tempfile.TemporaryDirectory() as tmp:
+              subprocess.check_call([sys.executable, "tools/build_release.py", "--out-dir", tmp])
+              s1 = pathlib.Path("dist/SHA256SUMS.txt").read_text(encoding="utf-8")
+              s2 = (pathlib.Path(tmp) / "SHA256SUMS.txt").read_text(encoding="utf-8")
+              if s1 != s2:
+                  raise SystemExit(f"Non-deterministic SHA256SUMS.txt:\n{s1}\nvs\n{s2}")
+              print("Deterministic build OK:\n" + s1.strip())
 
-      - name: Build release artifacts
-        run: python tools/build_release.py --out-dir dist
+      - name: Run repository and archive audit
+        run: python tools/audit_repo.py --dist-dir dist
 
       - name: Bash syntax check and portable ZIP smoke test (Linux/macOS)
         if: runner.os != 'Windows'
@@ -47,8 +57,16 @@ jobs:
           SMOKE_DIR="$(mktemp -d)"
           trap 'rm -rf "$SMOKE_DIR"' EXIT
           ./install.sh --source "dist/study-plan-v${VERSION}.zip" --target "$SMOKE_DIR/Agent Skills/study-plan"
-          test -f "$SMOKE_DIR/Agent Skills/study-plan/SKILL.md"
-          test -f "$SMOKE_DIR/Agent Skills/study-plan/LICENSE"
+          python - "$SMOKE_DIR/Agent Skills/study-plan" <<'PYEOF'
+          import json, pathlib, sys
+          target = pathlib.Path(sys.argv[1])
+          manifest = json.loads(pathlib.Path("distribution-manifest.json").read_text(encoding="utf-8"))
+          expected = {rel for rel, entry in manifest["files"].items() if entry.get("local")} | {".study-plan-install.json"}
+          actual = {p.relative_to(target).as_posix() for p in target.rglob("*") if p.is_file()}
+          if actual != expected:
+              raise SystemExit(f"Installed manifest mismatch: missing={sorted(expected - actual)} extra={sorted(actual - expected)}")
+          print(f"Manifest smoke check OK ({len(actual)} files).")
+          PYEOF
           ./install.sh --uninstall --target "$SMOKE_DIR/Agent Skills/study-plan"
           test ! -e "$SMOKE_DIR/Agent Skills/study-plan"
 
@@ -68,8 +86,8 @@ jobs:
           try {
             $Target = Join-Path $SmokeDir "Agent Skills\study-plan"
             & .\install.ps1 -Source "dist\study-plan-v$Version.zip" -Target $Target
-            if (-not (Test-Path -LiteralPath (Join-Path $Target "SKILL.md"))) { throw "Missing SKILL.md" }
-            if (-not (Test-Path -LiteralPath (Join-Path $Target "LICENSE"))) { throw "Missing LICENSE" }
+            python -c "import json, pathlib, sys; target = pathlib.Path(sys.argv[1]); m = json.loads(pathlib.Path('distribution-manifest.json').read_text(encoding='utf-8')); exp = {k for k, v in m['files'].items() if v.get('local')} | {'.study-plan-install.json'}; act = {p.relative_to(target).as_posix() for p in target.rglob('*') if p.is_file()}; sys.exit(0 if act == exp else f'Mismatch: missing={sorted(exp-act)} extra={sorted(act-exp)}')" $Target
+            if ($LASTEXITCODE -ne 0) { throw "Installed manifest mismatch on Windows" }
             & .\install.ps1 -Uninstall -Target $Target
             if (Test-Path -LiteralPath $Target) { throw "Uninstall left target behind" }
           } finally {

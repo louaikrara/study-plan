@@ -8,7 +8,7 @@ set -euo pipefail
 REPO_OWNER="louaikrara"
 REPO_NAME="study-plan"
 SKILL_NAME="study-plan"
-DEFAULT_REF="v1.1.0"
+DEFAULT_REF="v1.2.0"
 
 ACTION="install"
 AGENT="agents"
@@ -35,8 +35,21 @@ SKILL_FILES=(
   "references/outputs.md"
   "references/planning.md"
   "scripts/checklist.py"
+  "scripts/checkpoints.py"
+  "scripts/curriculum.py"
+  "scripts/evidence.py"
+  "scripts/intake.py"
   "scripts/inventory.py"
+  "scripts/markdown_lint.py"
+  "scripts/mock_isolation.py"
+  "scripts/progress.py"
+  "scripts/queue_manager.py"
+  "scripts/review_flow.py"
+  "scripts/schedule.py"
+  "scripts/subject_state.py"
+  "scripts/synthesis.py"
   "scripts/timer.py"
+  "scripts/updates.py"
 )
 
 usage() {
@@ -53,7 +66,7 @@ Options:
                         antigravity  -> ~/.gemini/antigravity/skills/study-plan
   --skills-dir DIR    Parent skills directory (installs to DIR/study-plan)
   --target DIR        Exact destination directory for the skill
-  --ref REF           Git tag or branch to download (default: v1.1.0)
+  --ref REF           Git tag or branch to download (default: v1.2.0)
   --source PATH       Install from a local repo directory or portable .zip file
   --backup-dir DIR    Directory where backups of previous installs are stored
   --no-backup         Skip creating a backup before update or uninstall
@@ -63,8 +76,8 @@ Options:
   -h, --help          Show this help message and exit
 
 Examples:
-  curl -fsSL https://raw.githubusercontent.com/louaikrara/study-plan/v1.1.0/install.sh | bash
-  curl -fsSL https://raw.githubusercontent.com/louaikrara/study-plan/v1.1.0/install.sh | bash -s -- --agent codex
+  curl -fsSL https://raw.githubusercontent.com/louaikrara/study-plan/v1.2.0/install.sh | bash
+  curl -fsSL https://raw.githubusercontent.com/louaikrara/study-plan/v1.2.0/install.sh | bash -s -- --agent codex
   ./install.sh --source . --target "$HOME/.agents/skills/study-plan"
   ./install.sh --uninstall --agent agents
 EOF
@@ -436,6 +449,31 @@ cat > "$STAGE_DIR/.study-plan-install.json" <<EOF
 }
 EOF
 
+PY_VERIFIED=""
+if PY="$(find_python)"; then
+  if "$PY" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)' 2>/dev/null; then
+    PY_HELPERS=()
+    for rel in "${SKILL_FILES[@]}"; do
+      if [[ "$rel" == *.py ]]; then
+        PY_HELPERS+=("$STAGE_DIR/$rel")
+      fi
+    done
+    if [ "${#PY_HELPERS[@]}" -gt 0 ]; then
+      "$PY" - "${PY_HELPERS[@]}" <<'PYEOF'
+import pathlib, sys
+for path in sys.argv[1:]:
+    src = pathlib.Path(path).read_bytes()
+    compile(src, path, "exec")
+PYEOF
+      PY_VERIFIED="Verified ${#PY_HELPERS[@]} Python 3.10+ helper scripts with $PY."
+    fi
+  else
+    warn "Found $PY, but study-plan helper scripts require Python 3.10 or newer."
+  fi
+else
+  warn "Python 3.10+ not found on PATH. Install Python 3.10+ to run the local helper scripts."
+fi
+
 if [ -e "$TARGET_DIR" ]; then
   if [ ! -d "$TARGET_DIR" ] || [ -L "$TARGET_DIR" ]; then
     die "Target '$TARGET_DIR' exists and is not a regular directory."
@@ -451,19 +489,8 @@ mkdir -p "$PARENT_DIR"
 mv "$STAGE_DIR" "$TARGET_DIR"
 
 info "Installed study-plan v${INSTALLED_VERSION} to: $TARGET_DIR"
-
-if PY="$(find_python)"; then
-  if "$PY" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)' 2>/dev/null; then
-    "$PY" -m py_compile \
-      "$TARGET_DIR/scripts/inventory.py" \
-      "$TARGET_DIR/scripts/timer.py" \
-      "$TARGET_DIR/scripts/checklist.py"
-    info "Verified Python 3.10+ helper scripts with $PY."
-  else
-    warn "Found $PY, but study-plan helper scripts require Python 3.10 or newer."
-  fi
-else
-  warn "Python 3.10+ not found on PATH. Install Python 3.10+ to run the local helper scripts."
+if [ -n "$PY_VERIFIED" ]; then
+  info "$PY_VERIFIED"
 fi
 
 info "Next step: open your subject folder in your agent and run \$study-plan"

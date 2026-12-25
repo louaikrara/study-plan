@@ -19,24 +19,27 @@ Thank you for your interest in improving `study-plan`.
 
 ## Local Verification Before Opening a Pull Request
 
-Run the test suite and repository audit from the repository root:
+Run the test suite, deterministic release build, and repository audit from the repository root:
 
 ```bash
 python3 -m unittest discover -s tests -v
-python3 tools/audit_repo.py
+python3 tools/build_release.py --out-dir dist
+python3 tools/audit_repo.py --dist-dir dist
 ```
 
 On Windows PowerShell:
 
 ```powershell
 py -3 -m unittest discover -s tests -v
-py -3 tools/audit_repo.py
+py -3 tools/build_release.py --out-dir dist
+py -3 tools/audit_repo.py --dist-dir dist
 ```
 
 ### Checklist for Pull Requests
 
 - [ ] Runtime helpers in `scripts/` use Python 3.10+ standard library only.
+- [ ] Any added or removed runtime helper, reference, or asset is declared in `distribution-manifest.json` and kept in sync with `install.sh` and `install.ps1` (development-only files and local scripts stay out of `web`).
 - [ ] All file I/O uses explicit UTF-8 encoding and POSIX-style relative paths in generated Markdown links and JSON indexes.
 - [ ] Tests pass on all applicable platforms (Linux/macOS/Windows via CI).
-- [ ] `python3 tools/audit_repo.py` passes with zero warnings or findings.
+- [ ] `python3 tools/audit_repo.py --dist-dir dist` passes with zero warnings or findings.
 - [ ] `CHANGELOG.md` updated if user-facing behavior changed.
