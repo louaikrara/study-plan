@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -476,7 +477,14 @@ class TestIncrementalRefreshAndLinkRepair(unittest.TestCase):
             )
             plan_md_path.write_text(md_with_note, encoding="utf-8")
 
+            nested = {
+                ".exam-prep/exams/2023/statement.json": {"statement_sources": [exam_rel]},
+                ".exam-prep/courses/03/topics.json": {"locator": course_rel},
+            }
+            for name, record in nested.items():
+                subject_state.atomic_write_json(root / name, record)
             prior = {name: (root / name).read_bytes() for name in (
+                *nested,
                 ".exam-prep/inventory.json", ".exam-prep/course-map.json", ".exam-prep/student-profile.json",
                 ".exam-prep/planning/study-plan.json", ".exam-prep/synthesis/question-bank.json",
                 ".exam-prep/progress.json", "POO plan.md", "POO plan mobile.txt", "POO exam patterns.md",
@@ -486,6 +494,22 @@ class TestIncrementalRefreshAndLinkRepair(unittest.TestCase):
             new_exam_rel = "Exams/2023 Final [Renamed].pdf"
             (root / course_rel).rename(root / new_course_rel)
             (root / exam_rel).rename(root / new_exam_rel)
+
+            state_path = state_dir / "state.json"
+            state = json.loads(state_path.read_text())
+            subject_state.atomic_write_json(state_path, {**state, "execution": "interactive"})
+            blocked = subprocess.run(
+                [sys.executable, str(ROOT / "scripts/updates.py"), "plan", "--root", str(root)],
+                capture_output=True, text=True,
+            )
+            self.assertNotEqual(blocked.returncode, 0)
+            self.assertNotIn("Traceback", blocked.stderr)
+            failure = json.loads(blocked.stdout)
+            self.assertFalse(failure["ok"])
+            self.assertIn("adjudicated_plan", failure["failure"])
+            for name, body in prior.items():
+                self.assertEqual((root / name).read_bytes(), body, name)
+            subject_state.atomic_write_json(state_path, state)
 
             check_path = state_dir / "planning/final-check.json"
             check_record = check_path.read_bytes()
@@ -545,6 +569,9 @@ class TestIncrementalRefreshAndLinkRepair(unittest.TestCase):
             (root / new_course_rel).rename(root / course_rel)
             self.assertEqual(updates.rescan_and_plan(root)["status"], "lightweight_refresh_applied")
             snapshot, = set(history.iterdir()) - existing
+            for name in nested:
+                self.assertEqual((snapshot / name).read_bytes(), prior[name])
+            self.assertFalse((snapshot / ".exam-prep/history").exists())
             self.assertEqual((snapshot / "POO plan.md").read_text(), plan_md)
             self.assertEqual(json.loads((snapshot / ".exam-prep/course-map.json").read_text()), relinked_cm)
 

@@ -3014,6 +3014,8 @@ _REPORT_TEXT: dict[str, dict[str, str]] = {
         "format": "Format: {value}",
         "emphasized": "Emphasized: {value}",
         "excluded_req": "Excluded from required work: {value}",
+        "scope_topics": "In scope: {value}",
+        "hints": "Hints: {value}",
         "instructor_guidance": "Instructor guidance: {value}",
         "no_guidance": "No upcoming exam guidance supplied; priorities rely on historical evidence alone.",
         "h_gap": "Evidence gap",
@@ -3058,6 +3060,8 @@ _REPORT_TEXT: dict[str, dict[str, str]] = {
         "format": "Format : {value}",
         "emphasized": "Mis en avant : {value}",
         "excluded_req": "Exclu du travail requis : {value}",
+        "scope_topics": "Au programme : {value}",
+        "hints": "Indications : {value}",
         "instructor_guidance": "Consigne de l'enseignant : {value}",
         "no_guidance": "Aucune consigne fournie pour le prochain examen ; les priorités reposent uniquement sur les preuves historiques.",
         "h_gap": "Lacune de preuves",
@@ -3102,6 +3106,8 @@ _REPORT_TEXT: dict[str, dict[str, str]] = {
         "format": "الصيغة: {value}",
         "emphasized": "الموضوعات المؤكَّد عليها: {value}",
         "excluded_req": "مستبعد من العمل المطلوب: {value}",
+        "scope_topics": "المواضيع المقررة: {value}",
+        "hints": "تلميحات: {value}",
         "instructor_guidance": "توجيه الأستاذ: {value}",
         "no_guidance": "لم تُقدَّم توجيهات للامتحان القادم؛ تعتمد الأولويات على الأدلة التاريخية فقط.",
         "h_gap": "فجوة في الأدلة",
@@ -3138,6 +3144,70 @@ _REPORT_TEXT: dict[str, dict[str, str]] = {
         "var_sep": "؛ ",
     },
 }
+
+
+_PRIORITY_TIERS = {
+    "french": {"core": "essentielle", "high": "élevée", "partial": "partielle",
+               "supporting": "complémentaire", "optional": "facultative", "omitted": "écartée"},
+    "arabic": {"core": "أساسية", "high": "عالية", "partial": "جزئية",
+               "supporting": "مساندة", "optional": "اختيارية", "omitted": "مستبعدة"},
+}
+
+# Match whole generated clauses in saved priorities. Leave editorial reasons intact.
+_PRIORITY_REASONS = (
+    (r"recurring across (\d+) of (\d+) readable sitting\(s\)",
+     "récurrent dans {} examens lisibles sur {}", "متكرر في {} من أصل {} امتحانات مقروءة"),
+    (r"observed once \(single observation; not claimed as recurring\)",
+     "observé une seule fois, récurrence non établie", "ظهر مرة واحدة، فلا يمكن تأكيد تكراره"),
+    (r"no confirmed readable occurrence",
+     "aucune occurrence lisible confirmée", "لا ظهور مؤكد في الامتحانات المقروءة"),
+    (r"([\d.]+) direct mark\(s\) observed",
+     "points attribués directement : {}", "النقاط المباشرة المرصودة: {}"),
+    (r"participates in shared mark pool\(s\) (.*?) \(up to ([\d.]+), not exclusive\)",
+     "barème partagé {} (jusqu’à {} points non exclusifs)", "نقاط مشتركة ضمن {} (حتى {} نقاط غير حصرية)"),
+    (r"latest observed year (\d+)", "dernière apparition en {}", "آخر ظهور عام {}"),
+    (r"prerequisite for (\d+) downstream topic\(s\)",
+     "prérequis pour {} thèmes", "متطلب سابق لعدد من المواضيع: {}"),
+    (r"flagged as weak topic in student profile",
+     "point faible selon le profil étudiant", "نقطة ضعف حسب ملف الطالب"),
+    (r"reported as mastered in student profile",
+     "maîtrisé selon le profil étudiant", "متقن حسب ملف الطالب"),
+    (r"requires transfer practice across changed TD/TP conditions",
+     "à pratiquer dans des conditions de TD/TP différentes", "يتطلب التدريب في ظروف مختلفة في TD/TP"),
+    (r"combined repetition requiring combined practice or explicit missing-transfer disclosure",
+     "combinaison récurrente à pratiquer ensemble ou à signaler comme non travaillée",
+     "نمط مركب متكرر يتطلب تدريبًا مشتركًا أو توضيح غياب هذا التدريب"),
+    (r"(\d+) indeterminate sitting\(s\) limit confidence",
+     "{} examens indéterminés limitent la confiance", "عدد الامتحانات غير المحسومة التي تحد من الثقة: {}"),
+    (r"excluded by upcoming exam guidance \(historical counts preserved\)",
+     "exclu selon les consignes du prochain examen (historique inchangé)",
+     "مستبعد وفق توجيهات الامتحان القادم (دون تغيير الأعداد التاريخية)"),
+    (r"emphasized by upcoming exam guidance",
+     "mis en avant dans les consignes du prochain examen", "أكدت عليه توجيهات الامتحان القادم"),
+)
+
+
+def _priority_reason(reason: str, language: str) -> str:
+    if language == "english":
+        return reason
+    translated = []
+    remaining = reason
+    while remaining:
+        for pattern, french, arabic in _PRIORITY_REASONS:
+            match = re.match(pattern + r"(?:; |$)", remaining)
+            if match:
+                translated.append((french if language == "french" else arabic).format(*match.groups()))
+                remaining = remaining[match.end():]
+                break
+        else:
+            return reason
+    return ("، " if language == "arabic" else ", ").join(translated)
+
+
+def exclusion_detail(reason: str, language: str) -> str:
+    if reason.strip() in {"", "excluded", "excluded by exam guidance", "excluded by upcoming exam guidance"}:
+        return _REPORT_TEXT[language]["default_excl_reason"]
+    return reason
 
 
 def render_module_exam_patterns_md(
@@ -3252,18 +3322,26 @@ def render_module_exam_patterns_md(
         labels = sorted(g_excl_topics | g_excl_fams)
         lines.append(_bullet(tx["excluded_req"].format(value=tx["sep"].join(_tok(_sanitize_md_inline(x)) for x in labels))))
         has_guidance = True
-    notes = norm_guidance.get("instructor_notes")
-    if isinstance(notes, str) and notes.strip():
-        lines.append(_bullet(tx["instructor_guidance"].format(value=_tok(_sanitize_md_inline(notes)))))
+    for field in ("scope_topics", "hints"):
+        if norm_guidance[field]:
+            value = tx["sep"].join(_tok(_sanitize_md_inline(x)) for x in norm_guidance[field])
+            lines.append(_bullet(tx[field].format(value=value)))
+            has_guidance = True
+    if norm_guidance["professor_messages"]:
+        message = _tok(_sanitize_md_inline(norm_guidance["professor_messages"]))
+        lines.append(_bullet(tx["instructor_guidance"].format(value=message)))
         has_guidance = True
-    elif isinstance(notes, list):
-        for n in notes:
-            if str(n).strip():
-                lines.append(_bullet(tx["instructor_guidance"].format(value=_tok(_sanitize_md_inline(str(n))))))
-                has_guidance = True
     if not has_guidance:
         lines.append(_bullet(tx["no_guidance"]))
     lines.append("")
+
+    def _statement_refs(assessment: dict[str, Any]) -> str:
+        sources = assessment.get("statement_sources") or [assessment.get("source_locator")]
+        label = assessment.get("sitting_id") or assessment.get("canonical_assessment_id")
+        return tx["sep"].join(
+            markdown_lint.format_source_ref_md(source, label=label, root=canonical_root, lang=base_lang)
+            for source in dict.fromkeys(sources)
+        )
 
     # Unusable papers / evidence gap disclosure (no fabricated ratios)
     if not any_readable:
@@ -3275,12 +3353,7 @@ def render_module_exam_patterns_md(
             _bullet(tx["no_ratio_notice"]),
         ])
         for a in unreadable_assessments:
-            ref_str = markdown_lint.format_source_ref_md(
-                a.get("source_locator"),
-                label=str(a.get("sitting_id") or a.get("canonical_assessment_id") or "unreadable paper"),
-                root=canonical_root,
-                lang=base_lang,
-            )
+            ref_str = _statement_refs(a)
             lines.append(_bullet(tx["unreadable_paper"].format(ref=ref_str)))
         for src in unattr_indet:
             ref_str = markdown_lint.format_source_ref_md(src, root=canonical_root, lang=base_lang)
@@ -3349,7 +3422,10 @@ def render_module_exam_patterns_md(
         raw_label = _sanitize_md_inline(str(pri.get("label") or fam.get("label") or f_entry.get("label") or fid))
         rank = pri.get("rank", "-")
         tier = _sanitize_md_inline(str(pri.get("tier") or "partial"))
-        tier_reason = _sanitize_md_inline(str(pri.get("tier_reason") or tx["default_tier_reason"]))
+        tier = _PRIORITY_TIERS.get(base_lang, {}).get(tier, tier)
+        tier_reason = _sanitize_md_inline(_priority_reason(
+            str(pri.get("tier_reason") or tx["default_tier_reason"]), base_lang
+        ))
         topic_ids = sorted({str(t).strip() for t in (pri.get("topic_ids") or fam.get("topic_ids") or ()) if str(t).strip()})
 
         pres = int(f_entry.get("total_present_sittings", 0))
@@ -3432,7 +3508,7 @@ def render_module_exam_patterns_md(
             sit_val = ", ".join(sorted(sittings_set))
             lines.append(_bullet(tx["sittings"].format(value=_tok(sit_val))))
         if is_excl:
-            lines.append(_bullet(tx["guidance_excl"].format(reason=_tok(_sanitize_md_inline(excl_reason)))))
+            lines.append(_bullet(tx["guidance_excl"].format(reason=_tok(_sanitize_md_inline(exclusion_detail(excl_reason, base_lang))))))
         elif is_emph:
             lines.append(_bullet(tx["guidance_emph"]))
         else:
@@ -3470,12 +3546,7 @@ def render_module_exam_patterns_md(
     if unreadable_assessments or unattr_indet:
         lines.extend([_heading("##", tx_h["h_gaps"]), ""])
         for a in unreadable_assessments:
-            ref_str = markdown_lint.format_source_ref_md(
-                a.get("source_locator"),
-                label=str(a.get("sitting_id") or a.get("canonical_assessment_id") or "unreadable paper"),
-                root=canonical_root,
-                lang=base_lang,
-            )
+            ref_str = _statement_refs(a)
             lines.append(_bullet(tx["unreadable_paper_excl"].format(ref=ref_str)))
         for src in unattr_indet:
             ref_str = markdown_lint.format_source_ref_md(src, root=canonical_root, lang=base_lang)

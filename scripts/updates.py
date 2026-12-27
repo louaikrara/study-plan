@@ -1324,7 +1324,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "plan":
         try:
             result = rescan_and_plan(args.root or Path.cwd(), final_check_policy=args.final_check_policy)
-        except (OSError, KeyError, ValueError, TypeError) as exc:
+        except (OSError, KeyError, ValueError, TypeError, review_flow.GateBlockedError) as exc:
             print(json.dumps({"ok": False, "failure": str(exc)}, ensure_ascii=False))
             return 1
         print(json.dumps({"ok": True, **result}, ensure_ascii=False))

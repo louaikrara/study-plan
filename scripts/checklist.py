@@ -1551,6 +1551,7 @@ _MODULE_TEXT: dict[str, dict[str, str]] = {
         "h_optional": "Optional work",
         "h_excluded": "Excluded by exam guidance",
         "h_gaps": "Evidence gaps",
+        "note": "Note",
         "hist_suffix": " (historical: {present}/{readable} exams)",
     },
     "french": {
@@ -1567,6 +1568,7 @@ _MODULE_TEXT: dict[str, dict[str, str]] = {
         "h_optional": "Travail optionnel",
         "h_excluded": "Exclu selon les consignes d'examen",
         "h_gaps": "Lacunes de preuves",
+        "note": "Remarque",
         "hist_suffix": " (historique : {present}/{readable} examens)",
     },
     "arabic": {
@@ -1583,6 +1585,7 @@ _MODULE_TEXT: dict[str, dict[str, str]] = {
         "h_optional": "عمل اختياري",
         "h_excluded": "مستبعد وفق توجيهات الامتحان",
         "h_gaps": "فجوات في الأدلة",
+        "note": "ملاحظة",
         "hist_suffix": " (تاريخيًا: {present}/{readable} امتحانات)",
     },
 }
@@ -1985,7 +1988,7 @@ def render_module_outputs(
                 task_notes.append(clean_note)
         for note in task_notes:
             note_disp = markdown_lint.bidi_format_mixed(note, rtl=base_rtl)
-            note_body = _base_line(f"Note — {note_disp}")
+            note_body = _base_line(f"{tx['note']} — {note_disp}")
             plan_lines.append(f"  - {note_body}")
             mobile_lines.append(f"  {note_body}")
     strategy_label = _sanitize_module_text(study_plan.get("strategy") or "80/20")
@@ -2068,7 +2071,7 @@ def render_module_outputs(
                 rtl=base_rtl,
             )
             ex_reason = markdown_lint.bidi_format_mixed(
-                _sanitize_module_text(ex.get("reason") or "excluded"),
+                _sanitize_module_text(synthesis.exclusion_detail(str(ex.get("reason") or ""), base_lang)),
                 rtl=base_rtl,
             )
             hist = ex.get("historical_recurrence")

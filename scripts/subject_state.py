@@ -469,8 +469,9 @@ def snapshot_subject(root: Path) -> Path | None:
     backup = base / "history" / stamp
     paths = [root / name for name in owned if Path(name).name == name]
     paths.extend(base.iterdir())
-    for folder in ("planning", "synthesis", "reports", "evidence"):
-        paths.extend((base / folder).rglob("*"))
+    for folder in ("planning", "synthesis", "reports", "evidence", "exams", "courses"):
+        if not (base / folder).is_symlink():
+            paths.extend((base / folder).rglob("*"))
     for path in paths:
         if path.is_symlink() or not path.is_file():
             continue

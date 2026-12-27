@@ -150,8 +150,9 @@ def parse_checklist_progress(
                 continue
             if line.startswith("  - "):
                 body = line[4:]
-                if body.startswith("Note — "):
-                    _add_note(current, body[len("Note — ") :])
+                note = _BIDI_RE.sub("", body)
+                if note.startswith(("Note — ", "Remarque — ", "ملاحظة — ")):
+                    _add_note(current, note.partition(" — ")[2])
                 elif body.startswith(gen_prefixes):
                     continue
                 elif _MD_LINK_RE.match(body.strip()):
@@ -190,8 +191,9 @@ def parse_checklist_progress(
                 continue
             if line.startswith("  "):
                 body = line[2:]
-                if body.startswith("Note — "):
-                    _add_note(current, body[len("Note — ") :])
+                note = _BIDI_RE.sub("", body)
+                if note.startswith(("Note — ", "Remarque — ", "ملاحظة — ")):
+                    _add_note(current, note.partition(" — ")[2])
                     in_note = True
                 elif body.startswith("Note:") or body.startswith("Notes:"):
                     _add_note(current, body.split(":", 1)[1])

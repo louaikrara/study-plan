@@ -341,6 +341,96 @@ def _build_multilingual_fixture(
 
 
 class TestMultilingualExamPatternsReport(unittest.TestCase):
+    def test_sole_guidance_precedes_history(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _, products, _ = _build_multilingual_fixture(root)
+            for key, value, label in (
+                ("professor_messages", "Trace dispatch", "Consigne de l'enseignant"),
+                ("scope_topics", ["Polymorphism"], "Au programme"),
+                ("hints", ["Read TD4"], "Indications"),
+            ):
+                with self.subTest(key=key):
+                    report = synthesis.render_module_exam_patterns_md(
+                        products, module_name="POO", root=root, output_language="french",
+                        exam_guidance={key: value}, write=False)
+                    guidance, history = report.split("\n## ", 2)[1:]
+                    self.assertIn(label, guidance)
+                    self.assertNotIn("Aucune consigne", guidance)
+                    content = value if isinstance(value, str) else value[0]
+                    self.assertIn(content, guidance)
+                    self.assertNotIn(content, history)
+
+    def test_gap_links_original_statements_without_page_guesses(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for only_gap in (True, False):
+                with self.subTest(only_gap=only_gap):
+                    _, products, _ = _build_multilingual_fixture(root, unusable_only=only_gap)
+                    products["question_bank"]["assessments"].append({
+                        "sitting_id": "scan-B", "readability": "indeterminate",
+                        "statement_sources": ["Exams/2025 exam (S1).pdf", "Exams/2023 exam [Final].pdf",
+                                              "Exams/missing.pdf"],
+                    })
+                    report = synthesis.render_module_exam_patterns_md(
+                        products, module_name="POO", root=root, output_language="arabic", write=False)
+                    gap = report.rsplit("\n## ", 1)[1]
+                    self.assertIn("](Exams/2025%20exam%20%28S1%29.pdf)", gap)
+                    self.assertIn("](Exams/2023%20exam%20%5BFinal%5D.pdf)", gap)
+                    self.assertIn("مرجع مفقود", gap)
+                    self.assertNotIn("#page=", gap)
+                    self.assertNotIn("](Exams/missing.pdf)", gap)
+
+    def test_localized_notes_round_trip_and_default_exclusions(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            course, products, profile = _build_multilingual_fixture(root)
+            plan = synthesis.build_study_plan(products, strategy="80/20", course_map=course, profile=profile)
+            plan["excluded"].append({"title": "Streams", "reason": "excluded by exam guidance"})
+            task_id = plan["tasks"][0]["id"]
+            for language, prefix, exclusion in (
+                ("french", "Remarque", "exclu selon les consignes"),
+                ("arabic", "ملاحظة", "مستبعد وفق توجيهات"),
+                ("custom", "ملاحظة", "مستبعد وفق توجيهات"),
+            ):
+                with self.subTest(language=language):
+                    outputs, _ = checklist.render_module_outputs(
+                        root=root, module_name="POO", study_plan=plan, synthesis_products=products,
+                        notes_by_id={task_id: ["Keep TD4"]}, output_language=language,
+                        language_mix_instructions="Arabic prose with French technical terms" if language == "custom" else None)
+                    for name in ("POO plan.md", "POO plan mobile.txt"):
+                        body = outputs[name]
+                        self.assertIn(prefix + " — ", body)
+                        self.assertIn(exclusion, body)
+                        self.assertNotIn("excluded by exam guidance", body)
+                        self.assertIn("excluded by professor message", body)
+                        self.assertEqual(progress.parse_checklist_progress(body)["notes"][task_id], ["Keep TD4"])
+
+    def test_generated_priorities_localize_without_translating_custom_reasons(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _, products, _ = _build_multilingual_fixture(root)
+            priorities = products["topic_priorities"]["priorities"]
+            priorities[1]["tier_reason"] = "observed once (single observation; not claimed as recurring)"
+            priorities[2]["tier_reason"] = "Focus on IOException"
+            priorities[2]["omission"]["reason"] = "excluded by exam guidance"
+            for language, tier, once, recurring in (
+                ("french", "essentielle", "une seule fois", "récurrent"),
+                ("arabic", "أساسية", "مرة واحدة", "متكرر"),
+                ("custom", "essentielle", "une seule fois", "récurrent"),
+            ):
+                with self.subTest(language=language):
+                    report = synthesis.render_module_exam_patterns_md(
+                        products, module_name="POO", root=root, output_language=language,
+                        language_mix_instructions="French prose with Arabic headings" if language == "custom" else None,
+                        write=False)
+                    for expected in (tier, once, recurring, "Focus on IOException", "Method overriding"):
+                        self.assertIn(expected, report)
+                    for generated in ("core", "omitted", "observed once", "single observation", "recurring across",
+                                      "latest observed year", "upcoming exam guidance", "excluded by exam guidance"):
+                        self.assertNotIn(generated, report)
+                    _assert_balanced_bidi_isolates(self, report)
+
     def test_build_study_plan_carries_language_fields(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
