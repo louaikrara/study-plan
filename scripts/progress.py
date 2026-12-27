@@ -20,8 +20,12 @@ PROGRESS_FILENAME = "progress.json"
 NOTES_ARCHIVE_FILENAME = "student-notes.md"
 LEGACY_SCHEMA_VERSION = "1.1.0"
 _ID = r"[A-Za-z0-9][A-Za-z0-9._-]*"
+_MOD_ID = r"[A-Za-z][A-Za-z0-9._-]*\d[A-Za-z0-9._-]*"
+_BIDI_RE = re.compile(r"[\u200e\u200f\u2066-\u2069]")
 _MD_TASK_RE = re.compile(r"^- \[([xX ])\] (" + _ID + r") \((\d+) min\) (.+)$")
 _TXT_TASK_RE = re.compile(r"^\[([xX ])\] (" + _ID + r") \((\d+) min\) (.+)$")
+_MODULE_MD_TASK_RE = re.compile(r"^- \[([xX ])\] (" + _MOD_ID + r") (.+)$")
+_MODULE_TXT_TASK_RE = re.compile(r"^\[([xX ])\] (" + _MOD_ID + r") (.+)$")
 _REV_LINE_RE = re.compile(r"^Revision: ([1-9]\d*)$")
 _MD_LINK_RE = re.compile(r"^\[[^\]]*\]\([^)]*\)(\s.*)?$")
 _REF_EXT_RE = re.compile(r"\.(?:md|txt|pdf|png|jpe?g|gif|bmp|webp|csv|json|tex|html?)$", re.I)
@@ -80,14 +84,29 @@ def parse_checklist_progress(
     lines = cleaned.splitlines()
     revision = _parse_revision(lines)
 
+    clean_lines = [_BIDI_RE.sub("", line) for line in lines]
     detected = fmt
+    use_module_re = False
     if detected == "auto":
-        if any(_MD_TASK_RE.match(line) for line in lines):
+        if any(_MD_TASK_RE.match(line) for line in clean_lines):
             detected = "md"
-        elif any(_TXT_TASK_RE.match(line) for line in lines):
+        elif any(_TXT_TASK_RE.match(line) for line in clean_lines):
             detected = "txt"
+        elif any(_MODULE_MD_TASK_RE.match(line) for line in clean_lines):
+            detected = "md"
+            use_module_re = True
+        elif any(_MODULE_TXT_TASK_RE.match(line) for line in clean_lines):
+            detected = "txt"
+            use_module_re = True
         else:
             detected = "md"
+    elif detected == "md" and not any(_MD_TASK_RE.match(line) for line in clean_lines):
+        use_module_re = any(_MODULE_MD_TASK_RE.match(line) for line in clean_lines)
+    elif detected == "txt" and not any(_TXT_TASK_RE.match(line) for line in clean_lines):
+        use_module_re = any(_MODULE_TXT_TASK_RE.match(line) for line in clean_lines)
+
+    md_task_pat = _MODULE_MD_TASK_RE if use_module_re else _MD_TASK_RE
+    txt_task_pat = _MODULE_TXT_TASK_RE if use_module_re else _TXT_TASK_RE
 
     task_ids: list[str] = []
     checked: list[str] = []
@@ -115,7 +134,7 @@ def parse_checklist_progress(
                 continue
             if in_fence:
                 continue
-            tm = _MD_TASK_RE.match(line)
+            tm = md_task_pat.match(_BIDI_RE.sub("", line))
             if tm:
                 current = tm.group(2)
                 task_ids.append(current)
@@ -150,7 +169,7 @@ def parse_checklist_progress(
                 current = None
                 in_note = False
                 continue
-            tm = _TXT_TASK_RE.match(line)
+            tm = txt_task_pat.match(_BIDI_RE.sub("", line))
             if tm:
                 current = tm.group(2)
                 task_ids.append(current)

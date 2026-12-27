@@ -2985,6 +2985,142 @@ def render_exam_patterns_md(
     return md
 
 
+_REPORT_TEXT: dict[str, dict[str, str]] = {
+    "english": {
+        "title": "{module} Exam Patterns",
+        "intro1": "Detailed question-type recurrence, variants, and linked past-exam evidence.",
+        "intro2": "Historical recurrence counts are reported separately from upcoming exam guidance.",
+        "mix_note": "Language mix: {instructions}",
+        "h_guidance": "Upcoming exam guidance",
+        "format": "Format: {value}",
+        "emphasized": "Emphasized: {value}",
+        "excluded_req": "Excluded from required work: {value}",
+        "instructor_guidance": "Instructor guidance: {value}",
+        "no_guidance": "No upcoming exam guidance supplied; priorities rely on historical evidence alone.",
+        "h_gap": "Evidence gap",
+        "h_gaps": "Evidence gaps",
+        "unusable_notice": "Past papers were found ({count} assessment(s)), but none are readable and comparable enough to establish a frequency denominator.",
+        "no_ratio_notice": "No recurrence ratio is reported until readable comparable papers are supplied.",
+        "unreadable_paper": "Unreadable paper: {ref}",
+        "unreadable_source": "Unreadable source: {ref}",
+        "unreadable_paper_excl": "Unreadable paper excluded from denominator: {ref}",
+        "unreadable_source_excl": "Unreadable source excluded from denominator: {ref}",
+        "h_hist_by_topic": "Historical evidence by topic",
+        "ratio": "{pres}/{read} exams",
+        "ratio_insufficient": "insufficient evidence (no readable denominator)",
+        "indet_excl": ", {indet} unreadable excluded",
+        "indet_paren": " ({indet} unreadable excluded)",
+        "h_question_types": "Question types",
+        "topic": "Topic: {value}",
+        "priority": "Priority: {tier} — {reason}",
+        "hist_evidence": "Historical evidence: **{ratio}**",
+        "years": "Years: {value}",
+        "sittings": "Sittings: {value}",
+        "guidance_excl": "Upcoming exam guidance: excluded from required work ({reason}); historical count unchanged.",
+        "guidance_emph": "Upcoming exam guidance: emphasized for upcoming exam; historical count unchanged.",
+        "guidance_none": "Upcoming exam guidance: none affecting this question type.",
+        "formulation": "Typical formulation: {value}",
+        "variants": "Meaningful variants: {value}",
+        "single_variant": "single observed formulation",
+        "linked_evidence": "Linked evidence:",
+        "missing_ev": "Linked evidence: Missing reference (no question locator recorded)",
+        "year_exam": "{year} exam",
+        "default_excl_reason": "excluded by upcoming exam guidance",
+        "default_tier_reason": "evidenced priority",
+        "sep": ", ",
+        "var_sep": "; ",
+    },
+    "french": {
+        "title": "Motifs d'examen {module}",
+        "intro1": "Récurrence détaillée par type de question, variantes et preuves d'examens antérieurs liées.",
+        "intro2": "Les comptages historiques de récurrence sont présentés séparément des consignes pour le prochain examen.",
+        "mix_note": "Mélange linguistique : {instructions}",
+        "h_guidance": "Consignes pour le prochain examen",
+        "format": "Format : {value}",
+        "emphasized": "Mis en avant : {value}",
+        "excluded_req": "Exclu du travail requis : {value}",
+        "instructor_guidance": "Consigne de l'enseignant : {value}",
+        "no_guidance": "Aucune consigne fournie pour le prochain examen ; les priorités reposent uniquement sur les preuves historiques.",
+        "h_gap": "Lacune de preuves",
+        "h_gaps": "Lacunes de preuves",
+        "unusable_notice": "Des sujets antérieurs ont été trouvés ({count} épreuve(s)), mais aucun n'est suffisamment lisible et comparable pour établir un dénominateur de fréquence.",
+        "no_ratio_notice": "Aucun ratio de récurrence n'est publié tant que des sujets lisibles et comparables ne sont pas fournis.",
+        "unreadable_paper": "Sujet illisible : {ref}",
+        "unreadable_source": "Source illisible : {ref}",
+        "unreadable_paper_excl": "Sujet illisible exclu du dénominateur : {ref}",
+        "unreadable_source_excl": "Source illisible exclue du dénominateur : {ref}",
+        "h_hist_by_topic": "Preuves historiques par thème",
+        "ratio": "{pres}/{read} examens",
+        "ratio_insufficient": "preuves insuffisantes (aucun dénominateur lisible)",
+        "indet_excl": ", {indet} illisible(s) exclu(s)",
+        "indet_paren": " ({indet} illisible(s) exclu(s))",
+        "h_question_types": "Types de questions",
+        "topic": "Thème : {value}",
+        "priority": "Priorité : {tier} — {reason}",
+        "hist_evidence": "Preuves historiques : **{ratio}**",
+        "years": "Années : {value}",
+        "sittings": "Sessions : {value}",
+        "guidance_excl": "Consignes pour le prochain examen : exclu du travail requis ({reason}) ; le comptage historique reste inchangé.",
+        "guidance_emph": "Consignes pour le prochain examen : mis en avant pour le prochain examen ; le comptage historique reste inchangé.",
+        "guidance_none": "Consignes pour le prochain examen : aucune ne concerne ce type de question.",
+        "formulation": "Formulation typique : {value}",
+        "variants": "Variantes significatives : {value}",
+        "single_variant": "formulation unique observée",
+        "linked_evidence": "Preuves liées :",
+        "missing_ev": "Preuves liées : Référence manquante (aucun emplacement de question enregistré)",
+        "year_exam": "examen {year}",
+        "default_excl_reason": "exclu selon les consignes du prochain examen",
+        "default_tier_reason": "priorité étayée",
+        "sep": ", ",
+        "var_sep": " ; ",
+    },
+    "arabic": {
+        "title": "أنماط امتحانات {module}",
+        "intro1": "تكرار مفصل لأنواع الأسئلة وتنويعاتها والأدلة المرتبطة من الامتحانات السابقة.",
+        "intro2": "تُعرض إحصاءات التكرار التاريخي بشكل منفصل عن توجيهات الامتحان القادم.",
+        "mix_note": "مزيج اللغة: {instructions}",
+        "h_guidance": "توجيهات الامتحان القادم",
+        "format": "الصيغة: {value}",
+        "emphasized": "الموضوعات المؤكَّد عليها: {value}",
+        "excluded_req": "مستبعد من العمل المطلوب: {value}",
+        "instructor_guidance": "توجيه الأستاذ: {value}",
+        "no_guidance": "لم تُقدَّم توجيهات للامتحان القادم؛ تعتمد الأولويات على الأدلة التاريخية فقط.",
+        "h_gap": "فجوة في الأدلة",
+        "h_gaps": "فجوات في الأدلة",
+        "unusable_notice": "تم العثور على أوراق امتحانات سابقة ({count})، لكن لا توجد أوراق مقروءة وقابلة للمقارنة بما يكفي لتحديد مقام للتكرار.",
+        "no_ratio_notice": "لا تُعرض نسبة تكرار حتى تُقدَّم أوراق امتحانات مقروءة وقابلة للمقارنة.",
+        "unreadable_paper": "ورقة غير مقروءة: {ref}",
+        "unreadable_source": "مصدر غير مقروء: {ref}",
+        "unreadable_paper_excl": "ورقة غير مقروءة مستبعدة من المقام: {ref}",
+        "unreadable_source_excl": "مصدر غير مقروء مستبعد من المقام: {ref}",
+        "h_hist_by_topic": "الأدلة التاريخية حسب الموضوع",
+        "ratio": "{pres}/{read} امتحانات",
+        "ratio_insufficient": "أدلة غير كافية (لا يوجد مقام مقروء)",
+        "indet_excl": "، {indet} غير مقروءة مستبعدة",
+        "indet_paren": " ({indet} غير مقروءة مستبعدة)",
+        "h_question_types": "أنواع الأسئلة",
+        "topic": "الموضوع: {value}",
+        "priority": "الأولوية: {tier} — {reason}",
+        "hist_evidence": "الأدلة التاريخية: **{ratio}**",
+        "years": "السنوات: {value}",
+        "sittings": "الدورات: {value}",
+        "guidance_excl": "توجيهات الامتحان القادم: مستبعد من العمل المطلوب ({reason})؛ لم يتغير العدد التاريخي.",
+        "guidance_emph": "توجيهات الامتحان القادم: مؤكَّد عليه للامتحان القادم؛ لم يتغير العدد التاريخي.",
+        "guidance_none": "توجيهات الامتحان القادم: لا يوجد ما يؤثر على هذا النوع من الأسئلة.",
+        "formulation": "الصياغة النموذجية: {value}",
+        "variants": "التنويعات المهمة: {value}",
+        "single_variant": "صياغة واحدة مرصودة",
+        "linked_evidence": "الأدلة المرتبطة:",
+        "missing_ev": "الأدلة المرتبطة: مرجع مفقود (لا يوجد موقع سؤال مسجَّل)",
+        "year_exam": "امتحان {year}",
+        "default_excl_reason": "مستبعد وفق توجيهات الامتحان القادم",
+        "default_tier_reason": "أولوية مدعومة بالأدلة",
+        "sep": "، ",
+        "var_sep": "؛ ",
+    },
+}
+
+
 def render_module_exam_patterns_md(
     synthesis: dict[str, dict[str, Any]],
     *,
@@ -2996,8 +3132,10 @@ def render_module_exam_patterns_md(
     revision: int = 1,
     dependencies: list[str] | tuple[str, ...] = (),
     owner_role: str = "parent",
+    output_language: str | None = None,
+    language_mix_instructions: str | None = None,
 ) -> str:
-    """Render <Module> exam patterns.md with linked evidence and guidance separated from history (#23)."""
+    """Render <Module> exam patterns.md with linked evidence and guidance separated from history (#23, #24)."""
     report_name = subject_state.module_output_names(module_name, include_report=True)["report"]
     if write:
         checkpoints.require_parent_writer(owner_role, report_name)
@@ -3012,6 +3150,32 @@ def render_module_exam_patterns_md(
     is_no_exam = bool(tp.get("is_no_exam") or freq.get("is_no_exam") or not assessments)
     if is_no_exam:
         raise ValueError("Cannot render exam patterns report when no past papers are available.")
+
+    lang_cfg = markdown_lint.resolve_language_config(
+        output_language if output_language is not None else tp.get("output_language"),
+        language_mix_instructions if language_mix_instructions is not None else tp.get("language_mix_instructions"),
+    )
+    base_lang = lang_cfg["base"]
+    head_lang = lang_cfg["headings"]
+    sum_lang = lang_cfg["summaries"]
+    base_rtl = base_lang == "arabic"
+    head_rtl = head_lang == "arabic"
+    sum_rtl = sum_lang == "arabic"
+    tx = _REPORT_TEXT[base_lang]
+    tx_h = _REPORT_TEXT[head_lang]
+    tx_s = _REPORT_TEXT[sum_lang]
+
+    def _tok(val: str, *, rtl: bool = base_rtl) -> str:
+        return markdown_lint.bidi_format_mixed(val, rtl=rtl)
+
+    def _line(text: str, *, rtl: bool = base_rtl) -> str:
+        return markdown_lint.bidi_rtl_line(text) if rtl else text
+
+    def _heading(level: str, text: str, *, rtl: bool = head_rtl) -> str:
+        return f"{level} {_line(text, rtl=rtl)}"
+
+    def _bullet(text: str, *, rtl: bool = base_rtl) -> str:
+        return f"- {_line(text, rtl=rtl)}"
 
     canonical_root = Path(root).resolve() if root is not None else None
     norm_guidance = _normalize_exam_guidance(
@@ -3044,59 +3208,64 @@ def render_module_exam_patterns_md(
         or bool(a.get("indeterminate"))
     ]
 
+    mod_disp = _tok(_sanitize_md_inline(module_name), rtl=head_rtl)
     lines: list[str] = [
-        f"# {_sanitize_md_inline(module_name)} Exam Patterns",
+        _heading("#", tx_h["title"].format(module=mod_disp)),
         "",
-        "Detailed question-type recurrence, variants, and linked past-exam evidence.",
-        "Historical recurrence counts are reported separately from upcoming exam guidance.",
-        "",
+        _line(tx["intro1"]),
+        _line(tx["intro2"]),
     ]
+    if lang_cfg["mode"] == "custom" and lang_cfg["mix_instructions"]:
+        lines.append(_line(tx["mix_note"].format(instructions=_tok(_sanitize_md_inline(lang_cfg["mix_instructions"])))))
+    lines.append("")
 
     # Upcoming exam guidance section (distinct from historical evidence)
-    lines.extend(["## Upcoming exam guidance", ""])
+    lines.extend([_heading("##", tx_h["h_guidance"]), ""])
     has_guidance = False
     if norm_guidance["exam_format"].casefold() not in {"", "unknown"}:
-        lines.append(f"- Format: {_sanitize_md_inline(norm_guidance['exam_format'])}")
+        lines.append(_bullet(tx["format"].format(value=_tok(_sanitize_md_inline(norm_guidance["exam_format"])))))
         has_guidance = True
     if g_emph_topics or g_emph_fams:
         labels = sorted(g_emph_topics | g_emph_fams)
-        lines.append("- Emphasized: " + ", ".join(_sanitize_md_inline(x) for x in labels))
+        lines.append(_bullet(tx["emphasized"].format(value=tx["sep"].join(_tok(_sanitize_md_inline(x)) for x in labels))))
         has_guidance = True
     if g_excl_topics or g_excl_fams:
         labels = sorted(g_excl_topics | g_excl_fams)
-        lines.append("- Excluded from required work: " + ", ".join(_sanitize_md_inline(x) for x in labels))
+        lines.append(_bullet(tx["excluded_req"].format(value=tx["sep"].join(_tok(_sanitize_md_inline(x)) for x in labels))))
         has_guidance = True
     notes = norm_guidance.get("instructor_notes")
     if isinstance(notes, str) and notes.strip():
-        lines.append(f"- Instructor guidance: {_sanitize_md_inline(notes)}")
+        lines.append(_bullet(tx["instructor_guidance"].format(value=_tok(_sanitize_md_inline(notes)))))
         has_guidance = True
     elif isinstance(notes, list):
         for n in notes:
             if str(n).strip():
-                lines.append(f"- Instructor guidance: {_sanitize_md_inline(str(n))}")
+                lines.append(_bullet(tx["instructor_guidance"].format(value=_tok(_sanitize_md_inline(str(n))))))
                 has_guidance = True
     if not has_guidance:
-        lines.append("- No upcoming exam guidance supplied; priorities rely on historical evidence alone.")
+        lines.append(_bullet(tx["no_guidance"]))
     lines.append("")
 
     # Unusable papers / evidence gap disclosure (no fabricated ratios)
     if not any_readable:
+        cnt_tok = markdown_lint.bidi_isolate_ltr(str(len(assessments))) if base_rtl else str(len(assessments))
         lines.extend([
-            "## Evidence gap",
+            _heading("##", tx_h["h_gap"]),
             "",
-            f"- Past papers were found ({len(assessments)} assessment(s)), but none are readable and comparable enough to establish a frequency denominator.",
-            "- No recurrence ratio is reported until readable comparable papers are supplied.",
+            _bullet(tx["unusable_notice"].format(count=cnt_tok)),
+            _bullet(tx["no_ratio_notice"]),
         ])
         for a in unreadable_assessments:
             ref_str = markdown_lint.format_source_ref_md(
                 a.get("source_locator"),
                 label=str(a.get("sitting_id") or a.get("canonical_assessment_id") or "unreadable paper"),
                 root=canonical_root,
+                lang=base_lang,
             )
-            lines.append(f"- Unreadable paper: {ref_str}")
+            lines.append(_bullet(tx["unreadable_paper"].format(ref=ref_str)))
         for src in unattr_indet:
-            ref_str = markdown_lint.format_source_ref_md(src, root=canonical_root)
-            lines.append(f"- Unreadable source: {ref_str}")
+            ref_str = markdown_lint.format_source_ref_md(src, root=canonical_root, lang=base_lang)
+            lines.append(_bullet(tx["unreadable_source"].format(ref=ref_str)))
         lines.append("")
         md = "\n".join(lines).rstrip() + "\n"
         if canonical_root is not None:
@@ -3121,20 +3290,27 @@ def render_module_exam_patterns_md(
 
     # Topic historical recurrence summary (union of distinct comparable sittings)
     if by_topic_freq:
-        lines.extend(["## Historical evidence by topic", ""])
+        lines.extend([_heading("##", tx_h["h_hist_by_topic"]), ""])
         for tid in sorted(by_topic_freq.keys()):
             te = by_topic_freq[tid] or {}
-            title = _sanitize_md_inline(str(te.get("title") or tid))
+            title = _tok(_sanitize_md_inline(str(te.get("title") or tid)), rtl=sum_rtl)
             pres = int(te.get("total_present_sittings", 0))
             read = int(te.get("total_readable_sittings", 0))
             indet = int(te.get("total_indeterminate_sittings", 0))
-            ratio_txt = f"{pres}/{read} exams" if read > 0 else "insufficient evidence (no readable denominator)"
-            indet_txt = f", {indet} unreadable excluded" if indet > 0 else ""
-            lines.append(f"- {title}: **{ratio_txt}**{indet_txt}")
+            if read > 0:
+                if sum_rtl:
+                    ratio_txt = f"{markdown_lint.bidi_isolate_ltr(f'{pres}/{read}')} امتحانات"
+                else:
+                    ratio_txt = tx_s["ratio"].format(pres=pres, read=read)
+            else:
+                ratio_txt = tx_s["ratio_insufficient"]
+            indet_tok = markdown_lint.bidi_isolate_ltr(str(indet)) if sum_rtl else str(indet)
+            indet_txt = tx_s["indet_excl"].format(indet=indet_tok) if indet > 0 else ""
+            lines.append(_bullet(f"{title}: **{ratio_txt}**{indet_txt}", rtl=sum_rtl))
         lines.append("")
 
     # Question types (including excluded ones so history stays truthful)
-    lines.extend(["## Question types", ""])
+    lines.extend([_heading("##", tx_h["h_question_types"]), ""])
     priorities_list = [p for p in (tp.get("priorities") or ()) if isinstance(p, dict)]
     seen_fids: set[str] = set()
     ordered_entries: list[tuple[dict[str, Any], str]] = []
@@ -3151,18 +3327,25 @@ def render_module_exam_patterns_md(
         fam = fam_by_id.get(fid, {})
         f_entry = by_family_freq.get(fid) or {}
         qs = qs_by_fid.get(fid, [])
-        label = _sanitize_md_inline(str(pri.get("label") or fam.get("label") or f_entry.get("label") or fid))
+        raw_label = _sanitize_md_inline(str(pri.get("label") or fam.get("label") or f_entry.get("label") or fid))
         rank = pri.get("rank", "-")
         tier = _sanitize_md_inline(str(pri.get("tier") or "partial"))
-        tier_reason = _sanitize_md_inline(str(pri.get("tier_reason") or "evidenced priority"))
+        tier_reason = _sanitize_md_inline(str(pri.get("tier_reason") or tx["default_tier_reason"]))
         topic_ids = sorted({str(t).strip() for t in (pri.get("topic_ids") or fam.get("topic_ids") or ()) if str(t).strip()})
 
         pres = int(f_entry.get("total_present_sittings", 0))
         read = int(f_entry.get("total_readable_sittings", 0))
         indet = int(f_entry.get("total_indeterminate_sittings", 0))
-        ratio_txt = f"{pres}/{read} exams" if read > 0 else "insufficient evidence (no readable denominator)"
+        if read > 0:
+            if base_rtl:
+                ratio_txt = f"{markdown_lint.bidi_isolate_ltr(f'{pres}/{read}')} امتحانات"
+            else:
+                ratio_txt = tx["ratio"].format(pres=pres, read=read)
+        else:
+            ratio_txt = tx["ratio_insufficient"]
         if indet > 0:
-            ratio_txt += f" ({indet} unreadable excluded)"
+            indet_tok = markdown_lint.bidi_isolate_ltr(str(indet)) if base_rtl else str(indet)
+            ratio_txt += tx["indet_paren"].format(indet=indet_tok)
 
         sittings_set: set[str] = set()
         years_set: set[int] = set()
@@ -3197,7 +3380,7 @@ def render_module_exam_patterns_md(
                 formulation = _sanitize_md_inline(prompt)
                 break
         if not formulation:
-            formulation = _sanitize_md_inline(str(fam.get("action") or label))
+            formulation = _sanitize_md_inline(str(fam.get("action") or raw_label))
 
         is_excl = bool(
             pri.get("guidance_excluded")
@@ -3208,7 +3391,7 @@ def render_module_exam_patterns_md(
         excl_reason = (
             str((pri.get("omission") or {}).get("reason") or "").strip()
             or str(f_entry.get("exclusion_reason") or "").strip()
-            or "excluded by upcoming exam guidance"
+            or tx["default_excl_reason"]
         )
         is_emph = bool(
             pri.get("guidance_emphasized")
@@ -3216,32 +3399,40 @@ def render_module_exam_patterns_md(
             or any(tid in g_emph_topics for tid in topic_ids)
         )
 
-        lines.append(f"### {rank}. {label}")
+        rank_tok = markdown_lint.bidi_isolate_ltr(f"{rank}.") if head_rtl else f"{rank}."
+        lines.append(_heading("###", f"{rank_tok} {_tok(raw_label, rtl=head_rtl)}"))
         lines.append("")
         if topic_ids:
-            lines.append(f"- Topic: {', '.join(_sanitize_md_inline(t) for t in topic_ids)}")
-        lines.append(f"- Priority: {tier} — {tier_reason}")
-        lines.append(f"- Historical evidence: **{ratio_txt}**")
+            lines.append(_bullet(tx["topic"].format(value=tx["sep"].join(_tok(_sanitize_md_inline(t)) for t in topic_ids))))
+        lines.append(_bullet(tx["priority"].format(tier=_tok(tier), reason=_tok(tier_reason))))
+        lines.append(_bullet(tx["hist_evidence"].format(ratio=ratio_txt)))
         if years_set:
-            lines.append(f"- Years: {', '.join(str(y) for y in sorted(years_set))}")
+            yrs_val = ", ".join(str(y) for y in sorted(years_set))
+            lines.append(_bullet(tx["years"].format(value=_tok(yrs_val))))
         if sittings_set:
-            lines.append(f"- Sittings: {', '.join(sorted(sittings_set))}")
+            sit_val = ", ".join(sorted(sittings_set))
+            lines.append(_bullet(tx["sittings"].format(value=_tok(sit_val))))
         if is_excl:
-            lines.append(f"- Upcoming exam guidance: excluded from required work ({_sanitize_md_inline(excl_reason)}); historical count unchanged.")
+            lines.append(_bullet(tx["guidance_excl"].format(reason=_tok(_sanitize_md_inline(excl_reason)))))
         elif is_emph:
-            lines.append("- Upcoming exam guidance: emphasized for upcoming exam; historical count unchanged.")
+            lines.append(_bullet(tx["guidance_emph"]))
         else:
-            lines.append("- Upcoming exam guidance: none affecting this question type.")
-        lines.append(f"- Typical formulation: {formulation}")
+            lines.append(_bullet(tx["guidance_none"]))
+        lines.append(_bullet(tx["formulation"].format(value=_tok(formulation))))
         if variants_list:
-            lines.append("- Meaningful variants: " + "; ".join(_sanitize_md_inline(v) for v in variants_list))
+            vars_fmt = tx["var_sep"].join(_tok(_sanitize_md_inline(v)) for v in variants_list)
+            lines.append(_bullet(tx["variants"].format(value=vars_fmt)))
         else:
-            lines.append("- Meaningful variants: single observed formulation")
+            lines.append(_bullet(tx["variants"].format(value=tx["single_variant"])))
 
         if qs:
-            lines.append("- Linked evidence:")
+            lines.append(_bullet(tx["linked_evidence"]))
             for q in sorted(qs, key=lambda x: (str(x.get("year") or ""), str(x.get("canonical_id") or ""))):
-                yr_label = f"{q['year']} exam" if q.get("year") else str(q.get("sitting_id") or "exam")
+                if q.get("year"):
+                    yr_tok = markdown_lint.bidi_isolate_ltr(str(q["year"])) if base_rtl else str(q["year"])
+                    yr_label = tx["year_exam"].format(year=yr_tok)
+                else:
+                    yr_label = str(q.get("sitting_id") or "exam")
                 ref_md = markdown_lint.format_source_ref_md(
                     q.get("source_locator"),
                     label=yr_label,
@@ -3249,25 +3440,27 @@ def render_module_exam_patterns_md(
                     exercise=q.get("exercise"),
                     subpart=q.get("subpart"),
                     root=canonical_root,
+                    lang=base_lang,
                 )
-                lines.append(f"  - {ref_md}")
+                lines.append(f"  {_bullet(ref_md)}")
         else:
-            lines.append("- Linked evidence: Missing reference (no question locator recorded)")
+            lines.append(_bullet(tx["missing_ev"]))
         lines.append("")
 
     # Unreadable / indeterminate evidence gaps
     if unreadable_assessments or unattr_indet:
-        lines.extend(["## Evidence gaps", ""])
+        lines.extend([_heading("##", tx_h["h_gaps"]), ""])
         for a in unreadable_assessments:
             ref_str = markdown_lint.format_source_ref_md(
                 a.get("source_locator"),
                 label=str(a.get("sitting_id") or a.get("canonical_assessment_id") or "unreadable paper"),
                 root=canonical_root,
+                lang=base_lang,
             )
-            lines.append(f"- Unreadable paper excluded from denominator: {ref_str}")
+            lines.append(_bullet(tx["unreadable_paper_excl"].format(ref=ref_str)))
         for src in unattr_indet:
-            ref_str = markdown_lint.format_source_ref_md(src, root=canonical_root)
-            lines.append(f"- Unreadable source excluded from denominator: {ref_str}")
+            ref_str = markdown_lint.format_source_ref_md(src, root=canonical_root, lang=base_lang)
+            lines.append(_bullet(tx["unreadable_source_excl"].format(ref=ref_str)))
         lines.append("")
 
     md = "\n".join(lines).rstrip() + "\n"
@@ -3817,10 +4010,15 @@ def build_study_plan(
                 str(cg.get("detail") or cg.get("kind") or "coverage gap"),
             )
 
+    lang_cfg = markdown_lint.resolve_language_config(
+        (profile or {}).get("output_language"),
+        (profile or {}).get("language_mix_instructions"),
+    )
     plan: dict[str, Any] = {
         "schema_version": SYNTHESIS_SCHEMA_VERSION,
         "planning_mode": "simplified",
         "strategy": norm_strategy,
+        "output_language": lang_cfg["mode"],
         "is_no_exam": is_no_exam,
         "requires_time_budget": False,
         "retired_features_dropped": [
@@ -3844,6 +4042,8 @@ def build_study_plan(
             else "Historical recurrence counts are preserved separately from upcoming exam guidance."
         ),
     }
+    if lang_cfg["mix_instructions"]:
+        plan["language_mix_instructions"] = lang_cfg["mix_instructions"]
 
     if write and root is not None:
         canonical_root = subject_state.resolve_subject_root(root)

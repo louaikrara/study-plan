@@ -30,7 +30,7 @@ SOURCE_LABELS_FILENAME = "source-labels.json"
 PHONE_LAYOUTS: frozenset[str] = frozenset({"detailed", "compact"})
 _LABEL_NUM_RE = re.compile(r"^R([1-9]\d*)$")
 ID = r"[A-Za-z0-9][A-Za-z0-9._-]*"
-ROW = re.compile(r"^(?:- )?\[([xX ])\] (" + ID + r") ", re.M)
+ROW = re.compile(r"^(?:- )?\[([xX ])\] [\u200e\u200f\u2066-\u2069]*(" + ID + r")[\u200e\u200f\u2066-\u2069]* ", re.M)
 _MD_TASK_RE = re.compile(r"^- \[([xX ])\] (" + ID + r") \((\d+) min\) (.+)$")
 _TXT_TASK_RE = re.compile(r"^\[([xX ])\] (" + ID + r") \((\d+) min\) (.+)$")
 _REV_LINE_RE = re.compile(r"^Revision: ([1-9]\d*)$")
@@ -1517,9 +1517,79 @@ def _sanitize_module_text(text: Any) -> str:
     return " ".join(cleaned.split()).strip()
 
 
-def _friendly_source_label(task: dict[str, Any], locator: str) -> str:
+_MODULE_TEXT: dict[str, dict[str, str]] = {
+    "english": {
+        "title": "{module} Study Plan ({strategy})",
+        "mix_note": "Language mix: {instructions}",
+        "no_exam_notice": "No past exams available; recurrence is unavailable and priorities follow curriculum emphasis.",
+        "unusable_notice": "Past papers were found ({count} assessment(s)), but none are readable and comparable enough to establish a denominator; recurrence is unavailable.",
+        "rec_no_exam": "Recurrence unavailable (no past exams)",
+        "rec_unusable": "Recurrence unavailable (unreadable papers; no comparable denominator)",
+        "rec_exams": "{present}/{readable} exams",
+        "verb_read": "Read",
+        "verb_solve": "Solve",
+        "year_exam": "{year} exam",
+        "h_optional": "Optional work",
+        "h_excluded": "Excluded by exam guidance",
+        "h_gaps": "Evidence gaps",
+        "hist_suffix": " (historical: {present}/{readable} exams)",
+    },
+    "french": {
+        "title": "Plan d'étude {module} ({strategy})",
+        "mix_note": "Mélange linguistique : {instructions}",
+        "no_exam_notice": "Aucun examen antérieur disponible ; la récurrence est indisponible et les priorités suivent l'accent du programme.",
+        "unusable_notice": "Des sujets antérieurs ont été trouvés ({count} épreuve(s)), mais aucun n'est suffisamment lisible et comparable pour établir un dénominateur ; la récurrence est indisponible.",
+        "rec_no_exam": "Récurrence indisponible (aucun examen antérieur)",
+        "rec_unusable": "Récurrence indisponible (sujets illisibles ; aucun dénominateur comparable)",
+        "rec_exams": "{present}/{readable} examens",
+        "verb_read": "Lire",
+        "verb_solve": "Résoudre",
+        "year_exam": "examen {year}",
+        "h_optional": "Travail optionnel",
+        "h_excluded": "Exclu selon les consignes d'examen",
+        "h_gaps": "Lacunes de preuves",
+        "hist_suffix": " (historique : {present}/{readable} examens)",
+    },
+    "arabic": {
+        "title": "خطة دراسة {module} ({strategy})",
+        "mix_note": "مزيج اللغة: {instructions}",
+        "no_exam_notice": "لا توجد امتحانات سابقة متاحة؛ التكرار غير متاح والأولويات تتبع تركيز المنهج.",
+        "unusable_notice": "تم العثور على أوراق امتحانات سابقة ({count})، لكن لا توجد أوراق مقروءة وقابلة للمقارنة بما يكفي لتحديد مقام؛ التكرار غير متاح.",
+        "rec_no_exam": "التكرار غير متاح (لا توجد امتحانات سابقة)",
+        "rec_unusable": "التكرار غير متاح (أوراق غير مقروءة؛ لا يوجد مقام قابل للمقارنة)",
+        "rec_exams": "{present}/{readable} امتحانات",
+        "verb_read": "اقرأ",
+        "verb_solve": "حلّ",
+        "year_exam": "امتحان {year}",
+        "h_optional": "عمل اختياري",
+        "h_excluded": "مستبعد وفق توجيهات الامتحان",
+        "h_gaps": "فجوات في الأدلة",
+        "hist_suffix": " (تاريخيًا: {present}/{readable} امتحانات)",
+    },
+}
+
+
+def _has_unbalanced_bidi(text: str) -> str | None:
+    for lineno, line in enumerate(text.splitlines(), start=1):
+        depth = 0
+        for ch in line:
+            if ch in (markdown_lint.LRI, markdown_lint.RLI, markdown_lint.FSI):
+                depth += 1
+            elif ch == markdown_lint.PDI:
+                depth -= 1
+                if depth < 0:
+                    return f"line {lineno}: unexpected bidi isolate close (U+2069)"
+        if depth != 0:
+            return f"line {lineno}: unclosed bidi isolate control"
+    return None
+
+
+def _friendly_source_label(task: dict[str, Any], locator: str, *, lang: str = "english") -> str:
+    tx = _MODULE_TEXT.get(lang, _MODULE_TEXT["english"])
     if task.get("kind") == "exam_practice" and task.get("year"):
-        return f"{task['year']} exam"
+        yr_str = str(task["year"])
+        yr_tok = markdown_lint.bidi_isolate_ltr(yr_str) if lang == "arabic" else yr_str
+        return tx["year_exam"].format(year=yr_tok)
     if locator:
         return Path(locator).stem
     return _sanitize_module_text(task.get("title") or "source")
@@ -1531,23 +1601,40 @@ def _format_topic_recurrence_line(
     is_no_exam: bool,
     is_unusable: bool,
     bold: bool = True,
+    lang: str = "english",
 ) -> str:
+    tx = _MODULE_TEXT.get(lang, _MODULE_TEXT["english"])
+    rtl = lang == "arabic"
     if is_no_exam:
-        return "Recurrence unavailable (no past exams)"
+        line = tx["rec_no_exam"]
+        return markdown_lint.bidi_rtl_line(line) if rtl else line
     rec = topic_block.get("recurrence")
     if is_unusable or not isinstance(rec, dict) or int(rec.get("readable_sittings", 0)) <= 0:
-        return "Recurrence unavailable (unreadable papers; no comparable denominator)"
+        line = tx["rec_unusable"]
+        return markdown_lint.bidi_rtl_line(line) if rtl else line
     present = int(rec.get("present_sittings", 0))
     readable = int(rec.get("readable_sittings", 0))
-    head = f"**{present}/{readable} exams**" if bold else f"{present}/{readable} exams"
+    if rtl:
+        ratio_tok = markdown_lint.bidi_isolate_ltr(f"{present}/{readable}")
+        core = f"{ratio_tok} امتحانات"
+    else:
+        core = tx["rec_exams"].format(present=present, readable=readable)
+    head = f"**{core}**" if bold else core
     parts = [head]
     for qt in (topic_block.get("question_types") or ()):
         if isinstance(qt, dict):
             q_label = _sanitize_module_text(qt.get("label") or qt.get("family_id") or "")
             q_pres = int(qt.get("present_sittings", 0))
             if q_label:
-                parts.append(f"{q_label} {q_pres}×")
-    return " · ".join(parts)
+                if rtl:
+                    if markdown_lint.has_latin_text(q_label):
+                        parts.append(markdown_lint.bidi_isolate_ltr(f"{q_label} {q_pres}×"))
+                    else:
+                        parts.append(f"{q_label} {markdown_lint.bidi_isolate_ltr(f'{q_pres}×')}")
+                else:
+                    parts.append(f"{q_label} {q_pres}×")
+    joined = " · ".join(parts)
+    return markdown_lint.bidi_rtl_line(joined) if rtl else joined
 
 
 def _format_module_task_row(
@@ -1555,13 +1642,16 @@ def _format_module_task_row(
     *,
     checked: bool,
     root: Path | None,
+    lang: str = "english",
 ) -> tuple[str, str]:
     tid = str(task.get("id") or "").strip()
     require(re.fullmatch(ID, tid), f"invalid task ID {tid!r}")
+    tx = _MODULE_TEXT.get(lang, _MODULE_TEXT["english"])
+    rtl = lang == "arabic"
     mark = "x" if checked else " "
-    verb = "Read" if task.get("kind") == "read" else "Solve"
+    verb = tx["verb_read"] if task.get("kind") == "read" else tx["verb_solve"]
     locator = str(task.get("source_locator") or "").strip()
-    label = _friendly_source_label(task, locator)
+    label = _friendly_source_label(task, locator, lang=lang)
     pages = task.get("pages")
     exercise = task.get("exercise")
     subpart = task.get("subpart")
@@ -1573,6 +1663,7 @@ def _format_module_task_row(
         subpart=subpart,
         root=root,
         bold=True,
+        lang=lang,
     )
     txt_ref = markdown_lint.format_source_ref_plain(
         locator,
@@ -1581,7 +1672,11 @@ def _format_module_task_row(
         exercise=exercise,
         subpart=subpart,
         root=root,
+        lang=lang,
     )
+    if rtl:
+        tid_disp = f"{markdown_lint.RLM}{markdown_lint.bidi_isolate_ltr(tid)}"
+        return (f"- [{mark}] {tid_disp} {verb} {md_ref}", f"[{mark}] {tid_disp} {verb} {txt_ref}")
     return (f"- [{mark}] {tid} {verb} {md_ref}", f"[{mark}] {tid} {verb} {txt_ref}")
 
 
@@ -1590,9 +1685,10 @@ def _extract_module_structure(text: str, *, is_md: bool) -> tuple[str, int | Non
     title = ""
     revision: int | None = None
     if lines:
-        title = lines[0][2:].strip() if (is_md and lines[0].startswith("# ")) else lines[0].strip()
+        raw_title = lines[0][2:].strip() if (is_md and lines[0].startswith("# ")) else lines[0].strip()
+        title = markdown_lint.strip_bidi_controls(raw_title)
     if len(lines) >= 2:
-        rev_m = _REV_LINE_RE.match(lines[1].strip())
+        rev_m = _REV_LINE_RE.match(markdown_lint.strip_bidi_controls(lines[1]).strip())
         if rev_m:
             revision = int(rev_m.group(1))
     headings: list[str] = []
@@ -1600,13 +1696,14 @@ def _extract_module_structure(text: str, *, is_md: bool) -> tuple[str, int | Non
     task_pat = _MD_TASK_RE if is_md else _TXT_TASK_RE
     alt_pat = re.compile(r"^(?:- )?\[([xX ])\] (" + ID + r") ")
     for line in lines[2:]:
+        clean_line = markdown_lint.strip_bidi_controls(line)
         if is_md and line.startswith("### "):
-            headings.append(line[4:].strip())
+            headings.append(clean_line[4:].strip())
             continue
-        if not is_md and re.match(r"^\d+\.\s+", line):
-            headings.append(line.strip())
+        if not is_md and re.match(r"^\d+\.\s+", clean_line):
+            headings.append(clean_line.strip())
             continue
-        tm = task_pat.match(line) or alt_pat.match(line)
+        tm = task_pat.match(clean_line) or alt_pat.match(clean_line)
         if tm and (not is_md or line.startswith("- [")):
             if is_md or line.startswith("["):
                 tasks.append((tm.group(1).strip() != "", tm.group(2)))
@@ -1619,13 +1716,16 @@ def validate_module_parity(
     *,
     raise_on_error: bool = False,
 ) -> dict[str, Any]:
-    """Verify title, revision, topic order, task IDs, order, completion status, and plain-text mobile rules."""
+    """Verify title, revision, topic order, task IDs, order, completion status, bidi balance, and plain-text mobile rules."""
     violations: list[str] = []
     if "](" in mobile_txt:
         violations.append("mobile checklist must not contain Markdown links")
     for name, body in (("plan", plan_md), ("mobile", mobile_txt)):
         if ".exam-prep/" in body:
             violations.append(f"{name} output must not expose internal .exam-prep/ paths")
+        bidi_err = _has_unbalanced_bidi(body)
+        if bidi_err:
+            violations.append(f"{name} unbalanced bidi isolate ({bidi_err})")
 
     md_title, md_rev, md_headings, md_tasks = _extract_module_structure(plan_md, is_md=True)
     txt_title, txt_rev, txt_headings, txt_tasks = _extract_module_structure(mobile_txt, is_md=False)
@@ -1717,8 +1817,10 @@ def render_module_outputs(
     root: Path | None = None,
     checked_ids: set[str] | frozenset[str] | None = None,
     revision: int = 1,
+    output_language: str | None = None,
+    language_mix_instructions: str | None = None,
 ) -> tuple[dict[str, str], dict[str, Any]]:
-    """Render exact module-named plan, mobile checklist, and optional exam patterns report (#23)."""
+    """Render exact module-named plan, mobile checklist, and optional exam patterns report (#23, #24)."""
     tp = synthesis_products.get("topic_priorities") or {}
     freq = synthesis_products.get("frequency_matrix") or {}
     qb = synthesis_products.get("question_bank") or {}
@@ -1729,34 +1831,67 @@ def render_module_outputs(
     is_unusable = (not is_no_exam) and (not any_readable)
     include_report = not is_no_exam
 
+    eff_lang_raw = output_language if output_language is not None else study_plan.get("output_language")
+    eff_mix_raw = (
+        language_mix_instructions
+        if language_mix_instructions is not None
+        else study_plan.get("language_mix_instructions")
+    )
+    lang_cfg = markdown_lint.resolve_language_config(eff_lang_raw, eff_mix_raw)
+    base_lang = lang_cfg["base"]
+    head_lang = lang_cfg["headings"]
+    sum_lang = lang_cfg["summaries"]
+    base_rtl = base_lang == "arabic"
+    head_rtl = head_lang == "arabic"
+    tx = _MODULE_TEXT[base_lang]
+    tx_h = _MODULE_TEXT[head_lang]
+
+    def _base_line(text: str) -> str:
+        return markdown_lint.bidi_rtl_line(text) if base_rtl else text
+
+    def _head_line(text: str) -> str:
+        return markdown_lint.bidi_rtl_line(text) if head_rtl else text
+
     names = subject_state.module_output_names(module_name, include_report=include_report)
     clean_module = " ".join(module_name.split()).strip()
     done_set = set(checked_ids or ())
     canonical_root = Path(root).resolve() if root is not None else None
     strategy_label = _sanitize_module_text(study_plan.get("strategy") or "80/20")
-    title = f"{clean_module} Study Plan ({strategy_label})"
+    mod_disp = markdown_lint.bidi_format_mixed(clean_module, rtl=base_rtl)
+    strat_disp = markdown_lint.bidi_format_mixed(strategy_label, rtl=base_rtl)
+    title = _base_line(tx["title"].format(module=mod_disp, strategy=strat_disp))
 
     plan_lines: list[str] = [f"# {title}", f"Revision: {revision}", ""]
     mobile_lines: list[str] = [title, f"Revision: {revision}", ""]
 
+    if lang_cfg["mode"] == "custom" and lang_cfg["mix_instructions"]:
+        mix_disp = markdown_lint.bidi_format_mixed(_sanitize_module_text(lang_cfg["mix_instructions"]), rtl=base_rtl)
+        mix_line = _base_line(tx["mix_note"].format(instructions=mix_disp))
+        plan_lines.extend([mix_line, ""])
+        mobile_lines.extend([mix_line, ""])
+
     if is_no_exam:
-        notice = "No past exams available; recurrence is unavailable and priorities follow curriculum emphasis."
+        notice = _base_line(tx["no_exam_notice"])
         plan_lines.extend([notice, ""])
         mobile_lines.extend([notice, ""])
     elif is_unusable:
-        notice = (
-            f"Past papers were found ({len(assessments)} assessment(s)), but none are readable and comparable "
-            "enough to establish a denominator; recurrence is unavailable."
-        )
+        cnt_tok = markdown_lint.bidi_isolate_ltr(str(len(assessments))) if base_rtl else str(len(assessments))
+        notice = _base_line(tx["unusable_notice"].format(count=cnt_tok))
         plan_lines.extend([notice, ""])
         mobile_lines.extend([notice, ""])
 
     def _emit_topics(topics: list[dict[str, Any]]) -> None:
         for idx, block in enumerate(topics, start=1):
             t_title = _sanitize_module_text(block.get("title") or block.get("topic_id") or f"Topic {idx}")
-            heading_text = f"{idx}. {t_title}"
-            rec_md = _format_topic_recurrence_line(block, is_no_exam=is_no_exam, is_unusable=is_unusable, bold=True)
-            rec_txt = _format_topic_recurrence_line(block, is_no_exam=is_no_exam, is_unusable=is_unusable, bold=False)
+            num_tok = markdown_lint.bidi_isolate_ltr(f"{idx}.") if head_rtl else f"{idx}."
+            t_disp = markdown_lint.bidi_format_mixed(t_title, rtl=head_rtl)
+            heading_text = _head_line(f"{num_tok} {t_disp}")
+            rec_md = _format_topic_recurrence_line(
+                block, is_no_exam=is_no_exam, is_unusable=is_unusable, bold=True, lang=sum_lang
+            )
+            rec_txt = _format_topic_recurrence_line(
+                block, is_no_exam=is_no_exam, is_unusable=is_unusable, bold=False, lang=sum_lang
+            )
             plan_lines.extend([f"### {heading_text}", "", rec_md, ""])
             mobile_lines.extend([heading_text, rec_txt, ""])
             for task in (block.get("tasks") or ()):
@@ -1767,6 +1902,7 @@ def render_module_outputs(
                     task,
                     checked=(tid in done_set),
                     root=canonical_root,
+                    lang=base_lang,
                 )
                 plan_lines.append(md_row)
                 mobile_lines.append(txt_row)
@@ -1786,8 +1922,9 @@ def render_module_outputs(
     }
     extra_opt_tasks = [t for t in opt_tasks_flat if str(t.get("id") or "") not in assigned_opt_ids]
     if opt_topics or extra_opt_tasks:
-        plan_lines.extend(["## Optional work", ""])
-        mobile_lines.extend(["Optional work", ""])
+        h_opt = _head_line(tx_h["h_optional"])
+        plan_lines.extend([f"## {h_opt}", ""])
+        mobile_lines.extend([h_opt, ""])
         if opt_topics:
             _emit_topics(opt_topics)
         if extra_opt_tasks:
@@ -1797,6 +1934,7 @@ def render_module_outputs(
                     task,
                     checked=(tid in done_set),
                     root=canonical_root,
+                    lang=base_lang,
                 )
                 plan_lines.append(md_row)
                 mobile_lines.append(txt_row)
@@ -1805,30 +1943,48 @@ def render_module_outputs(
 
     excluded = [e for e in (study_plan.get("excluded") or ()) if isinstance(e, dict)]
     if excluded:
-        plan_lines.extend(["## Excluded by exam guidance", ""])
-        mobile_lines.extend(["Excluded by exam guidance", ""])
+        h_excl = _head_line(tx_h["h_excluded"])
+        plan_lines.extend([f"## {h_excl}", ""])
+        mobile_lines.extend([h_excl, ""])
         for ex in excluded:
-            ex_title = _sanitize_module_text(ex.get("title") or ex.get("topic_id") or "")
-            ex_reason = _sanitize_module_text(ex.get("reason") or "excluded")
+            ex_title = markdown_lint.bidi_format_mixed(
+                _sanitize_module_text(ex.get("title") or ex.get("topic_id") or ""),
+                rtl=base_rtl,
+            )
+            ex_reason = markdown_lint.bidi_format_mixed(
+                _sanitize_module_text(ex.get("reason") or "excluded"),
+                rtl=base_rtl,
+            )
             hist = ex.get("historical_recurrence")
             if isinstance(hist, dict) and int(hist.get("readable_sittings", 0)) > 0:
-                hist_txt = f" (historical: {hist['present_sittings']}/{hist['readable_sittings']} exams)"
+                if base_rtl:
+                    ratio_tok = markdown_lint.bidi_isolate_ltr(f"{hist['present_sittings']}/{hist['readable_sittings']}")
+                    hist_txt = f" (تاريخيًا: {ratio_tok} امتحانات)"
+                else:
+                    hist_txt = tx["hist_suffix"].format(
+                        present=hist["present_sittings"], readable=hist["readable_sittings"]
+                    )
             else:
                 hist_txt = ""
-            line = f"- {ex_title}: {ex_reason}{hist_txt}"
-            plan_lines.append(line)
-            mobile_lines.append(line)
+            body = _base_line(f"{ex_title}: {ex_reason}{hist_txt}")
+            plan_lines.append(f"- {body}")
+            mobile_lines.append(f"- {body}")
         plan_lines.append("")
         mobile_lines.append("")
 
     gaps = [g for g in (study_plan.get("gaps") or ()) if isinstance(g, dict)]
     if gaps:
-        plan_lines.extend(["## Evidence gaps", ""])
-        mobile_lines.extend(["Evidence gaps", ""])
+        h_gaps = _head_line(tx_h["h_gaps"])
+        plan_lines.extend([f"## {h_gaps}", ""])
+        mobile_lines.extend([h_gaps, ""])
         for g in gaps:
-            detail = _sanitize_module_text(g.get("detail") or g.get("kind") or "gap")
-            plan_lines.append(f"- {detail}")
-            mobile_lines.append(f"- {detail}")
+            detail = markdown_lint.bidi_format_mixed(
+                _sanitize_module_text(g.get("detail") or g.get("kind") or "gap"),
+                rtl=base_rtl,
+            )
+            body = _base_line(detail)
+            plan_lines.append(f"- {body}")
+            mobile_lines.append(f"- {body}")
         plan_lines.append("")
         mobile_lines.append("")
 
@@ -1848,6 +2004,8 @@ def render_module_outputs(
             module_name=clean_module,
             exam_guidance=exam_guidance if exam_guidance is not None else study_plan.get("exam_guidance"),
             root=canonical_root,
+            output_language=lang_cfg["mode"],
+            language_mix_instructions=lang_cfg["mix_instructions"] or None,
             write=False,
         )
         require(".exam-prep/" not in report_md, "exam patterns report must not expose internal .exam-prep/ paths")
@@ -1856,6 +2014,8 @@ def render_module_outputs(
     meta = {
         "module_name": clean_module,
         "output_names": names,
+        "output_language": lang_cfg["mode"],
+        "language_mix_instructions": lang_cfg["mix_instructions"],
         "include_report": include_report,
         "is_no_exam": is_no_exam,
         "is_unusable_papers": is_unusable,
@@ -1875,6 +2035,8 @@ def publish_module_outputs(
     completed_ids: set[str] | list[str] | tuple[str, ...] | None = None,
     revision: int | None = None,
     owner_role: str = "parent",
+    output_language: str | None = None,
+    language_mix_instructions: str | None = None,
 ) -> dict[str, Any]:
     """Atomically publish module outputs, preserve legacy progress, retire owned obsolete outputs, and protect unowned files."""
     canonical_root = subject_state.resolve_subject_root(root)
@@ -1891,6 +2053,17 @@ def publish_module_outputs(
             )
 
     state_doc = _read_optional("state.json", base=base) or {}
+    profile_doc = _read_optional("student-profile.json", base=base) or {}
+    eff_lang = (
+        output_language
+        if output_language is not None
+        else (study_plan.get("output_language") or profile_doc.get("output_language"))
+    )
+    eff_mix = (
+        language_mix_instructions
+        if language_mix_instructions is not None
+        else (study_plan.get("language_mix_instructions") or profile_doc.get("language_mix_instructions"))
+    )
     eff_rev = revision
     if eff_rev is None:
         prev_rev = state_doc.get("output_revision")
@@ -1910,6 +2083,8 @@ def publish_module_outputs(
         root=canonical_root,
         checked_ids=preserved_checked,
         revision=eff_rev,
+        output_language=eff_lang,
+        language_mix_instructions=eff_mix,
     )
 
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
@@ -1975,6 +2150,7 @@ def publish_module_outputs(
     result = {
         "ok": True,
         "module_name": meta["module_name"],
+        "output_language": meta["output_language"],
         "published_files": list(outputs.keys()),
         "include_report": meta["include_report"],
         "is_no_exam": meta["is_no_exam"],
@@ -1985,6 +2161,8 @@ def publish_module_outputs(
         "retired_outputs": retired_outputs,
         "protected_unowned_files": protected_unowned,
     }
+    if meta["language_mix_instructions"]:
+        result["language_mix_instructions"] = meta["language_mix_instructions"]
     subject_state.atomic_write_json(base / "validation.json", result)
     return result
 
@@ -2028,6 +2206,8 @@ def main(argv: list[str] | None = None) -> int:
                 study_plan=plan_data,
                 synthesis_products=syn_products,
                 exam_guidance=profile.get("exam_guidance"),
+                output_language=profile.get("output_language"),
+                language_mix_instructions=profile.get("language_mix_instructions"),
             )
         except (OSError, KeyError, ValueError, TypeError, AttributeError, subject_state.LocatorCollisionError) as exc:
             print(json.dumps({"ok": False, "failure": str(exc)}, ensure_ascii=False))
