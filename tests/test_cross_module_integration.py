@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from scripts import curriculum, intake, mock_isolation, schedule, subject_state
+from scripts import curriculum, intake, mock_isolation, queue_manager, schedule, subject_state
 from tests.test_intake import make_base_capabilities
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -87,31 +87,16 @@ class TestIntakeToDownstreamContracts(unittest.TestCase):
         self.assertTrue(validated["ok"], validated["blockers"])
         effective = validated["effective_settings"]
 
-        # 1. curriculum.plan_td_tp_solution_batches accepts intake solution_depth="max".
-        course_map = {
-            "topics": [{"topic_id": "matrices", "emphasized": True}],
-            "tds": [
-                {
-                    "exercise_id": "TD1-E1",
-                    "source_id": "S2",
-                    "locator": "td1.md",
-                    "span": "Ex 1",
-                    "topic_ids": ["matrices"],
-                    "answered": False,
-                    "worked": False,
-                }
+        # 1. No-exam material batches route to course_reader / td_tp_reader with zero exam or solution_specialist workers.
+        mat_batches = queue_manager.plan_batches(
+            [
+                {"id": "c1", "locator": "course.md", "pages": 2, "content_class": "text", "role": "course"},
+                {"id": "td1", "locator": "td1.md", "pages": 2, "content_class": "text", "role": "td"},
             ],
-            "tps": [],
-        }
-        sol_plan = curriculum.plan_td_tp_solution_batches(
-            course_map,
-            solution_depth=effective["solution_depth"],
-            student_limit=effective["max_workers"],
-            host_capacity=5,
-            retry_limit=effective["retry_limit"],
+            has_exams=False,
         )
-        self.assertEqual(sol_plan["exam_reader_dispatches"], 0)
-        self.assertEqual(len(sol_plan["batches"]), 1)
+        self.assertEqual(sorted(b["role"] for b in mat_batches), ["course_reader", "td_tp_reader"])
+        self.assertFalse(hasattr(curriculum, "plan_td_tp_solution_batches"))
 
         # 2. mock_isolation.validate_solution_config accepts intake preset/depth/visibility values.
         sol_cfg = mock_isolation.validate_solution_config(
