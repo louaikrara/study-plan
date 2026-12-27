@@ -1666,6 +1666,285 @@ class TestStage2ReclassificationCoverageAndHostB11(unittest.TestCase):
         self.assertEqual(rec["coverage"]["sources"]["unaccounted_files"], 0)
         self.assertEqual(rec["coverage"]["status"], "complete")
 
+    def test_reconciles_same_sitting_and_alias_relationships_guards_conflicts_and_groups_skills(self) -> None:
+        course_map = {
+            "schema_version": "1.2.0",
+            "topics": [
+                {
+                    "topic_id": "TOP-inheritance",
+                    "title": "Inheritance",
+                    "prerequisites": [],
+                    "required_methods": ["method_overriding", "constructor_order"],
+                    "excluded": False,
+                }
+            ],
+            "exclusions": [],
+            "td_tp_links": [],
+        }
+        b1 = _make_stage1_payload(
+            batch_id="B01",
+            attempt_id="ATT01",
+            source_versions={"exams/2023_a.pdf": "h1"},
+            assigned_spans=[{"source": "exams/2023_a.pdf", "pages": [1, 2]}],
+            completed_spans=[{"source": "exams/2023_a.pdf", "pages": [1, 2], "disposition": "extracted"}],
+            assessments=[
+                {
+                    "assessment_id": "A_2023",
+                    "year": 2023,
+                    "session": "regular",
+                    "type": "final",
+                    "duration_minutes": 120,
+                    "instructor": "Prof. Ada",
+                    "course_edition": "2024",
+                    "total_marks": 20,
+                    "statement_sources": ["exams/2023_a.pdf"],
+                    "correction_sources": [],
+                }
+            ],
+            exercises=[
+                {
+                    "exercise_id": "EX1",
+                    "assessment_id": "A_2023",
+                    "parent_id": None,
+                    "source_locator": {"source": "exams/2023_a.pdf", "pages": [1, 2]},
+                    "description": "Dynamic dispatch and constructors",
+                    "context": "",
+                    "printed_marks": 10,
+                    "correction_marks": None,
+                    "subparts": ["SQ1A", "SQ1B", "SQ1C"],
+                }
+            ],
+            subquestions=[
+                {
+                    "subquestion_id": "SQ1A",
+                    "exercise_id": "EX1",
+                    "source_locator": {"source": "exams/2023_a.pdf", "pages": [1, 1]},
+                    "subpart": "1a",
+                    "prompt": "Trace the printed output when subclass Dog overrides speak in Animal.",
+                    "action": "trace",
+                    "technique": "method_overriding",
+                    "constraints": [],
+                    "printed_marks": 4,
+                    "provisional_scope": "in_scope",
+                    "confidence": "high",
+                },
+                {
+                    "subquestion_id": "SQ1B",
+                    "exercise_id": "EX1",
+                    "source_locator": {"source": "exams/2023_a.pdf", "pages": [1, 1]},
+                    "subpart": "1b",
+                    "prompt": "Trace the printed output when subclass Cat overrides speak with super.",
+                    "action": "trace",
+                    "technique": "method_overriding",
+                    "constraints": ["calls_super"],
+                    "printed_marks": 3,
+                    "provisional_scope": "in_scope",
+                    "confidence": "high",
+                },
+                {
+                    "subquestion_id": "SQ1C",
+                    "exercise_id": "EX1",
+                    "source_locator": {"source": "exams/2023_a.pdf", "pages": [2, 2]},
+                    "subpart": "2",
+                    "prompt": "Determine the constructor execution order when instantiating Puppy.",
+                    "action": "determine",
+                    "technique": "constructor_order",
+                    "constraints": [],
+                    "printed_marks": 3,
+                    "provisional_scope": "in_scope",
+                    "confidence": "high",
+                },
+            ],
+            grading=[],
+            answers=[],
+            relationships=[],
+        )
+        # Alternate French/OCR copy of the exact same 2023 sitting linked via same_sitting relationship,
+        # with an OCR-noisy duplicate of subpart 1a that must collapse into SQ1A.
+        b2 = _make_stage1_payload(
+            batch_id="B02",
+            attempt_id="ATT02",
+            source_versions={"scans/alt_2023_copy.pdf": "h2"},
+            assigned_spans=[{"source": "scans/alt_2023_copy.pdf", "pages": [1, 1]}],
+            completed_spans=[{"source": "scans/alt_2023_copy.pdf", "pages": [1, 1], "disposition": "extracted"}],
+            assessments=[
+                {
+                    "assessment_id": "A_2023_ALT",
+                    "year": 2023,
+                    "session": "regular",
+                    "type": "final",
+                    "duration_minutes": 120,
+                    "instructor": "Prof. Ada",
+                    "course_edition": "2024",
+                    "total_marks": 20,
+                    "statement_sources": ["scans/alt_2023_copy.pdf"],
+                    "correction_sources": [],
+                }
+            ],
+            exercises=[
+                {
+                    "exercise_id": "EX_ALT",
+                    "assessment_id": "A_2023_ALT",
+                    "parent_id": None,
+                    "source_locator": {"source": "scans/alt_2023_copy.pdf", "pages": [1, 1]},
+                    "description": "Alternate scan",
+                    "context": "",
+                    "printed_marks": 4,
+                    "correction_marks": None,
+                    "subparts": ["SQ_OCR"],
+                }
+            ],
+            subquestions=[
+                {
+                    "subquestion_id": "SQ_OCR",
+                    "exercise_id": "EX_ALT",
+                    "source_locator": {"source": "scans/alt_2023_copy.pdf", "pages": [1, 1]},
+                    "subpart": "1a",
+                    "prompt": "Trace the printed output when subclass Dog overrides speak in Animai.",
+                    "action": "simulate",
+                    "technique": "method_overriding",
+                    "constraints": [],
+                    "printed_marks": 4,
+                    "provisional_scope": "in_scope",
+                    "confidence": "medium",
+                }
+            ],
+            grading=[],
+            answers=[],
+            relationships=[
+                {
+                    "relationship_id": "R_SAME",
+                    "kind": "same_sitting",
+                    "from_id": "A_2023_ALT",
+                    "to_id": "exams/2023_a.pdf",
+                    "target_scope": "external",
+                    "evidence": "same exam cover sheet, different scan",
+                }
+            ],
+        )
+        # 2024 sitting uses synonymous verb "simulate" for method_overriding -> same skill family as "trace"!
+        # Also has "implement" on method_overriding -> distinct skill family within the same topic!
+        # Also emits a modified_repetition relationship preserving changes.
+        b3 = _make_stage1_payload(
+            batch_id="B03",
+            attempt_id="ATT03",
+            source_versions={"exams/2024.pdf": "h3"},
+            assigned_spans=[{"source": "exams/2024.pdf", "pages": [1, 1]}],
+            completed_spans=[{"source": "exams/2024.pdf", "pages": [1, 1], "disposition": "extracted"}],
+            assessments=[
+                {
+                    "assessment_id": "A_2024",
+                    "year": 2024,
+                    "session": "regular",
+                    "type": "final",
+                    "duration_minutes": 120,
+                    "instructor": "Prof. Ada",
+                    "course_edition": "2024",
+                    "total_marks": 20,
+                    "statement_sources": ["exams/2024.pdf"],
+                    "correction_sources": [],
+                }
+            ],
+            exercises=[
+                {
+                    "exercise_id": "EX_24",
+                    "assessment_id": "A_2024",
+                    "parent_id": None,
+                    "source_locator": {"source": "exams/2024.pdf", "pages": [1, 1]},
+                    "description": "Polymorphism 2024",
+                    "context": "",
+                    "printed_marks": 10,
+                    "correction_marks": None,
+                    "subparts": ["SQ_SIM", "SQ_IMPL"],
+                }
+            ],
+            subquestions=[
+                {
+                    "subquestion_id": "SQ_SIM",
+                    "exercise_id": "EX_24",
+                    "source_locator": {"source": "exams/2024.pdf", "pages": [1, 1]},
+                    "subpart": "1",
+                    "prompt": "Simulate dynamic dispatch when Shape overrides area in Circle.",
+                    "action": "simulate",
+                    "technique": "method_overriding",
+                    "constraints": ["abstract_base"],
+                    "printed_marks": 5,
+                    "provisional_scope": "in_scope",
+                    "confidence": "high",
+                },
+                {
+                    "subquestion_id": "SQ_IMPL",
+                    "exercise_id": "EX_24",
+                    "source_locator": {"source": "exams/2024.pdf", "pages": [1, 1]},
+                    "subpart": "2",
+                    "prompt": "Implement an overridden area method in Triangle.",
+                    "action": "implement",
+                    "technique": "method_overriding",
+                    "constraints": [],
+                    "printed_marks": 5,
+                    "provisional_scope": "in_scope",
+                    "confidence": "high",
+                },
+            ],
+            grading=[],
+            answers=[],
+            relationships=[
+                {
+                    "relationship_id": "R_MOD",
+                    "kind": "modified_repetition",
+                    "from_id": "SQ_SIM",
+                    "to_id": "B01::SQ1A",
+                    "target_scope": "external",
+                    "changes": [
+                        {
+                            "dimension": "constraint",
+                            "from": "concrete base",
+                            "to": "abstract base",
+                            "description": "base class changed to abstract",
+                        }
+                    ],
+                    "evidence": "same override tracing skill with abstract base",
+                    "confidence": "high",
+                },
+                {
+                    "relationship_id": "R_BAD_CONFLICT",
+                    "kind": "same_sitting",
+                    "from_id": "A_2024",
+                    "to_id": "exams/2023_a.pdf",
+                    "target_scope": "external",
+                    "evidence": "erroneous duplicate claim across different years",
+                },
+            ],
+        )
+        inv = {
+            "files": {
+                "exams/2023_a.pdf": {"source_id": "S001", "locator": "exams/2023_a.pdf", "sha256": "1" * 64, "pages": 2, "role": "exam"},
+                "scans/alt_2023_copy.pdf": {"source_id": "S002", "locator": "scans/alt_2023_copy.pdf", "sha256": "2" * 64, "pages": 1, "role": "exam"},
+                "exams/2024.pdf": {"source_id": "S003", "locator": "exams/2024.pdf", "sha256": "3" * 64, "pages": 1, "role": "exam"},
+            }
+        }
+        rec = evidence.reconcile_stage2([b1, b2, b3], inventory=inv, course_map=course_map)
+
+        # 2023 alt merged via same_sitting, while conflicting 2024->2023 claim refused & flagged
+        self.assertEqual(rec["coverage"]["assessments"]["distinct_assessments"], 2)
+        self.assertTrue(any(p["kind"] == "same_sitting" and p["source"] == "scans/alt_2023_copy.pdf" for p in rec["pairings"]))
+        self.assertTrue(any(m["kind"] == "conflicting_same_sitting" for m in rec["ambiguous_matches"]))
+        # OCR duplicate collapsed (SQ_OCR -> SQ1A), while repeated subparts 1a & 1b stayed distinct (5 total)
+        self.assertEqual(rec["coverage"]["subquestions"]["distinct_subquestions"], 5)
+        self.assertIn("B02::SQ_OCR", rec["alias_map"]["questions"])
+
+        # Skill grouping: "trace" and "simulate" share one family_id; "implement" and "constructor_order" stay distinct
+        by_raw = {q["raw_refs"][0]: q for q in rec["question_bank"]}
+        self.assertEqual(by_raw["B01::SQ1A"]["family_id"], by_raw["B03::SQ_SIM"]["family_id"])
+        self.assertEqual(by_raw["B01::SQ1A"]["family_id"], by_raw["B01::SQ1B"]["family_id"])
+        self.assertNotEqual(by_raw["B01::SQ1A"]["family_id"], by_raw["B03::SQ_IMPL"]["family_id"])
+        self.assertNotEqual(by_raw["B01::SQ1A"]["family_id"], by_raw["B01::SQ1C"]["family_id"])
+        # Similarity link preserved changes & confidence
+        mod_link = rec["question_similarity_links"][0]
+        self.assertEqual(mod_link["kind"], "modified_repetition")
+        self.assertEqual(mod_link["changes"][0]["dimension"], "constraint")
+        self.assertEqual(mod_link["confidence"], "high")
+
 
 if __name__ == "__main__":
     unittest.main()
