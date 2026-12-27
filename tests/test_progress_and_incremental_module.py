@@ -862,6 +862,13 @@ class TestEndToEndIssue25Workflows(unittest.TestCase):
             plan2 = synthesis.build_study_plan(
                 syn2, strategy="80/20", course_map=cm, previous_plan=plan1, root=root, write=True
             )
+            previous = (root / "POO plan.md").read_bytes()
+            with self.assertRaises(review_flow.GateBlockedError):
+                checklist.publish_module_outputs(root, module_name="POO", study_plan=plan2, synthesis_products=syn2)
+            self.assertEqual((root / "POO plan.md").read_bytes(), previous)
+            revision = intake.get_gate_status(root)["gate_revision"]
+            intake.approve_gate(root, "adjudicated_plan", revision=revision)
+            intake.approve_gate(root, "checklists", revision=revision)
             pub2 = checklist.publish_module_outputs(
                 root, module_name="POO", study_plan=plan2, synthesis_products=syn2
             )
@@ -945,6 +952,9 @@ class TestEndToEndIssue25Workflows(unittest.TestCase):
                 root=root,
                 write=True,
             )
+            revision = intake.get_gate_status(root)["gate_revision"]
+            intake.approve_gate(root, "adjudicated_plan", revision=revision)
+            intake.approve_gate(root, "checklists", revision=revision)
             pub2 = checklist.publish_module_outputs(
                 root, module_name="POO", study_plan=plan2, synthesis_products=syn, exam_guidance=new_guidance
             )

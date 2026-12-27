@@ -529,6 +529,15 @@ def apply_update_plan(
         else "material_replanning_required" if plan.get("classification") == "material"
         else "lightweight_refresh_applied"
     )
+    if plan.get("classification") == "no_change" and (state_dir / "planning" / "study-plan.json").is_file():
+        try:
+            from scripts import checklist
+        except ImportError:
+            import checklist
+        try:
+            checklist.verify_module_outputs(canonical)
+        except (OSError, KeyError, ValueError, TypeError, AttributeError) as exc:
+            result.update(ok=False, status="validation_failed", failure=str(exc))
     result["applied_at"] = _utc_now()
 
     if write:
@@ -755,15 +764,18 @@ def build_handoff(root: str | Path, **fields: Any) -> dict[str, Any]:
     tasks_doc = _read_json(state_dir / "tasks.json")
     update_plan = _read_json(state_dir / "update-plan.json") or {}
 
-    subject = fields.get("subject") or profile.get("subject") or state.get("subject_name") or "unavailable"
+    module_plan = (state_dir / "planning" / "study-plan.json").is_file()
+    subject = fields.get("subject") or profile.get("module_name") or profile.get("subject") or state.get("subject_name") or "unavailable"
     remaining = fields.get("remaining_minutes")
-    if remaining is None:
+    if not module_plan and remaining is None:
         remaining = _remaining_minutes(canonical, profile, tasks_doc)
     remaining_text = f"{remaining} min" if isinstance(remaining, int) else "unavailable"
 
     approved: dict[str, Any] = {}
-    for key in ("strategy", "execution", "solution_depth", "answer_visibility",
-                "render_retention", "final_check_policy", "max_workers", "retry_limit"):
+    keys = ["strategy", "execution", "output_language", "final_check_policy", "max_workers", "retry_limit"]
+    if not module_plan:
+        keys.extend(["solution_depth", "answer_visibility", "render_retention"])
+    for key in keys:
         if key in profile:
             approved[key] = profile[key]
     approvals = state.get("approvals") if isinstance(state.get("approvals"), dict) else {}
@@ -774,6 +786,9 @@ def build_handoff(root: str | Path, **fields: Any) -> dict[str, Any]:
         approved.update(_scrub_value(fields["approved_settings"]))
 
     completed_ids = fields.get("completed_ids") or profile.get("completed") or []
+    if module_plan and not fields.get("completed_ids"):
+        saved = _read_json(state_dir / "progress.json") or {}
+        completed_ids = list(dict.fromkeys([*completed_ids, *(saved.get("exported_checked") or [])]))
     gaps = _handoff_list(fields.get("gaps") or fields.get("unresolved_gaps"))
     priorities = _handoff_list(fields.get("priorities"))
     if not priorities:
@@ -802,7 +817,8 @@ def build_handoff(root: str | Path, **fields: Any) -> dict[str, Any]:
         changes = [f"last update classified {update_plan['classification']}"]
     lookups = _handoff_list(fields.get("lookup_references") or fields.get("evidence_paths"))
     if not lookups:
-        for rel in ("state.json", "student-profile.json", "inventory.json", "tasks.json",
+        for rel in ("state.json", "student-profile.json", "inventory.json",
+                    "planning/study-plan.json" if module_plan else "tasks.json",
                     "course-map.json", "update-plan.json", "run-report.json"):
             if (state_dir / rel).is_file():
                 lookups.append(f".exam-prep/{rel}")
@@ -823,6 +839,9 @@ def build_handoff(root: str | Path, **fields: Any) -> dict[str, Any]:
         ("Important changes", changes),
         ("Lookup references", lookups),
     ]
+
+    if module_plan:
+        sections = [(name, value) for name, value in sections if name not in {"Remaining time", "Exposure state"}]
 
     lines = ["# Handoff", ""]
     for title, value in sections:
@@ -1330,7 +1349,7 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps({"ok": False, "failure": str(exc)}, ensure_ascii=False))
             return 1
         print(json.dumps({"ok": True, **result}, ensure_ascii=False))
-        return 0
+        return 0 if result.get("ok", True) else 1
     if args.command == "handoff":
         try:
             result = build_handoff(args.root or Path.cwd(), next_action=args.next_action)

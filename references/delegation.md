@@ -22,7 +22,7 @@ Use the reusable queue helper (`scripts/queue_manager.py`) and persist queue sta
 
 ### Rolling five-slot dispatch
 
-- Route each source item to its configured reader role (`course_reader` for courses, `td_tp_reader` for TDs/TPs, `exam_reader` for exams/corrections, and `difficult_scan` when visual escalation is required). Never merge distinct material and exam roles in one batch, and never dispatch the retired `solution_specialist` role.
+- Pass the `resolved` assignment from each applicable reader entry in intake’s `resolved_roles` to the queue. Keep reviewer and final checker assignments for their later stages. Route each source item to its configured reader role (`course_reader` for courses, `td_tp_reader` for TDs/TPs, `exam_reader` for exams/corrections, and `difficult_scan` when visual escalation is required). Never merge distinct material and exam roles in one batch, and never dispatch the retired `solution_specialist` role.
 - Enforce one global concurrency cap across readers and retries: `min(5, student_limit, host_capacity, resource_limit)`. The parent never occupies a child slot, and workers cannot delegate further.
 - Skip `exam_reader` and `difficult_scan` batches and their timers when past papers are absent (`has_exams=False`). Dispatch `course_reader` and `td_tp_reader` batches using their configured assignments (`provider`, `model_id`, `effort`).
 - Count `claimed`, `starting`, `running`, `active`, `cancellation_pending`, and `timed_out_unconfirmed` attempts against the cap until host termination is confirmed.

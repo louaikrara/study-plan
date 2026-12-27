@@ -1,4 +1,4 @@
 interface:
   display_name: "Study Plan"
   short_description: "Plan exams from courses, TDs, TPs, and optional past exams"
-  default_prompt: "Use $study-plan to prepare a study plan and daily checklists from my courses, TDs, TPs, and any optional past exams."
+  default_prompt: "Use $study-plan to prepare an 80/20 or Excellence study plan and matching mobile checklist from my courses, TDs, TPs, and any optional past exams."

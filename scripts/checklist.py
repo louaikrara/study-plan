@@ -1,4 +1,4 @@
-"""Build and audit two checklists from .exam-prep/tasks.json."""
+"""Publish and verify module outputs, synchronize progress and support legacy checklists."""
 from __future__ import annotations
 
 import argparse
@@ -13,12 +13,11 @@ from typing import Any
 from urllib.parse import unquote
 
 try:
-    from scripts import markdown_lint, mock_isolation, progress, schedule, subject_state, synthesis
+    from scripts import markdown_lint, progress, review_flow, subject_state, synthesis
 except ImportError:
     import markdown_lint
-    import mock_isolation
     import progress
-    import schedule
+    import review_flow
     import subject_state
     import synthesis
 
@@ -68,7 +67,12 @@ def save(path: Path, data: str) -> None:
 
 
 def checked(*, root: Path | None = None) -> set[str]:
-    _, _, md_path, txt_path = _paths(root)
+    base, _, md_path, txt_path = _paths(root)
+    if root and (base / "planning" / "study-plan.json").is_file():
+        profile = _read_optional("student-profile.json", base=base) or {}
+        name = profile.get("module_name") or profile.get("subject")
+        if name:
+            return _collect_module_checked_ids(root, base, module_names=subject_state.module_output_names(name))
     return {
         i
         for p in [md_path, txt_path]
@@ -810,6 +814,11 @@ def _render_and_check_refs(
     used_source_labels: list[tuple[str, str]] | None = None,
     used_marking_labels: list[tuple[str, str]] | None = None,
 ) -> None:
+    if __package__:
+        from . import mock_isolation
+    else:
+        import mock_isolation
+
     i, n, kind = t["id"], t["min"], t["kind"]
     act, gate = plain(t["action"]), plain(t["done"])
     sig = (act.casefold(), json.dumps(t["refs"], sort_keys=True))
@@ -1038,6 +1047,11 @@ def _make_v12(
     phone_layout: str | None = None,
     out_meta: dict[str, Any] | None = None,
 ) -> tuple[dict[Path, str], dict[str, Any]]:
+    if __package__:
+        from . import mock_isolation, schedule
+    else:
+        import mock_isolation, schedule
+
     held = set(profile.get("held", []))
     aliases = profile.get("aliases", {})
     require(not set(aliases).intersection(aliases.values()), "flatten question aliases first")
@@ -1283,6 +1297,11 @@ def make(
     phone_layout: str | None = None,
     out_meta: dict[str, Any] | None = None,
 ) -> tuple[dict[Path, str], dict[str, Any]]:
+    if __package__:
+        from . import schedule
+    else:
+        import schedule
+
     base, plan_path, md_path, txt_path = _paths(root)
     profile = read("student-profile.json", base=base)
     files = read("inventory.json", base=base)["files"]
@@ -2122,6 +2141,16 @@ def publish_module_outputs(
             )
 
     state_doc = _read_optional("state.json", base=base) or {}
+    final_check = _read_optional("planning/final-check.json", base=base)
+    if final_check is not None:
+        outcome = final_check["outcome"]
+        require(outcome.get("overall_success") is True, f"Publication blocked: {outcome.get('status')}")
+        if state_doc.get("gate_revision") is not None:
+            require(outcome.get("verified_revision") == state_doc["gate_revision"],
+                    "Final check belongs to a different plan revision")
+    if state_doc.get("execution") == "interactive":
+        review_flow.assert_gate_approved(canonical_root, stage="adjudicated_plan")
+        review_flow.assert_gate_approved(canonical_root, stage="checklists")
     profile_doc = _read_optional("student-profile.json", base=base) or {}
     eff_lang = (
         output_language
@@ -2271,6 +2300,40 @@ def publish_module_outputs(
     return result
 
 
+def _module_inputs(base: Path, module_name: str | None) -> dict[str, Any]:
+    profile = _read_optional("student-profile.json", base=base) or {}
+    name = module_name or profile.get("module_name") or profile.get("subject")
+    require(name, "module name is required (--module or student-profile.json module_name)")
+    products = {}
+    for key, fname in synthesis.SYNTHESIS_FILENAMES.items():
+        obj = _read_optional(f"synthesis/{fname}", base=base)
+        if obj is not None:
+            products[key] = obj
+    return {
+        "module_name": name,
+        "study_plan": read("planning/study-plan.json", base=base),
+        "synthesis_products": products,
+        "exam_guidance": profile.get("exam_guidance"),
+        "output_language": profile.get("output_language"),
+        "language_mix_instructions": profile.get("language_mix_instructions"),
+    }
+
+
+def verify_module_outputs(root: Path, *, module_name: str | None = None) -> dict[str, Any]:
+    """Re-render the exported revision in memory and flag drift without replacing student edits."""
+    root = subject_state.resolve_subject_root(root)
+    base = root / subject_state.STATE_DIR_NAME
+    exported = progress.load_progress(base)
+    expected, meta = render_module_outputs(
+        root=root, **_module_inputs(base, module_name), revision=exported["exported_revision"],
+        checked_ids=set(exported["exported_checked"]), notes_by_id=exported.get("notes"),
+    )
+    for name, body in expected.items():
+        actual = (root / name).read_text(encoding="utf-8-sig")
+        require(actual == body, f"{name} differs from the exported plan. Reconcile edits before republishing.")
+    return {"ok": True, "verify_only": True, **meta}
+
+
 def main(argv: list[str] | None = None) -> int:
     configure_stdio()
     p = argparse.ArgumentParser(description=__doc__)
@@ -2293,27 +2356,16 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     base, _, md_path, _ = _paths(root)
-    if args.operation == "publish-module":
+    module_plan = base / "planning" / "study-plan.json"
+    if args.operation == "publish-module" or (args.operation == "verify" and module_plan.is_file()):
         try:
-            profile = _read_optional("student-profile.json", base=base) or {}
-            mod_name = (args.module or profile.get("module_name") or profile.get("subject") or "").strip()
-            require(mod_name, "module name is required (--module or student-profile.json module_name)")
-            plan_data = read("planning/study-plan.json", base=base)
-            syn_products: dict[str, dict[str, Any]] = {}
-            for key, fname in synthesis.SYNTHESIS_FILENAMES.items():
-                obj = _read_optional(f"synthesis/{fname}", base=base)
-                if obj is not None:
-                    syn_products[key] = obj
-            report = publish_module_outputs(
-                root,
-                module_name=mod_name,
-                study_plan=plan_data,
-                synthesis_products=syn_products,
-                exam_guidance=profile.get("exam_guidance"),
-                output_language=profile.get("output_language"),
-                language_mix_instructions=profile.get("language_mix_instructions"),
-            )
-        except (OSError, KeyError, ValueError, TypeError, AttributeError, subject_state.LocatorCollisionError) as exc:
+            if args.operation == "verify":
+                report = verify_module_outputs(root, module_name=args.module)
+            else:
+                report = publish_module_outputs(
+                    root, **_module_inputs(base, args.module), confirm_conflicts=args.confirm_conflicts,
+                )
+        except (OSError, KeyError, ValueError, TypeError, AttributeError, review_flow.GateBlockedError, subject_state.LocatorCollisionError) as exc:
             print(json.dumps({"ok": False, "failure": str(exc)}, ensure_ascii=False))
             return 1
         print(json.dumps(report, ensure_ascii=False))

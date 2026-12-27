@@ -1285,6 +1285,11 @@ def _match_natural_language(clause: str, catalog: list[dict[str, Any]]) -> list[
         pairs.append(("language_mix_instructions", m_mix.group(1).strip()))
         return pairs
 
+    m_cont = re.match(r"^(?:instructor\s+)?continuity\s*[:=]?\s*(.+)$", clause, re.I)
+    if m_cont:
+        pairs.append(("instructor_continuity", m_cont.group(1).strip()))
+        return pairs
+
     m_prof = re.match(r"^(?:professor(?:\s+messages?)?|instructor(?:\s+messages?)?|announcements?|hints?)\s*[:=]?\s*(.+)$", clause, re.I)
     if m_prof:
         pairs.append(("professor_messages", m_prof.group(1).strip()))
@@ -1300,11 +1305,6 @@ def _match_natural_language(clause: str, catalog: list[dict[str, Any]]) -> list[
         val = m_fmt.group(1).strip().casefold()
         mapping = {"a": "written", "b": "practical", "c": "oral", "d": "mixed", "e": "unknown"}
         pairs.append(("exam_format", mapping.get(val, val)))
-        return pairs
-
-    m_cont = re.match(r"^(?:instructor\s+)?continuity\s*[:=]?\s*(.+)$", clause, re.I)
-    if m_cont:
-        pairs.append(("instructor_continuity", m_cont.group(1).strip()))
         return pairs
 
     m_mod = re.match(r"^(?:module(?:\s+name)?|subject)\s*[:=]?\s*(.+)$", clause, re.I)
@@ -2020,6 +2020,9 @@ def validate_model_and_consent(
         "retry_limit": selections.get("retry_limit", 2),
         "spending_limit": selections.get("spending_limit", "existing_only"),
     }
+
+    if has_exams:
+        effective_settings["instructor_continuity"] = selections.get("instructor_continuity", "unknown")
 
     return {
         "ok": len(blockers) == 0,

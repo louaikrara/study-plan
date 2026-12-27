@@ -673,6 +673,16 @@ class TestBudgetFreePlanningAndReviewFlow(unittest.TestCase):
                     simplified_planning=True,
                 )
 
+            for retired in ({"daily_totals": {"D1": 60}},
+                            {"optional_topics": [{"tasks": [{"id": "T99", "kind": "mock"}]}]}):
+                with self.subTest(retired=retired), self.assertRaises(review_flow.ReviewerBundleError):
+                    review_flow.prepare_reviewer_bundle(
+                        root, draft={**budget_free_draft, "study_plan": {**study_plan, **retired}},
+                        student_requirements={"strategy": "80/20"}, course_map=course_map,
+                        evidence_products=synth, raw_subparts=reconciled["question_bank"],
+                        revision=1, planner_context_id=dispatch["context_id"], simplified_planning=True,
+                    )
+
             # Valid budget-free reviewer bundle succeeds and strips planner self-evaluation
             bundle = review_flow.prepare_reviewer_bundle(
                 root,

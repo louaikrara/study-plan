@@ -2212,6 +2212,17 @@ def _load_accepted_material_chunks(
     return (chunks, attempt_ids, ledger_gaps)
 
 
+def _material_reference(raw: dict[str, Any]) -> dict[str, Any]:
+    """Carry worker locators through reconciliation into study tasks."""
+    fields = {key: copy.deepcopy(raw[key]) for key in ("pages", "exercise", "subpart") if raw.get(key)}
+    span = raw.get("span")
+    if "pages" not in fields and isinstance(span, dict) and span.get("kind") == "page":
+        start, end = span.get("start"), span.get("end")
+        if type(start) is int and type(end) is int and 1 <= start <= end:
+            fields["pages"] = [start, end]
+    return fields
+
+
 def _check_locator_and_span(
     *,
     item_id: str,
@@ -2418,6 +2429,7 @@ def reconcile_material_findings(
 
             if tid not in topics_by_id:
                 topics_by_id[tid] = {
+                    **_material_reference(raw_topic),
                     "topic_id": tid,
                     "title": title,
                     "source_id": sid,
@@ -2491,6 +2503,7 @@ def reconcile_material_findings(
             for u in ex_unc:
                 _dedupe_append(uncertainty, u)
             rec = {
+                **_material_reference(raw_ex),
                 "exercise_id": ex_id,
                 "title": str(raw_ex.get("title") or ex_id),
                 "prompt": str(raw_ex.get("prompt") or ""),
@@ -2543,6 +2556,7 @@ def reconcile_material_findings(
                 equipment_available=equipment_available,
                 study_minutes=study_minutes,
             )
+            tp_rec.update(_material_reference(raw_tp))
             tp_rec["source_chunks"] = [chunk_ref]
             if tp_id not in tps_by_id:
                 tps_by_id[tp_id] = tp_rec
@@ -2614,6 +2628,7 @@ def reconcile_material_findings(
         for tid in ex["topic_ids"]:
             if tid in topics_by_id:
                 link = {
+                    **_material_reference(ex),
                     "td_id": ex["exercise_id"],
                     "source_id": ex["source_id"],
                     "locator": ex["locator"],
@@ -2639,6 +2654,7 @@ def reconcile_material_findings(
         for tid in tp["topic_ids"]:
             if tid in topics_by_id:
                 link = {
+                    **_material_reference(tp),
                     "tp_id": tp["tp_id"],
                     "source_id": tp["source_id"],
                     "locator": tp["locator"],

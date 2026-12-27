@@ -542,20 +542,25 @@ def _validate_complete_draft(draft: Any, *, simplified_planning: bool = False) -
         raise ReviewerBundleError("Draft lacks standalone plan content.")
 
     if is_simplified:
-        retired_present = sorted(k for k in RETIRED_PLANNING_DRAFT_KEYS if draft.get(k) is not None)
-        if retired_present:
-            raise ReviewerBundleError(
-                "Simplified planning draft must drop retired features (scheduling, diagnostics, solutions, mocks, reserved questions); found: "
-                + ", ".join(retired_present)
-            )
-        plan_obj = draft.get("study_plan") if isinstance(draft.get("study_plan"), dict) else draft
-        for task in list(plan_obj.get("tasks") or ()) + list(plan_obj.get("optional_tasks") or ()):
-            if isinstance(task, dict):
-                tkind = str(task.get("kind") or "").strip().casefold()
-                if tkind in RETIRED_PLANNING_TASK_KINDS:
-                    raise ReviewerBundleError(
-                        f"Simplified planning draft contains retired task kind {tkind!r} ({task.get('id') or 'unnamed'})."
-                    )
+        sections = [draft]
+        if isinstance(draft.get("study_plan"), dict):
+            sections.append(draft["study_plan"])
+        for plan in tuple(sections):
+            for key in ("core_topics", "optional_topics"):
+                sections.extend(topic for topic in plan.get(key) or () if isinstance(topic, dict))
+        for section in sections:
+            retired = sorted(k for k in RETIRED_PLANNING_DRAFT_KEYS if section.get(k) is not None)
+            if retired:
+                raise ReviewerBundleError(
+                    "Simplified planning draft must drop retired features: " + ", ".join(retired)
+                )
+            for task in list(section.get("tasks") or ()) + list(section.get("optional_tasks") or ()):
+                if isinstance(task, dict):
+                    tkind = str(task.get("kind") or "").strip().casefold()
+                    if tkind in RETIRED_PLANNING_TASK_KINDS:
+                        raise ReviewerBundleError(
+                            f"Simplified planning draft contains retired task kind {tkind!r} ({task.get('id') or 'unnamed'})."
+                        )
         missing = [field for field in ("omissions", "tradeoffs") if draft.get(field) is None]
         if missing:
             raise ReviewerBundleError(
@@ -1534,6 +1539,7 @@ def main(argv: list[str] | None = None) -> int:
     p_out.add_argument("--route", required=True)
     p_out.add_argument("--outcome", required=True, choices=sorted(FINAL_CHECK_OUTCOMES))
     p_out.add_argument("--findings", default=None)
+    p_out.add_argument("--budget-free", action="store_true")
     p_out.add_argument("--reason", default="")
     p_out.add_argument("--retry-approved", action="store_true", dest="retry_approved")
     p_out.add_argument("--revision", type=int, default=1)
@@ -1631,6 +1637,7 @@ def main(argv: list[str] | None = None) -> int:
                 route_decision=_load_json_arg(args.route),
                 outcome=args.outcome,
                 findings=_load_json_arg(args.findings),
+                budget_free=args.budget_free,
                 failure_reason=args.reason,
                 retry_approved=bool(args.retry_approved),
                 revision=args.revision,

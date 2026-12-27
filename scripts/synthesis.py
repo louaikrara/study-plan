@@ -4547,7 +4547,7 @@ def main(argv: list[str] | None = None) -> int:
 
     p_plan = sub.add_parser("plan", help="Build budget-free 80/20 or Excellence study plan under .exam-prep/planning/.")
     p_plan.add_argument("--root", default=None)
-    p_plan.add_argument("--strategy", default="80/20")
+    p_plan.add_argument("--strategy", default=None)
     p_plan.add_argument("--course-map", default=None, dest="course_map")
     p_plan.add_argument("--profile", default=None)
     p_plan.add_argument("--guidance", default=None, help="Path to exam guidance JSON.")
@@ -4624,8 +4624,10 @@ def main(argv: list[str] | None = None) -> int:
             prof_path = Path(args.profile) if args.profile else root / subject_state.STATE_DIR_NAME / "student-profile.json"
             prof = _load_json_if_exists(prof_path)
             guidance_obj = _load_json_if_exists(Path(args.guidance)) if args.guidance else None
+            plan = _load_json_if_exists(root / subject_state.STATE_DIR_NAME / "planning" / "study-plan.json")
             brief = build_planner_brief(
                 products,
+                study_plan=plan,
                 profile=prof,
                 strategy=args.strategy,
                 exam_guidance=guidance_obj,
@@ -4645,7 +4647,7 @@ def main(argv: list[str] | None = None) -> int:
             guidance_obj = _load_json_if_exists(Path(args.guidance)) if args.guidance else None
             plan = build_study_plan(
                 products,
-                strategy=args.strategy,
+                strategy=args.strategy or (prof or {}).get("strategy") or "80/20",
                 course_map=cm,
                 exam_guidance=guidance_obj,
                 profile=prof,

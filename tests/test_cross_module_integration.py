@@ -1,4 +1,4 @@
-"""End-to-end cross-module contract tests for v1.2.0 review fixes (C1, C2, C3)."""
+"""End-to-end module workflows and legacy compatibility contracts."""
 from __future__ import annotations
 
 import json
@@ -9,9 +9,237 @@ import unittest
 from pathlib import Path
 
 from scripts import curriculum, intake, mock_isolation, queue_manager, schedule, subject_state
+from scripts import checklist, checkpoints, evidence, inventory, progress, review_flow, synthesis, updates
+from tests.sim_host import FakeClock, SimulatedHost
+from tests.test_evidence import _make_stage1_payload
 from tests.test_intake import make_base_capabilities
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+class TestStudyPlanWorkflow(unittest.TestCase):
+    def test_mixed_interactive_plan(self):
+        self.run_subject(True, "80/20", "interactive", "French")
+
+    def test_course_only_autonomous_plan(self):
+        self.run_subject(False, "Excellence", "autonomous", "Arabic")
+
+    def run_subject(self, mixed, strategy, execution, language):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name) / "Algebra"
+        sources = {"Courses/Course Rank [رتبة].pdf": "course", "TD/TD 1.pdf": "td"}
+        if mixed:
+            sources["exams/final_2024.pdf"] = "exam"
+        for loc in sources:
+            path = root / loc
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"%PDF-1.4\n%" + loc.encode() + b"\n%%EOF\n")
+        inv = inventory.scan_inventory(root, write=True)
+        clock = FakeClock()
+        host = SimulatedHost(make_base_capabilities(concurrency_cap=2), clock=clock)
+        caps = host.discover_capabilities()
+        form = intake.build_intake_form({}, inv, caps, root=root, persist=True)
+        self.assertEqual(form["has_exams"], mixed)
+        parsed = intake.parse_intake_reply(
+            form, f"accept suggestions, strategy {strategy}, execution {execution}, "
+            f"language {language}, professor messages: Focus on Rank"
+            + (", instructor continuity: same teacher" if mixed else ""), {}, caps)
+        self.assertFalse(parsed["unresolved_required"])
+        self.assertFalse(parsed["conflicts"])
+        settings = intake.validate_model_and_consent(
+            {**parsed["answers"], "roles": parsed["role_selections"]}, caps, parsed["grants"],
+            consent=parsed["consent"], has_courses=form["has_courses"], has_td_tp=form["has_td_tp"],
+            has_exams=mixed, needs_visual_escalation=form["needs_visual_escalation"])
+        self.assertTrue(settings["ok"], settings["blockers"])
+        profile = settings["effective_settings"]
+        self.assertEqual(profile["output_language"], language.lower())
+        state = root / ".exam-prep"
+        subject_state.atomic_write_json(state / "student-profile.json", profile)
+        intake.init_approval_gates(root, execution=execution)
+
+        def approve(stage):
+            if execution == "interactive":
+                self.assertEqual(intake.get_gate_status(root)["current_gate"], stage)
+                intake.approve_gate(root, stage, revision=1)
+
+        approve("intake")
+        items = [{"id": inv["files"][loc]["source_id"], "locator": loc, "role": role,
+                  "content_class": "text", "pages": 2} for loc, role in sources.items()]
+        queue = queue_manager.DispatchQueue(
+            root, batches=queue_manager.plan_batches(items, has_exams=mixed),
+            student_limit=profile["max_workers"], host_capacity=caps["concurrency_cap"],
+            resource_limit=2, role_assignments={role: cfg["resolved"] for role, cfg in settings["resolved_roles"].items()
+                                                if role.endswith("_reader") or role == "difficult_scan"})
+        returns = []
+
+        def spawn(claim):
+            aid, bid = claim["attempt_id"], claim["batch_id"]
+            role, assignment = claim["role"], claim["assignment"]
+            record = host.spawn(aid, batch_id=bid, role=role, provider=assignment["provider"],
+                                model_id=assignment["model_id"], effort=assignment["effort"])
+            item = claim["batch"]["items"][0]
+            loc = item["locator"]
+            versions = {loc: inv["files"][loc]["sha256"]}
+            span = {"source": loc, "pages": [1, 2]}
+            if role == "exam_reader":
+                payload = _make_stage1_payload(batch_id=bid, attempt_id=aid, source_versions=versions,
+                                               relationships=[])
+            else:
+                checkpoints.register_attempt(root, attempt_id=aid, batch_id=bid, role=role, now=clock.now,
+                                             assigned_spans=[span], expected_source_versions=versions)
+                payload = {"schema_version": "1.2.0", "chunk_id": aid + "-1", "attempt_id": aid,
+                           "batch_id": bid, "version": 1, "source_versions": versions,
+                           "spans": [dict(span, disposition="extracted")]}
+                entry = {"locator": loc, "source_id": item["id"],
+                         "span": {"kind": "page", "start": 1, "end": 2}}
+                if role == "course_reader":
+                    payload["topics"] = [dict(entry, topic_id="rank", title="Rank", prerequisites=[],
+                                              required_methods=["gaussian_elimination"])]
+                    payload["coverage"] = {"span_count": 1, "topic_count": 1}
+                else:
+                    payload["exercises"] = [dict(entry, exercise_id="TD1", title="Compute rank",
+                                                 topic_ids=["rank"], exercise="Exercise 1")]
+                    payload["coverage"] = {"span_count": 1, "exercise_count": 1}
+                checkpoints.write_worker_chunk(root, aid, payload, owner_role="worker")
+            host.complete(aid, result=payload, delay=1)
+            return record
+
+        queue.dispatch_available(spawn_fn=spawn, now=clock.now)
+        while not queue.is_complete():
+            clock.advance(1)
+            self.assertLess(clock.now, 5)
+            for event in host.poll_events():
+                if event.event_type != "completed":
+                    continue
+                if event.role == "exam_reader":
+                    result = evidence.validate_stage1_return(event.payload["result"])
+                    self.assertTrue(result["valid"], result["repairs"])
+                    returns.append(result)
+                else:
+                    checkpoints.close_attempt_success(root, event.attempt_id, now=clock.now)
+                queue.on_terminal_event(event, now=clock.now, spawn_fn=spawn)
+        self.assertEqual(host.peak_concurrency, 2)
+        self.assertEqual(len(returns), int(mixed))
+        course = curriculum.reconcile_material_findings(root, inventory=inv, write=True)
+        approve("course_map")
+        reconciled = evidence.reconcile_stage2(returns, inventory=inv, course_map=course, root=root, write=True)
+        products = synthesis.synthesize_evidence(reconciled, course_map=course, profile=profile, root=root, write=True)
+        approve("evidence_synthesis")
+        helpers = Path(tmp.name) / "helpers"
+        helpers.mkdir()
+        for helper in (REPO_ROOT / "scripts").glob("*.py"):
+            if helper.name not in {"schedule.py", "mock_isolation.py"}:
+                (helpers / helper.name).write_bytes(helper.read_bytes())
+
+        def run_cli(script, command, *options):
+            result = subprocess.run([sys.executable, str(helpers / script), command, *options,
+                                     "--root", str(root)], cwd=root, capture_output=True, text=True, encoding="utf-8")
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            return json.loads(result.stdout)
+
+        run_cli("synthesis.py", "plan", "--write", "--json")
+        plan = json.loads((state / "planning/study-plan.json").read_text(encoding="utf-8"))
+        self.assertEqual(plan["strategy"], strategy)
+        self.assertEqual({t["kind"] for t in plan["tasks"] + plan["optional_tasks"]},
+                         {"read", "td_tp"} | ({"exam_practice"} if mixed else set()))
+        brief = run_cli("synthesis.py", "brief", "--write", "--json")
+        self.assertEqual(brief["study_plan_summary"]["strategy"], strategy)
+        self.assertEqual(brief["exam_guidance"]["professor_messages"], "Focus on Rank")
+        if mixed:
+            self.assertEqual(brief["effective_profile"]["instructor_continuity"], "same teacher")
+        else:
+            self.assertNotIn("instructor_continuity", brief["effective_profile"])
+        dispatch = review_flow.prepare_planner_dispatch(root, brief=brief, capabilities=caps, write=True)
+
+        def receive(role, assignment, request, reply):
+            host.spawn(role, role=role, provider=assignment["provider"], model_id=assignment["model_id"],
+                       effort=assignment["effort"], payload=request)
+            host.complete(role, result=reply, delay=1)
+            clock.advance(1)
+            event, = [event for event in host.poll_events() if event.event_type == "completed"]
+            return event.payload["result"]
+
+        draft = receive(dispatch["role"], dispatch["resolved"], brief, {
+            "author_role": "fresh_planner", "planning_mode": "simplified", "complete": True,
+            "study_plan": plan, "omissions": [], "tradeoffs": ["Read before solving TD 1."],
+        })
+        approve("draft")
+        bundle = review_flow.prepare_reviewer_bundle(
+            root, draft=draft, student_requirements=profile, course_map=course, evidence_products=products,
+            raw_subparts=reconciled["question_bank"], planner_context_id=dispatch["context_id"], write=True)
+        review = receive("reviewer", settings["resolved_roles"]["reviewer"]["resolved"], bundle, {
+            "findings": [], "checked_evidence": [{"target": "rank", "ref": "TD 1 p. 1",
+                                                 "check": "Rank exercise follows reading"}],
+        })
+        decision = review_flow.record_adjudication(root, review_output=review, decisions=[], draft=draft,
+                                                   budget_free=True, write=True)
+        self.assertFalse(decision["requires_rereview"])
+        approve("adjudicated_plan")
+        staged, _ = checklist.render_module_outputs(module_name="Algebra", study_plan=draft["study_plan"],
+                                                    synthesis_products=products, root=root)
+        self.assertTrue(checklist.validate_module_parity(staged["Algebra plan.md"], staged["Algebra plan mobile.txt"])["ok"])
+        route = review_flow.decide_final_check_route(profile["final_check_policy"], draft_review_completed=True)
+        if mixed:
+            route = review_flow.decide_final_check_route("always", draft_review_completed=True)
+            failed = review_flow.record_final_check_outcome(root, route_decision=route, outcome="timed_out")
+            self.assertEqual(failed["status"], "unverified_final_check")
+            approve("checklists")
+            with self.assertRaisesRegex(ValueError, "unverified_final_check"):
+                checklist.publish_module_outputs(root, module_name="Algebra", study_plan=plan,
+                                                 synthesis_products=products)
+            self.assertFalse((root / "Algebra plan.md").exists())
+            review_flow.record_final_check_outcome(root, route_decision=route, outcome="retry_approved",
+                                                   retry_approved=True)
+        else:
+            self.assertFalse(route["run_final_checker"])
+        outcome = "passed"
+        if mixed:
+            retry = receive("final_checker", settings["resolved_roles"]["final_checker"]["resolved"],
+                            staged, {"outcome": "passed"})
+            outcome = retry["outcome"]
+        checked = review_flow.record_final_check_outcome(root, route_decision=route, outcome=outcome)
+        self.assertTrue(checked["overall_success"])
+
+        published = run_cli("checklist.py", "publish-module")
+        self.assertEqual(published["include_report"], mixed)
+        desktop = root / "Algebra plan.md"
+        mobile = root / "Algebra plan mobile.txt"
+        report = root / "Algebra exam patterns.md"
+        self.assertEqual(report.exists(), mixed)
+        md = desktop.read_text(encoding="utf-8")
+        self.assertEqual(md, staged[desktop.name])
+        self.assertIn("%5D.pdf#page=1", md)
+        self.assertIn("TD%201.pdf#page=1", md)
+        self.assertIn("Exercise 1", md)
+        if mixed:
+            self.assertIn("1/1", md)
+            self.assertIn("final_2024.pdf#page=1", report.read_text(encoding="utf-8"))
+        else:
+            self.assertIn("ص.", md)
+            self.assertNotIn("0/0", md)
+        mobile.write_text(mobile.read_text(encoding="utf-8").replace("[ ]", "[x]", 1), encoding="utf-8")
+        progress.apply_import(root)
+        self.assertIn("T01", run_cli("checklist.py", "publish-module")["preserved_checked"])
+        self.assertIn("[x]", desktop.read_text(encoding="utf-8"))
+        self.assertEqual(run_cli("checklist.py", "progress"), ["T01"])
+        before = desktop.read_bytes()
+        self.assertTrue(run_cli("checklist.py", "verify")["ok"])
+        self.assertEqual(desktop.read_bytes(), before)
+        resumed = updates.rescan_and_plan(root)
+        self.assertEqual(resumed["status"], "validated_no_new_agent_work")
+        self.assertEqual(resumed["required_roles"], [])
+        handoff = updates.build_handoff(root)["fields"]
+        self.assertEqual(handoff["Subject"], "Algebra")
+        self.assertIn("T01", handoff["Completed tasks"])
+        self.assertIn(".exam-prep/planning/study-plan.json", handoff["Lookup references"])
+        self.assertNotIn("Remaining time", handoff)
+        self.assertNotIn("Exposure state", handoff)
+        self.assertFalse((state / "tasks.json").exists())
+        mobile.write_text("truncated", encoding="utf-8")
+        damaged = updates.rescan_and_plan(root)
+        self.assertEqual(damaged["status"], "validation_failed")
+        self.assertEqual(mobile.read_text(encoding="utf-8"), "truncated")
 
 
 class TestIntakeToDownstreamContracts(unittest.TestCase):
