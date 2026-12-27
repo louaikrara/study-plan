@@ -1749,14 +1749,27 @@ def validate_module_parity(
     }
 
 
-def _collect_module_checked_ids(
+def _collect_module_progress(
     root: Path,
     base: Path,
     *,
     module_names: dict[str, str],
+    study_plan: dict[str, Any] | None = None,
     explicit_completed: set[str] | None = None,
-) -> set[str]:
+    confirm_conflicts: bool = False,
+) -> dict[str, Any]:
     completed: set[str] = set(explicit_completed or ())
+    notes_by_id: dict[str, list[str]] = {}
+
+    def _merge_notes(tid: str, items: Any) -> None:
+        if not tid or not isinstance(items, list):
+            return
+        bucket = notes_by_id.setdefault(tid, [])
+        for raw in items:
+            cleaned = " ".join(str(raw).split()).strip()
+            if cleaned and cleaned not in bucket:
+                bucket.append(cleaned)
+
     profile = _read_optional("student-profile.json", base=base) or {}
     for x in profile.get("completed") or ():
         if isinstance(x, str) and x.strip():
@@ -1766,10 +1779,23 @@ def _collect_module_checked_ids(
             completed.add(rec["id"].strip())
     tasks_doc = _read_optional("tasks.json", base=base) or {}
     for t in tasks_doc.get("tasks") or ():
-        if isinstance(t, dict) and t.get("checked") is True and isinstance(t.get("id"), str):
-            completed.add(t["id"].strip())
+        if isinstance(t, dict) and isinstance(t.get("id"), str):
+            tid = t["id"].strip()
+            if t.get("checked") is True:
+                completed.add(tid)
+            _merge_notes(tid, t.get("notes"))
+    if isinstance(study_plan, dict):
+        for list_key in ("tasks", "optional_tasks"):
+            for t in study_plan.get(list_key) or ():
+                if isinstance(t, dict) and isinstance(t.get("id"), str):
+                    tid = t["id"].strip()
+                    if t.get("checked") is True:
+                        completed.add(tid)
+                    _merge_notes(tid, t.get("notes"))
     prog_doc = progress.load_progress(base)
     completed.update(prog_doc.get("exported_checked") or ())
+    for tid, nlist in (prog_doc.get("notes") or {}).items():
+        _merge_notes(str(tid).strip(), nlist)
     undo_revs = prog_doc.get("undo_revisions") or {}
 
     candidate_files = [
@@ -1788,14 +1814,45 @@ def _collect_module_checked_ids(
             parsed = progress.parse_checklist_progress(raw)
             parsed["source"] = path.name
             parsed_imports.append(parsed)
+            for tid, nlist in (parsed.get("notes") or {}).items():
+                _merge_notes(str(tid).strip(), nlist)
+    conflicts: list[dict[str, Any]] = []
+    ignored_stale_undo: list[str] = []
     if parsed_imports:
         merge_res = progress.merge_progress(
             parsed_imports,
             base_checked=completed,
             undo_revisions=undo_revs,
+            confirm_conflicts=confirm_conflicts,
         )
         completed = set(merge_res["merged_checked"])
-    return completed
+        conflicts = list(merge_res.get("conflicts") or ())
+        ignored_stale_undo = list(merge_res.get("ignored_stale_undo") or ())
+    elif undo_revs:
+        completed -= set(undo_revs.keys())
+    return {
+        "checked": completed,
+        "notes": {k: v for k, v in notes_by_id.items() if v},
+        "conflicts": conflicts,
+        "ignored_stale_undo": ignored_stale_undo,
+    }
+
+
+def _collect_module_checked_ids(
+    root: Path,
+    base: Path,
+    *,
+    module_names: dict[str, str],
+    explicit_completed: set[str] | None = None,
+) -> set[str]:
+    return set(
+        _collect_module_progress(
+            root,
+            base,
+            module_names=module_names,
+            explicit_completed=explicit_completed,
+        )["checked"]
+    )
 
 
 def _is_obsolete_simplified_locator(locator: str, *, suppress_report_name: str | None = None) -> bool:
@@ -1816,6 +1873,7 @@ def render_module_outputs(
     exam_guidance: dict[str, Any] | None = None,
     root: Path | None = None,
     checked_ids: set[str] | frozenset[str] | None = None,
+    notes_by_id: dict[str, list[str]] | None = None,
     revision: int = 1,
     output_language: str | None = None,
     language_mix_instructions: str | None = None,
@@ -1855,7 +1913,33 @@ def render_module_outputs(
     names = subject_state.module_output_names(module_name, include_report=include_report)
     clean_module = " ".join(module_name.split()).strip()
     done_set = set(checked_ids or ())
+    notes_map: dict[str, list[str]] = {
+        str(k).strip(): [str(x).strip() for x in v if str(x).strip()]
+        for k, v in (notes_by_id or {}).items()
+        if isinstance(v, list)
+    }
     canonical_root = Path(root).resolve() if root is not None else None
+
+    def _append_task_with_notes(task: dict[str, Any]) -> None:
+        tid = str(task.get("id") or "").strip()
+        md_row, txt_row = _format_module_task_row(
+            task,
+            checked=(tid in done_set),
+            root=canonical_root,
+            lang=base_lang,
+        )
+        plan_lines.append(md_row)
+        mobile_lines.append(txt_row)
+        task_notes: list[str] = []
+        for raw_note in list(task.get("notes") or ()) + list(notes_map.get(tid) or ()):
+            clean_note = _sanitize_module_text(raw_note)
+            if clean_note and clean_note not in task_notes:
+                task_notes.append(clean_note)
+        for note in task_notes:
+            note_disp = markdown_lint.bidi_format_mixed(note, rtl=base_rtl)
+            note_body = _base_line(f"Note — {note_disp}")
+            plan_lines.append(f"  - {note_body}")
+            mobile_lines.append(f"  {note_body}")
     strategy_label = _sanitize_module_text(study_plan.get("strategy") or "80/20")
     mod_disp = markdown_lint.bidi_format_mixed(clean_module, rtl=base_rtl)
     strat_disp = markdown_lint.bidi_format_mixed(strategy_label, rtl=base_rtl)
@@ -1897,15 +1981,7 @@ def render_module_outputs(
             for task in (block.get("tasks") or ()):
                 if not isinstance(task, dict):
                     continue
-                tid = str(task.get("id") or "").strip()
-                md_row, txt_row = _format_module_task_row(
-                    task,
-                    checked=(tid in done_set),
-                    root=canonical_root,
-                    lang=base_lang,
-                )
-                plan_lines.append(md_row)
-                mobile_lines.append(txt_row)
+                _append_task_with_notes(task)
             plan_lines.append("")
             mobile_lines.append("")
 
@@ -1929,15 +2005,7 @@ def render_module_outputs(
             _emit_topics(opt_topics)
         if extra_opt_tasks:
             for task in extra_opt_tasks:
-                tid = str(task.get("id") or "").strip()
-                md_row, txt_row = _format_module_task_row(
-                    task,
-                    checked=(tid in done_set),
-                    root=canonical_root,
-                    lang=base_lang,
-                )
-                plan_lines.append(md_row)
-                mobile_lines.append(txt_row)
+                _append_task_with_notes(task)
             plan_lines.append("")
             mobile_lines.append("")
 
@@ -2034,6 +2102,7 @@ def publish_module_outputs(
     exam_guidance: dict[str, Any] | None = None,
     completed_ids: set[str] | list[str] | tuple[str, ...] | None = None,
     revision: int | None = None,
+    confirm_conflicts: bool = False,
     owner_role: str = "parent",
     output_language: str | None = None,
     language_mix_instructions: str | None = None,
@@ -2066,15 +2135,24 @@ def publish_module_outputs(
     )
     eff_rev = revision
     if eff_rev is None:
-        prev_rev = state_doc.get("output_revision")
-        eff_rev = (int(prev_rev) + 1) if isinstance(prev_rev, int) and not isinstance(prev_rev, bool) and prev_rev >= 1 else 1
+        prog_existing = progress.load_progress(base)
+        rev_candidates = [
+            int(v)
+            for v in (state_doc.get("output_revision"), prog_existing.get("exported_revision"))
+            if isinstance(v, int) and not isinstance(v, bool) and v >= 1
+        ]
+        eff_rev = (max(rev_candidates) + 1) if rev_candidates else 1
 
-    preserved_checked = _collect_module_checked_ids(
+    collected = _collect_module_progress(
         canonical_root,
         base,
         module_names=all_names,
+        study_plan=study_plan,
         explicit_completed={str(x).strip() for x in (completed_ids or ()) if str(x).strip()},
+        confirm_conflicts=confirm_conflicts,
     )
+    preserved_checked = set(collected["checked"])
+    preserved_notes = dict(collected["notes"])
     outputs, meta = render_module_outputs(
         module_name=module_name,
         study_plan=study_plan,
@@ -2082,6 +2160,7 @@ def publish_module_outputs(
         exam_guidance=exam_guidance,
         root=canonical_root,
         checked_ids=preserved_checked,
+        notes_by_id=preserved_notes,
         revision=eff_rev,
         output_language=eff_lang,
         language_mix_instructions=eff_mix,
@@ -2141,11 +2220,33 @@ def publish_module_outputs(
             status="active",
         )
 
-    # Persist progress metadata under .exam-prep/
+    # Persist progress metadata, notes archive, task_id_map, and output_revision under .exam-prep/
     prog_doc = progress.load_progress(base)
     prog_doc["exported_revision"] = eff_rev
     prog_doc["exported_checked"] = sorted(preserved_checked)
+    prog_doc["notes"] = preserved_notes
+    prog_doc["conflicts"] = list(collected["conflicts"])
+    merged_id_map = dict(prog_doc.get("task_id_map") or {})
+    if isinstance(study_plan.get("task_id_map"), dict):
+        for k, v in study_plan["task_id_map"].items():
+            if isinstance(k, str) and isinstance(v, str) and k.strip() and v.strip():
+                merged_id_map[k.strip()] = v.strip()
+    prog_doc["task_id_map"] = merged_id_map
     progress.save_progress(base, prog_doc)
+    task_order = [
+        str(t.get("id") or "").strip()
+        for list_key in ("tasks", "optional_tasks")
+        for t in (study_plan.get(list_key) or ())
+        if isinstance(t, dict) and str(t.get("id") or "").strip()
+    ]
+    if preserved_notes:
+        progress.write_notes_archive(base, preserved_notes, task_order)
+
+    manifest = subject_state.StateManifest(canonical_root, owner_role=owner_role)
+    if manifest.exists():
+        st = manifest.load()
+        st["output_revision"] = eff_rev
+        manifest.save(st)
 
     result = {
         "ok": True,
@@ -2158,6 +2259,9 @@ def publish_module_outputs(
         "revision": eff_rev,
         "task_count": meta["task_count"],
         "preserved_checked": sorted(preserved_checked),
+        "preserved_notes": preserved_notes,
+        "conflicts": list(collected["conflicts"]),
+        "ignored_stale_undo": list(collected["ignored_stale_undo"]),
         "retired_outputs": retired_outputs,
         "protected_unowned_files": protected_unowned,
     }

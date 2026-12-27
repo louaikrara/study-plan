@@ -3563,6 +3563,40 @@ def _select_distinct_exam_questions(
     return [pair[1] for pair in chosen]
 
 
+def task_identity_key(task: dict[str, Any]) -> str:
+    """Return a deterministic semantic identity key independent of display order or source renames."""
+    existing = str(task.get("task_key") or "").strip()
+    if existing:
+        return existing
+    kind = str(task.get("kind") or "task").strip().casefold()
+    topic_id = str(task.get("topic_id") or "").strip().casefold()
+    if kind == "read":
+        return f"read:{topic_id}"
+    if kind == "td_tp":
+        src_ref = str(task.get("source_id") or task.get("source_kind") or "td").strip().casefold()
+        item = str(task.get("item_id") or task.get("exercise") or "").strip().casefold()
+        sub = str(task.get("subpart") or "").strip().casefold()
+        return f"td_tp:{topic_id}:{src_ref}:{item}:{sub}"
+    if kind == "exam_practice":
+        qid = str(task.get("question_id") or "").strip()
+        if qid:
+            return f"exam:{qid}"
+        fam = str(task.get("family_id") or "").strip().casefold()
+        yr = str(task.get("year") or "").strip()
+        ex = str(task.get("exercise") or "").strip().casefold()
+        sub = str(task.get("subpart") or "").strip().casefold()
+        return f"exam:{topic_id}:{fam}:{yr}:{ex}:{sub}"
+    title = str(task.get("title") or "").strip().casefold()
+    return f"{kind}:{topic_id}:{title}"
+
+
+def _parse_task_num(task_id: Any) -> int:
+    if not isinstance(task_id, str):
+        return 0
+    m = re.fullmatch(r"T(\d+)", task_id.strip())
+    return int(m.group(1)) if m else 0
+
+
 def build_study_plan(
     synthesis_products: dict[str, dict[str, Any]],
     *,
@@ -3570,6 +3604,8 @@ def build_study_plan(
     course_map: dict[str, Any] | None = None,
     exam_guidance: dict[str, Any] | None = None,
     profile: dict[str, Any] | None = None,
+    previous_plan: dict[str, Any] | None = None,
+    task_id_map: dict[str, str] | None = None,
     root: str | Path | None = None,
     write: bool = False,
     owner_role: str = "parent",
@@ -3796,12 +3832,74 @@ def build_study_plan(
                 "Past papers exist but no readable comparable sitting established a denominator.",
             )
 
-    task_counter = 0
+    known_id_map: dict[str, str] = {}
+    eff_prev_plan = previous_plan
+    if eff_prev_plan is None and root is not None:
+        try:
+            prev_path = subject_state.resolve_subject_root(root) / subject_state.STATE_DIR_NAME / "planning" / "study-plan.json"
+            if prev_path.is_file():
+                loaded_prev = json.loads(prev_path.read_text(encoding="utf-8"))
+                if isinstance(loaded_prev, dict):
+                    eff_prev_plan = loaded_prev
+        except (OSError, ValueError, json.JSONDecodeError):
+            eff_prev_plan = None
+    if root is not None:
+        try:
+            prog_path = subject_state.resolve_subject_root(root) / subject_state.STATE_DIR_NAME / "progress.json"
+            if prog_path.is_file():
+                loaded_prog = json.loads(prog_path.read_text(encoding="utf-8"))
+                if isinstance(loaded_prog, dict) and isinstance(loaded_prog.get("task_id_map"), dict):
+                    for k, v in loaded_prog["task_id_map"].items():
+                        if isinstance(k, str) and isinstance(v, str) and k.strip() and v.strip():
+                            known_id_map[k.strip()] = v.strip()
+        except (OSError, ValueError, json.JSONDecodeError):
+            pass
+    if isinstance(eff_prev_plan, dict):
+        if isinstance(eff_prev_plan.get("task_id_map"), dict):
+            for k, v in eff_prev_plan["task_id_map"].items():
+                if isinstance(k, str) and isinstance(v, str) and k.strip() and v.strip():
+                    known_id_map[k.strip()] = v.strip()
+        prev_tasks_iter: list[dict[str, Any]] = []
+        for list_key in ("tasks", "optional_tasks"):
+            for pt in (eff_prev_plan.get(list_key) or ()):
+                if isinstance(pt, dict):
+                    prev_tasks_iter.append(pt)
+        for blk_key in ("core_topics", "optional_topics"):
+            for blk in (eff_prev_plan.get(blk_key) or ()):
+                if isinstance(blk, dict):
+                    for pt in (blk.get("tasks") or ()):
+                        if isinstance(pt, dict):
+                            prev_tasks_iter.append(pt)
+        for pt in prev_tasks_iter:
+            pid = str(pt.get("id") or "").strip()
+            if pid:
+                pkey = task_identity_key(pt)
+                known_id_map.setdefault(pkey, pid)
+    if isinstance(task_id_map, dict):
+        for k, v in task_id_map.items():
+            if isinstance(k, str) and isinstance(v, str) and k.strip() and v.strip():
+                known_id_map[k.strip()] = v.strip()
 
-    def _next_task_id() -> str:
+    task_counter = max((_parse_task_num(v) for v in known_id_map.values()), default=0)
+    assigned_this_plan: set[str] = set()
+    updated_id_map: dict[str, str] = dict(known_id_map)
+
+    def _assign_task_id(task_obj: dict[str, Any]) -> dict[str, Any]:
         nonlocal task_counter
-        task_counter += 1
-        return f"T{task_counter:02d}"
+        tkey = task_identity_key(task_obj)
+        existing_id = known_id_map.get(tkey)
+        if existing_id and existing_id not in assigned_this_plan:
+            tid_val = existing_id
+        else:
+            task_counter += 1
+            while f"T{task_counter:02d}" in assigned_this_plan:
+                task_counter += 1
+            tid_val = f"T{task_counter:02d}"
+        assigned_this_plan.add(tid_val)
+        task_obj["id"] = tid_val
+        task_obj["task_key"] = tkey
+        updated_id_map[tkey] = tid_val
+        return task_obj
 
     def _build_topic_block(tid: str, *, section: str, full_variants: bool) -> tuple[dict[str, Any], list[dict[str, Any]]]:
         cm_t = cm_topics.get(tid) or {}
@@ -3819,8 +3917,7 @@ def build_study_plan(
         # 1. Precise reading from course_map
         reading_loc = str(cm_t.get("locator") or "").strip()
         if reading_loc:
-            topic_tasks.append({
-                "id": _next_task_id(),
+            topic_tasks.append(_assign_task_id({
                 "kind": "read",
                 "section": section,
                 "topic_id": tid,
@@ -3830,7 +3927,7 @@ def build_study_plan(
                 "pages": copy.deepcopy(cm_t.get("pages")),
                 "span": str(cm_t.get("span") or "").strip() or None,
                 "worked_examples": copy.deepcopy(cm_t.get("worked_examples") or []),
-            })
+            }))
         else:
             _add_gap("missing_reading_evidence", tid, f"No course reading locator found for topic {tid} ({title}).")
 
@@ -3877,23 +3974,21 @@ def build_study_plan(
             selected_td = td_candidates if full_variants else td_candidates[:2]
             deferred_td = [] if full_variants else td_candidates[2:]
             for cand in selected_td:
-                topic_tasks.append({
-                    "id": _next_task_id(),
+                topic_tasks.append(_assign_task_id({
                     "kind": "td_tp",
                     "section": section,
                     "topic_id": tid,
                     "title": f"Solve {cand['exercise'] or cand['source_kind'].upper()} for {title}",
                     **cand,
-                })
+                }))
             for cand in deferred_td:
-                extra_opt_tasks.append({
-                    "id": _next_task_id(),
+                extra_opt_tasks.append(_assign_task_id({
                     "kind": "td_tp",
                     "section": "optional",
                     "topic_id": tid,
                     "title": f"Optional {cand['exercise'] or cand['source_kind'].upper()} for {title}",
                     **cand,
-                })
+                }))
         else:
             _add_gap("missing_td_tp_practice", tid, f"No matching TD/TP exercise found for topic {tid} ({title}).")
 
@@ -3907,8 +4002,7 @@ def build_study_plan(
                     continue
                 for idx, q in enumerate(distinct_qs):
                     lv = "representative" if idx == 0 else "distinct_variation"
-                    task_obj = {
-                        "id": _next_task_id(),
+                    task_obj = _assign_task_id({
                         "kind": "exam_practice",
                         "section": section if (full_variants or idx == 0 or (idx == 1 and bool(p.get("is_combined")))) else "optional",
                         "topic_id": tid,
@@ -3924,7 +4018,7 @@ def build_study_plan(
                         "variant_id": str(q.get("variant_id") or "").strip() or None,
                         "constraints": list(q.get("constraints") or ()),
                         "learning_value": lv,
-                    }
+                    })
                     if task_obj["section"] == section:
                         topic_tasks.append(task_obj)
                     else:
@@ -4034,6 +4128,7 @@ def build_study_plan(
         "optional_topics": optional_topics,
         "tasks": all_active_tasks,
         "optional_tasks": all_optional_tasks,
+        "task_id_map": updated_id_map,
         "excluded": excluded,
         "gaps": gaps,
         "evidence_disclosure": (

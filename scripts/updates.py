@@ -35,7 +35,7 @@ MATERIAL_CHANGE_KINDS: frozenset[str] = frozenset({
     "scope", "priority_order", "held_set", "answer_content", "core_membership",
     "instructional_method", "core_task_duration", "deadline_reduction_dropping_core",
     "generate_solutions", "edit_solutions", "source_added", "source_changed",
-    "source_removed", "first_past_paper",
+    "source_removed", "first_past_paper", "exam_guidance", "strategy",
 })
 LIGHTWEIGHT_CHANGE_KINDS: frozenset[str] = frozenset({
     "checkbox_sync", "rename", "window_move", "layout_refresh", "disable_solutions",
@@ -56,6 +56,8 @@ _MATERIAL_REASONS: dict[str, str] = {
     "source_changed": "changed source refreshes dependent evidence",
     "source_removed": "removed source retires stale claims",
     "first_past_paper": "first past paper transitions evidence regime and priorities",
+    "exam_guidance": "exam guidance change alters priorities or scope",
+    "strategy": "strategy change alters core/optional selection and coverage",
 }
 _ESCALATION_EFFECTS: tuple[tuple[str, str], ...] = (
     ("coverage_changed", "lightweight change alters coverage; escalated to material"),
@@ -83,6 +85,7 @@ def _norm_kind(raw: Any) -> str | None:
         "retire_solutions": "disable_solutions",
         "answer_disable": "disable_solutions",
         "deadline_reduction": "deadline_reduction_dropping_core",
+        "guidance": "exam_guidance",
     }
     return aliases.get(kind, kind)
 
@@ -293,6 +296,177 @@ def _relink_tasks(root: Path, relinks: list[dict[str, Any]]) -> list[str]:
     return relinked
 
 
+_LOCATOR_STR_KEYS: frozenset[str] = frozenset({"file", "locator", "source_locator"})
+_LOCATOR_LIST_KEYS: frozenset[str] = frozenset({"statement_sources", "source_locators", "unreadable_sources"})
+
+
+def _replace_locators_in_obj(obj: Any, mapping: dict[str, str]) -> bool:
+    """In-place replace source locators in a JSON-like structure; return True if any changed."""
+    changed = False
+    if isinstance(obj, dict):
+        for key, val in list(obj.items()):
+            if key in _LOCATOR_STR_KEYS and isinstance(val, str) and val in mapping:
+                obj[key] = mapping[val]
+                changed = True
+            elif key in _LOCATOR_LIST_KEYS and isinstance(val, list):
+                new_list = []
+                for item in val:
+                    if isinstance(item, str) and item in mapping:
+                        new_list.append(mapping[item])
+                        changed = True
+                    else:
+                        if _replace_locators_in_obj(item, mapping):
+                            changed = True
+                        new_list.append(item)
+                obj[key] = new_list
+            else:
+                if _replace_locators_in_obj(val, mapping):
+                    changed = True
+    elif isinstance(obj, list):
+        for item in obj:
+            if _replace_locators_in_obj(item, mapping):
+                changed = True
+    return changed
+
+
+def _relink_module_state(root: Path, relinks: list[dict[str, Any]]) -> list[str]:
+    """Repair renamed source locators across planning, course-map, and synthesis JSON files."""
+    if not relinks:
+        return []
+    mapping = {str(r.get("from")): str(r.get("to")) for r in relinks if r.get("from") and r.get("to")}
+    if not mapping:
+        return []
+    state_dir = root / subject_state.STATE_DIR_NAME
+    candidates: list[Path] = [
+        state_dir / "planning" / "study-plan.json",
+        state_dir / "course-map.json",
+    ]
+    syn_dir = state_dir / "synthesis"
+    if syn_dir.is_dir():
+        candidates.extend(sorted(syn_dir.glob("*.json")))
+
+    relinked_files: list[str] = []
+    for path in candidates:
+        if not path.is_file():
+            continue
+        doc = _read_json(path)
+        if not isinstance(doc, dict):
+            continue
+        if _replace_locators_in_obj(doc, mapping):
+            subject_state.atomic_write_json(path, doc)
+            relinked_files.append(path.relative_to(root).as_posix())
+    return relinked_files
+
+
+def refresh_affected_evidence(
+    reconciled: dict[str, Any],
+    *,
+    removed_locators: list[str] | tuple[str, ...] | set[str] = (),
+    changed_locators: list[str] | tuple[str, ...] | set[str] = (),
+    renamed_map: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """Keep unchanged analyzed evidence, retire removed/changed source claims, and relink renames."""
+    out = copy.deepcopy(reconciled)
+    stale = {str(x).strip() for x in list(removed_locators) + list(changed_locators) if str(x).strip()}
+    renames = {str(k).strip(): str(v).strip() for k, v in (renamed_map or {}).items() if str(k).strip() and str(v).strip()}
+
+    dropped_assessments: set[str] = set()
+    kept_assessments: list[dict[str, Any]] = []
+    for assess in out.get("assessments") or ():
+        if not isinstance(assess, dict):
+            continue
+        locs = set()
+        if isinstance(assess.get("source_locator"), str) and assess["source_locator"].strip():
+            locs.add(assess["source_locator"].strip())
+        for s in assess.get("statement_sources") or ():
+            if isinstance(s, str) and s.strip():
+                locs.add(s.strip())
+        if locs & stale:
+            aid = str(assess.get("canonical_assessment_id") or "").strip()
+            if aid:
+                dropped_assessments.add(aid)
+            continue
+        if renames:
+            _replace_locators_in_obj(assess, renames)
+        kept_assessments.append(assess)
+    out["assessments"] = kept_assessments
+
+    for q_key in ("question_bank", "questions"):
+        if not isinstance(out.get(q_key), list):
+            continue
+        kept_qs: list[dict[str, Any]] = []
+        for q in out[q_key]:
+            if not isinstance(q, dict):
+                continue
+            qloc = str(q.get("source_locator") or "").strip()
+            qaid = str(q.get("canonical_assessment_id") or "").strip()
+            if (qloc and qloc in stale) or (qaid and qaid in dropped_assessments):
+                continue
+            if renames:
+                _replace_locators_in_obj(q, renames)
+            kept_qs.append(q)
+        out[q_key] = kept_qs
+
+    if isinstance(out.get("unreadable_sources"), list):
+        kept_unreadable: list[str] = []
+        for item in out["unreadable_sources"]:
+            s = str(item).strip()
+            if not s or s in stale:
+                continue
+            kept_unreadable.append(renames.get(s, s))
+        out["unreadable_sources"] = kept_unreadable
+
+    return out
+
+
+def _republish_relinked_module_outputs(root: Path, *, owner_role: str = "parent") -> list[str]:
+    """Republish existing module-named outputs after a lightweight relink so links stay valid."""
+    state_dir = root / subject_state.STATE_DIR_NAME
+    plan_doc = _read_json(state_dir / "planning" / "study-plan.json")
+    if not isinstance(plan_doc, dict):
+        return []
+    profile = _read_json(state_dir / "student-profile.json") or {}
+    state = _read_json(state_dir / "state.json") or {}
+    mod_name = str(
+        (profile.get("module_name") if isinstance(profile, dict) else None)
+        or (profile.get("subject") if isinstance(profile, dict) else None)
+        or (state.get("subject_name") if isinstance(state, dict) else None)
+        or ""
+    ).strip()
+    if not mod_name:
+        return []
+    try:
+        names = subject_state.module_output_names(mod_name, include_report=True)
+    except ValueError:
+        return []
+    if not (root / names["plan"]).is_file() and not (root / names["mobile"]).is_file():
+        return []
+
+    try:
+        from scripts import checklist as checklist_mod, synthesis as synthesis_mod
+    except ImportError:
+        import checklist as checklist_mod
+        import synthesis as synthesis_mod
+
+    syn_products: dict[str, dict[str, Any]] = {}
+    syn_dir = state_dir / "synthesis"
+    for key, fname in synthesis_mod.SYNTHESIS_FILENAMES.items():
+        loaded = _read_json(syn_dir / fname)
+        if isinstance(loaded, dict):
+            syn_products[key] = loaded
+    pub = checklist_mod.publish_module_outputs(
+        root,
+        module_name=mod_name,
+        study_plan=plan_doc,
+        synthesis_products=syn_products,
+        exam_guidance=profile.get("exam_guidance") if isinstance(profile, dict) else None,
+        owner_role=owner_role,
+        output_language=profile.get("output_language") if isinstance(profile, dict) else None,
+        language_mix_instructions=profile.get("language_mix_instructions") if isinstance(profile, dict) else None,
+    )
+    return list(pub.get("published_files") or ())
+
+
 def apply_update_plan(
     root: str | Path,
     plan: dict[str, Any],
@@ -309,6 +483,10 @@ def apply_update_plan(
 
     result = copy.deepcopy(plan)
     result["relinked_tasks"] = _relink_tasks(canonical, plan.get("relinks") or []) if write else []
+    result["relinked_module_files"] = _relink_module_state(canonical, plan.get("relinks") or []) if write else []
+    result["republished_module_files"] = []
+    if write and result["relinked_module_files"] and plan.get("classification") == "lightweight":
+        result["republished_module_files"] = _republish_relinked_module_outputs(canonical, owner_role=owner_role)
 
     route: dict[str, Any] | None = None
     reopened: list[str] = []
