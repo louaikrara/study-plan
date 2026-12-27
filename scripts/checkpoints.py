@@ -353,9 +353,21 @@ def validate_chunk(
         records = []
     rec_list = records if isinstance(records, list) else []
 
-    # A chunk with zero extracted questions is valid ONLY when every span carries an
-    # explicit non-question disposition (e.g. unreadable, excluded, duplicate, gap).
-    if not rec_list:
+    material_lists: dict[str, list[Any]] = {}
+    for field in ("topics", "exercises", "tps"):
+        raw_val = chunk.get(field)
+        if raw_val is not None:
+            if not isinstance(raw_val, list):
+                errors.append(f"{field} must be a list")
+                material_lists[field] = []
+            else:
+                material_lists[field] = raw_val
+
+    extracted_count = len(rec_list) + sum(len(items) for items in material_lists.values())
+
+    # A chunk with zero extracted items (questions/records/topics/exercises/tps) is valid ONLY
+    # when every span carries an explicit non-question disposition (unreadable, excluded, duplicate, gap).
+    if extracted_count == 0:
         if not dispositions or not all(d in NON_QUESTION_DISPOSITIONS for d in dispositions):
             errors.append(
                 "chunk with zero questions/records requires explicit non-question dispositions "
@@ -374,6 +386,13 @@ def validate_chunk(
             errors.append(
                 f"coverage.question_count ({coverage['question_count']!r}) != len(questions) ({len(rec_list)})"
             )
+        for cov_key, field in (("topic_count", "topics"), ("exercise_count", "exercises"), ("tp_count", "tps")):
+            if cov_key in coverage:
+                actual_len = len(material_lists.get(field, []))
+                if coverage[cov_key] != actual_len:
+                    errors.append(
+                        f"coverage.{cov_key} ({coverage[cov_key]!r}) != len({field}) ({actual_len})"
+                    )
 
     return (len(errors) == 0, errors)
 
@@ -384,6 +403,8 @@ def register_attempt(
     attempt_id: str,
     batch_id: str,
     lineage_id: str | None = None,
+    role: str | None = None,
+    has_exams: bool | None = None,
     assigned_spans: list[dict[str, Any]] | None = None,
     expected_source_versions: dict[str, str] | None = None,
     is_nonempty_reader: bool = True,
@@ -394,6 +415,12 @@ def register_attempt(
     """Register an attempt and initialize its lineage retry budget in checkpoints.json."""
     require_parent_writer(owner_role, "checkpoints.json")
     safe_attempt = _validate_safe_id(attempt_id, "attempt_id")
+    norm_role: str | None = None
+    if role is not None and str(role).strip():
+        try:
+            norm_role = queue_manager._validate_worker_role(str(role), has_exams=has_exams, label=safe_attempt)
+        except queue_manager.QueueStateError as exc:
+            raise ValueError(str(exc)) from exc
     eff_lineage = lineage_id or batch_id
     data = load_ledger(root)
     if eff_lineage not in data["lineage_budgets"]:
@@ -407,6 +434,7 @@ def register_attempt(
         "attempt_id": safe_attempt,
         "batch_id": batch_id,
         "lineage_id": eff_lineage,
+        "role": norm_role,
         "assigned_spans": copy.deepcopy(assigned_spans or []),
         "expected_source_versions": dict(expected_source_versions or {}),
         "is_nonempty_reader": bool(is_nonempty_reader),
@@ -627,6 +655,9 @@ def reconcile_attempt_chunks(
                 "file": p.name,
                 "span_count": len(span_entries),
                 "question_count": len(payload.get("questions") or payload.get("records") or []),
+                "topic_count": len(payload.get("topics") or []),
+                "exercise_count": len(payload.get("exercises") or []),
+                "tp_count": len(payload.get("tps") or []),
                 "accepted_at": now,
                 "source_versions": dict(payload["source_versions"]),
             }
@@ -823,6 +854,7 @@ def _build_replacement_specs(
     *,
     allowed: int,
     desired_parts: int,
+    role: str | None = None,
     split_candidates: list[dict[str, Any]] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Select up to `allowed` limit-compliant replacements and return (replacements, gaps)."""
@@ -837,6 +869,18 @@ def _build_replacement_specs(
     if allowed <= 0:
         return ([], [copy.deepcopy(c) for _, c in indexed])
 
+    def _spec(batch_id: str, spans: list[dict[str, Any]], units: float, file_count: int) -> dict[str, Any]:
+        spec: dict[str, Any] = {
+            "batch_id": batch_id,
+            "lineage_id": lineage_id,
+            "spans": spans,
+            "units": units,
+            "file_count": file_count,
+        }
+        if role:
+            spec["role"] = role
+        return spec
+
     if desired_parts <= 1 or allowed == 1:
         # Pick highest-priority single compliant candidate (never relax unit/file limits).
         chosen_idx: int | None = None
@@ -848,13 +892,7 @@ def _build_replacement_specs(
             chosen = candidates[chosen_idx]
             units = float(chosen.get("units", 0.0))
             files = chosen.get("files") or [chosen.get("source") or chosen.get("locator") or "unknown"]
-            replacements.append({
-                "batch_id": f"{base_batch_id}-r1",
-                "lineage_id": lineage_id,
-                "spans": [copy.deepcopy(chosen)],
-                "units": units,
-                "file_count": len(files),
-            })
+            replacements.append(_spec(f"{base_batch_id}-r1", [copy.deepcopy(chosen)], units, len(files)))
             for orig_idx, cand in indexed:
                 if orig_idx != chosen_idx:
                     gaps.append({**copy.deepcopy(cand), "gap_reason": "retry_budget_limited"})
@@ -863,13 +901,7 @@ def _build_replacement_specs(
         total_u = sum(float(c.get("units", 0.0)) for c in candidates)
         all_files = {c.get("source") or c.get("locator") or "unknown" for c in candidates}
         if candidates and total_u <= queue_manager.MAX_BATCH_UNITS and len(all_files) <= queue_manager.MAX_BATCH_FILES:
-            replacements.append({
-                "batch_id": f"{base_batch_id}-r1",
-                "lineage_id": lineage_id,
-                "spans": copy.deepcopy(candidates),
-                "units": round(total_u, 6),
-                "file_count": len(all_files),
-            })
+            replacements.append(_spec(f"{base_batch_id}-r1", copy.deepcopy(candidates), round(total_u, 6), len(all_files)))
             return (replacements, [])
         return ([], [{**copy.deepcopy(c), "gap_reason": "exceeds_batch_limit"} for _, c in indexed])
 
@@ -879,13 +911,7 @@ def _build_replacement_specs(
         if compliant_selected < allowed and _is_span_compliant(cand):
             compliant_selected += 1
             files = cand.get("files") or [cand.get("source") or cand.get("locator") or "unknown"]
-            replacements.append({
-                "batch_id": f"{base_batch_id}-r{compliant_selected}",
-                "lineage_id": lineage_id,
-                "spans": [copy.deepcopy(cand)],
-                "units": float(cand.get("units", 0.0)),
-                "file_count": len(files),
-            })
+            replacements.append(_spec(f"{base_batch_id}-r{compliant_selected}", [copy.deepcopy(cand)], float(cand.get("units", 0.0)), len(files)))
         else:
             reason = "exceeds_batch_limit" if not _is_span_compliant(cand) else "retry_budget_limited"
             gaps.append({**copy.deepcopy(cand), "gap_reason": reason})
@@ -1071,6 +1097,7 @@ def handle_timeout_or_stall(
         uncovered,
         allowed=resv["allowed"],
         desired_parts=desired_parts,
+        role=att.get("role"),
         split_candidates=effective_candidates,
     )
 
@@ -1460,8 +1487,8 @@ def recover_on_resume(
             continue
 
         if status_now == "timed_out_unconfirmed":
-            if aid not in host_active_ids and aid not in host_completed_ids:
-                # Host now confirms termination (no longer active).
+            if host is not None and hasattr(host, "snapshot") and aid not in host_active_ids and aid not in host_completed_ids:
+                # Host snapshot now confirms termination (no longer active).
                 att["status"] = "cancelled" if att.get("user_abandoned") else "timed_out"
                 if att.get("outcome") is None:
                     att["outcome"] = "timed_out"

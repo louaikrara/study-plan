@@ -415,13 +415,13 @@ class DispatchQueueHostTests(unittest.TestCase):
 
     def test_c03_caps_two_one_zero_and_mixed_roles(self) -> None:
         items = [
+            {"id": "c1", "assessment_id": "C1", "locator": "course/ch1.pdf", "pages": 6, "content_class": "text", "worker_role": "course_reader"},
+            {"id": "t1", "assessment_id": "T1", "locator": "td/td1.pdf", "pages": 6, "content_class": "text", "worker_role": "td_tp_reader"},
             {"id": "r1", "assessment_id": "R1", "locator": "exams/r1.pdf", "pages": 6, "content_class": "text", "worker_role": "exam_reader"},
-            {"id": "s1", "assessment_id": "S1", "locator": "td/td1.pdf", "pages": 6, "content_class": "text", "worker_role": "solution_specialist"},
             {"id": "r2", "assessment_id": "R2", "locator": "exams/r2.pdf", "pages": 6, "content_class": "text", "worker_role": "exam_reader"},
-            {"id": "r3", "assessment_id": "R3", "locator": "exams/r3.pdf", "pages": 6, "content_class": "text", "worker_role": "exam_reader"},
         ]
 
-        # Cap 2 (host limit) across readers, solution specialists, and a retry.
+        # Cap 2 (host limit) across course reader, TD/TP reader, exam readers, and a retry.
         with tempfile.TemporaryDirectory() as tmp:
             host = _make_host(concurrency_cap=2)
             queue = qm.DispatchQueue(Path(tmp), batches=qm.plan_batches(items), student_limit=5, host_capacity=2)
@@ -429,7 +429,7 @@ class DispatchQueueHostTests(unittest.TestCase):
             spawn_fn = _spawn_on_host(host)
             launched = queue.dispatch_available(spawn_fn=spawn_fn, now=host.clock.now)
             self.assertEqual(len(launched), 2)
-            self.assertEqual({c["role"] for c in launched}, {"exam_reader", "solution_specialist"})
+            self.assertEqual({c["role"] for c in launched}, {"course_reader", "td_tp_reader"})
 
             # Fail first attempt -> retry shares the exact same global 2-slot cap.
             first_attempt = launched[0]["attempt_id"]

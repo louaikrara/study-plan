@@ -9,7 +9,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from scripts import curriculum, intake, inventory
+from scripts import curriculum, intake, inventory, queue_manager
 from tests.sim_host import FakeClock, SimulatedHost
 
 FIXTURE_DIR = Path(__file__).resolve().parent / "fixtures" / "no-exam-curriculum"
@@ -533,24 +533,27 @@ class TestValidateNoExamInvariants(unittest.TestCase):
             ],
         }
 
-    def test_valid_no_exam_run_passes_even_with_solution_specialist_and_negations(self) -> None:
+    def test_valid_no_exam_run_allows_material_readers_and_rejects_solution_specialist(self) -> None:
         state = {
             "dispatches": [
-                {"attempt_id": "att-sol-1", "role": "solution_specialist"},
+                {"attempt_id": "att-course-1", "role": "course_reader"},
+                {"attempt_id": "att-tdtp-1", "role": "td_tp_reader"},
                 {"attempt_id": "att-plan-1", "role": "planner"},
                 {"attempt_id": "att-rev-1", "role": "reviewer"},
             ]
         }
         queue_state = {
             "batches": [
-                {"batch_id": "B01", "role": "solution_specialist", "retries": 0},
+                {"batch_id": "B01", "role": "course_reader", "retries": 0},
+                {"batch_id": "B02", "role": "td_tp_reader", "retries": 0},
             ],
-            "effective_cap": 1,
-            "peak_concurrency": 1,
+            "effective_cap": 2,
+            "peak_concurrency": 2,
             "retry_limit": 0,
         }
         timers = [
-            {"timer_id": "tm-sol-1", "role": "solution_specialist", "idle_s": 180, "hard_s": 480},
+            {"timer_id": "tm-course-1", "role": "course_reader", "idle_s": 180, "hard_s": 480},
+            {"timer_id": "tm-tdtp-1", "role": "td_tp_reader", "idle_s": 180, "hard_s": 480},
         ]
         plan_text = (
             "No past exams were supplied for this subject.\n"
@@ -563,6 +566,17 @@ class TestValidateNoExamInvariants(unittest.TestCase):
         )
         self.assertTrue(res["ok"], f"Unexpected violations: {res['violations']}")
         self.assertEqual(res["violations"], [])
+
+        # Retired solution_specialist role must be rejected in state, queue, and timers.
+        bad = curriculum.validate_no_exam_invariants(
+            {"dispatches": [{"attempt_id": "att-sol-1", "role": "solution_specialist"}]},
+            {"batches": [{"batch_id": "B01", "role": "solution_specialist"}]},
+            [{"timer_id": "tm-sol-1", "role": "solution_specialist"}],
+            self._clean_synthesis(),
+            plan_text,
+        )
+        self.assertFalse(bad["ok"])
+        self.assertEqual(sum(1 for v in bad["violations"] if v["code"] == "retired_worker_role"), 3)
 
     def test_rejects_exam_dispatches_timers_and_absent_reader_refs(self) -> None:
         res_dispatch = curriculum.validate_no_exam_invariants(
@@ -580,7 +594,7 @@ class TestValidateNoExamInvariants(unittest.TestCase):
 
         res_dep = curriculum.validate_no_exam_invariants(
             {},
-            {"batches": [{"batch_id": "b-sol", "role": "solution_specialist", "depends_on_role": "exam_reader"}]},
+            {"batches": [{"batch_id": "b-td", "role": "td_tp_reader", "depends_on_role": "exam_reader"}]},
             [],
             self._clean_synthesis(),
             "",
@@ -783,8 +797,8 @@ class TestNoExamHostAndCLI(unittest.TestCase):
             self.assertTrue(check["ok"], f"Violations: {check['violations']}")
             self.assertEqual(snap["dispatch_count"], 2)
 
-    def test_course_only_maximum_solutions_respects_cap_and_zero_retries_b10(self) -> None:
-        # Scenario B10: Maximum solutions for TD/TP without exams, worker limit 1, zero retries
+    def test_no_exam_material_workers_respect_cap_and_skip_exam_readers(self) -> None:
+        # No-exam material readers run through queue_manager with worker limit 1 and zero exam dispatches
         with tempfile.TemporaryDirectory() as tmp:
             root = self._copy_fixture(Path(tmp))
             cmap = curriculum.build_course_map(
@@ -795,76 +809,82 @@ class TestNoExamHostAndCLI(unittest.TestCase):
                 exclusions=[],
                 announcements=[],
             )
-            plan = curriculum.plan_td_tp_solution_batches(
-                cmap,
-                solution_depth="maximum",
-                student_limit=1,
-                host_capacity=3,
-                retry_limit=0,
-            )
-            self.assertEqual(plan["effective_cap"], 1)
-            self.assertEqual(plan["retry_limit"], 0)
-            self.assertEqual(plan["exam_reader_dispatches"], 0)
-            self.assertEqual(plan["exam_reader_timers"], 0)
-            self.assertGreaterEqual(len(plan["batches"]), 5)  # 4 TD exercises + 1 TP deliverable
+            items = [
+                {"id": "c1", "locator": "lecture-01-matrix-multiplication.md", "pages": 2, "content_class": "text", "role": "course"},
+                {"id": "td1", "locator": "td-01-matrix-multiplication.md", "pages": 2, "content_class": "text", "role": "td"},
+                {"id": "tp1", "locator": "tp-01-matrix-multiplication.md", "pages": 2, "content_class": "text", "role": "tp"},
+                {"id": "ignored_ex", "locator": "exam-ignored.pdf", "pages": 2, "content_class": "text", "role": "exam"},
+            ]
+            batches = queue_manager.plan_batches(items, has_exams=False)
+            self.assertEqual(sorted(b["role"] for b in batches), ["course_reader", "td_tp_reader", "td_tp_reader"])
+            queue = queue_manager.DispatchQueue(root, batches=batches, student_limit=1, host_capacity=3, has_exams=False)
+            self.assertEqual(queue.effective_cap, 1)
 
             clock = FakeClock()
             caps = self._capabilities(concurrency_cap=3)
             host = SimulatedHost(caps, clock=clock)
             timers: list[dict[str, object]] = []
-            queue_history: list[dict[str, object]] = []
             gaps: list[dict[str, str]] = []
 
-            for idx, batch in enumerate(plan["batches"]):
-                self.assertEqual(batch["role"], "solution_specialist")
-                self.assertEqual(batch["retry_budget"], 0)
-                self.assertEqual(batch["references_roles"], [])
-                self.assertIsNone(batch["depends_on_role"])
-                # Strictly respect effective_cap == 1
-                self.assertLessEqual(host.active_count, 0)
-                att_id = f"att-{batch['batch_id']}"
-                host.spawn(
-                    att_id,
-                    role=batch["role"],
+            dispatched = queue.dispatch_available(
+                spawn_fn=lambda c: host.spawn(
+                    c["attempt_id"],
+                    role=c["role"],
                     provider="alpha",
                     model_id="alpha-deep",
                     effort="high",
-                    batch_id=batch["batch_id"],
-                    idempotency_key=f"idem-{batch['batch_id']}",
-                )
-                timers.append({"timer_id": f"tm-{batch['batch_id']}", "role": "solution_specialist"})
-                if idx == 1:
-                    host.fail(att_id, reason="simulated derivation failure", delay=2.0)
-                    clock.advance(2.0)
-                    events = host.poll_events()
-                    self.assertIn("failed", [ev.event_type for ev in events])
-                    # Retry limit is 0: record gap, do NOT retry!
-                    gaps.append({"batch_id": batch["batch_id"], "reason": "retry_limit_exhausted"})
-                    queue_history.append({**batch, "status": "exhausted", "retries": 0})
-                else:
-                    host.complete(att_id, result={"solution": "verified"}, delay=2.0)
-                    clock.advance(2.0)
-                    host.poll_events()
-                    queue_history.append({**batch, "status": "accepted", "retries": 0})
+                    batch_id=c["batch_id"],
+                    idempotency_key=c["idempotency_key"],
+                ),
+                now=clock.now,
+            )
+            self.assertEqual(len(dispatched), 1)
+            timers.append({"timer_id": f"tm-{dispatched[0]['batch_id']}", "role": dispatched[0]["role"]})
+            clock.advance(2.0)
+            host.fail(dispatched[0]["attempt_id"], reason="simulated read failure", delay=0.0)
+            for ev in host.poll_events():
+                if ev.event_type == "failed":
+                    queue.on_terminal_event(ev, now=clock.now)
+                    gaps.append({"batch_id": dispatched[0]["batch_id"], "reason": "retry_limit_exhausted"})
+
+            second = queue.dispatch_available(
+                spawn_fn=lambda c: host.spawn(
+                    c["attempt_id"],
+                    role=c["role"],
+                    provider="alpha",
+                    model_id="alpha-deep",
+                    effort="high",
+                    batch_id=c["batch_id"],
+                    idempotency_key=c["idempotency_key"],
+                ),
+                now=clock.now,
+            )
+            self.assertEqual(len(second), 1)
+            timers.append({"timer_id": f"tm-{second[0]['batch_id']}", "role": second[0]["role"]})
+            clock.advance(2.0)
+            host.complete(second[0]["attempt_id"], result={"ok": True}, delay=0.0)
+            for ev in host.poll_events():
+                if ev.event_type == "completed":
+                    queue.on_terminal_event(ev, now=clock.now)
 
             snap = host.snapshot()
             self.assertEqual(snap["peak_concurrency"], 1)
             self.assertEqual(len(gaps), 1)
-            self.assertEqual(snap["dispatch_count"], len(plan["batches"]))
-            self.assertTrue(all(d["role"] == "solution_specialist" for d in snap["dispatches"]))
+            self.assertTrue({d["role"] for d in snap["dispatches"]}.issubset({"course_reader", "td_tp_reader"}))
+            self.assertEqual(queue.report()["exam_worker_dispatches"], 0)
 
-            synth = curriculum.derive_curriculum_priorities(cmap, "course_td_tp", {"solution_depth": "maximum"})
+            synth = curriculum.derive_curriculum_priorities(cmap, "course_td_tp", {})
             check = curriculum.validate_no_exam_invariants(
                 {"dispatches": snap["dispatches"]},
                 {
-                    "batches": queue_history,
-                    "effective_cap": plan["effective_cap"],
+                    "batches": list(queue.batches.values()),
+                    "effective_cap": queue.effective_cap,
                     "peak_concurrency": snap["peak_concurrency"],
-                    "retry_limit": plan["retry_limit"],
+                    "retry_limit": 0,
                 },
                 timers,
                 synth,
-                "Course-only Maximum solution run completed with 1 gap and no exam readers.",
+                "No-exam material run completed with 1 gap and zero exam readers.",
             )
             self.assertTrue(check["ok"], f"Violations: {check['violations']}")
 
@@ -916,15 +936,24 @@ class TestNoExamHostAndCLI(unittest.TestCase):
             self.assertEqual(pri_doc["historical_measures"]["exam_frequency"], "unavailable")
             self.assertTrue((root / ".exam-prep" / "curriculum-priorities.json").is_file())
 
-            # Solution batches (B10 CLI)
-            p_sol = subprocess.run(
+            # Reconcile CLI subcommand writes course-map.json from material chunks
+            chunks_file = root / "chunks.json"
+            chunks_file.write_text(
+                json.dumps([
+                    {
+                        "chunk_id": "c1",
+                        "attempt_id": "a1",
+                        "topics": [{"topic_id": "TOP01", "title": "Matrices", "locator": "lecture-01-matrix-multiplication.md", "span": {"kind": "section", "start": 1, "end": 5}}],
+                    }
+                ]),
+                encoding="utf-8",
+            )
+            p_rec = subprocess.run(
                 [
-                    sys.executable, str(script), "solution-batches",
+                    sys.executable, str(script), "reconcile",
                     "--root", str(root),
-                    "--depth", "maximum",
-                    "--worker-limit", "1",
-                    "--host-cap", "2",
-                    "--retry-limit", "0",
+                    "--chunks", str(chunks_file),
+                    "--no-write",
                     "--json",
                 ],
                 cwd=root,
@@ -933,11 +962,9 @@ class TestNoExamHostAndCLI(unittest.TestCase):
                 encoding="utf-8",
                 check=True,
             )
-            sol_doc = json.loads(p_sol.stdout)
-            self.assertTrue(sol_doc["ok"])
-            self.assertEqual(sol_doc["effective_cap"], 1)
-            self.assertEqual(sol_doc["retry_limit"], 0)
-            self.assertEqual(sol_doc["exam_reader_dispatches"], 0)
+            rec_doc = json.loads(p_rec.stdout)
+            self.assertTrue(rec_doc["ok"])
+            self.assertEqual([t["topic_id"] for t in rec_doc["topics"]], ["TOP01"])
 
             # Validate CLI passes on generated priorities
             p_val = subprocess.run(
