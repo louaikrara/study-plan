@@ -11,6 +11,7 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from tests.publication_fixture import review_for_publication
 from scripts import checklist, intake, inventory, markdown_lint, progress, review_flow, subject_state, synthesis, updates
 from tests.sim_host import FakeClock, SimulatedHost
 
@@ -191,6 +192,7 @@ class TestModuleProgressNotesAndUndo(unittest.TestCase):
                 {"schema_version": "1.2.0", "module_name": "POO", "subject": "POO", "strategy": "80/20"},
             )
             plan = synthesis.build_study_plan(syn, strategy="80/20", course_map=cm, root=root, write=True)
+            review_for_publication(root)
             pub = checklist.publish_module_outputs(
                 root, module_name="POO", study_plan=plan, synthesis_products=syn, revision=1
             )
@@ -264,6 +266,28 @@ class TestModuleProgressNotesAndUndo(unittest.TestCase):
 
 
 class TestLegacyMigrationToModuleOutputs(unittest.TestCase):
+    def test_unrelated_legacy_id_cannot_complete_new_reading(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            base = subject_state.ensure_state_dir(root)
+            subject_state.atomic_write_json(base / "tasks.json", {"tasks": [
+                {"id": "T01", "title": "Compile the lab", "checked": True, "notes": ["old lab"]},
+                {"id": "T09", "title": "Read Polymorphism", "checked": True},
+            ]})
+            course = _make_course_map("intro.pdf", "td.pdf", "poly.pdf")
+            products = synthesis.synthesize_evidence({"question_bank": [], "assessments": []}, course_map=course)
+            plan = synthesis.build_study_plan(products, course_map=course, root=root, write=True)
+            tasks = plan["tasks"] + plan["optional_tasks"]
+            self.assertNotIn("T01", [t["id"] for t in tasks])
+            self.assertEqual(next(t["id"] for t in tasks if t["title"] == "Read Polymorphism"), "T09")
+            review_for_publication(root)
+            checklist.publish_module_outputs(root, module_name="POO", study_plan=plan, synthesis_products=products)
+            for name in ("POO plan.md", "POO plan mobile.txt"):
+                text = (root / name).read_text()
+                self.assertNotIn("old lab", text)
+                self.assertIn("[x] T09", text)
+            self.assertIn("old lab", (base / "student-notes.md").read_text())
+
     def test_imports_progress_and_notes_before_retiring_owned_legacy_outputs_and_protects_unowned(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -327,6 +351,7 @@ class TestLegacyMigrationToModuleOutputs(unittest.TestCase):
             syn = synthesis.synthesize_evidence(reconciled, course_map=cm, write=False)
             plan = synthesis.build_study_plan(syn, strategy="80/20", course_map=cm, root=root, write=True)
 
+            review_for_publication(root)
             pub1 = checklist.publish_module_outputs(
                 root, module_name="POO", study_plan=plan, synthesis_products=syn
             )
@@ -360,6 +385,7 @@ class TestLegacyMigrationToModuleOutputs(unittest.TestCase):
             # state.json output_revision updated, and next publish increments revision monotonically
             state_doc = json.loads((state_dir / "state.json").read_text(encoding="utf-8"))
             self.assertEqual(state_doc["output_revision"], 1)
+            review_for_publication(root)
             pub2 = checklist.publish_module_outputs(
                 root, module_name="POO", study_plan=plan, synthesis_products=syn
             )
@@ -433,11 +459,14 @@ class TestIncrementalRefreshAndLinkRepair(unittest.TestCase):
             }
             syn = synthesis.synthesize_evidence(reconciled, course_map=cm, root=root, write=True)
             plan = synthesis.build_study_plan(syn, strategy="80/20", course_map=cm, root=root, write=True)
+            review_for_publication(root)
             pub = checklist.publish_module_outputs(
                 root, module_name="POO", study_plan=plan, synthesis_products=syn, completed_ids=["T01"]
             )
             self.assertTrue(pub["ok"])
 
+            subject_state.atomic_write_json(state_dir / "student-profile.json", {"strategy": "80/20"})
+            self.assertTrue(checklist.verify_module_outputs(root)["ok"])
             # Add a desktop note on T01 before renaming sources
             plan_md_path = root / "POO plan.md"
             md_with_note = plan_md_path.read_text(encoding="utf-8").replace(
@@ -447,19 +476,45 @@ class TestIncrementalRefreshAndLinkRepair(unittest.TestCase):
             )
             plan_md_path.write_text(md_with_note, encoding="utf-8")
 
+            prior = {name: (root / name).read_bytes() for name in (
+                ".exam-prep/inventory.json", ".exam-prep/course-map.json", ".exam-prep/student-profile.json",
+                ".exam-prep/planning/study-plan.json", ".exam-prep/synthesis/question-bank.json",
+                ".exam-prep/progress.json", "POO plan.md", "POO plan mobile.txt", "POO exam patterns.md",
+            )}
             # Rename both a course PDF and an exam PDF (content identical)
             new_course_rel = "Courses/Course 03 [Renamed].pdf"
             new_exam_rel = "Exams/2023 Final [Renamed].pdf"
             (root / course_rel).rename(root / new_course_rel)
             (root / exam_rel).rename(root / new_exam_rel)
 
+            check_path = state_dir / "planning/final-check.json"
+            check_record = check_path.read_bytes()
+            check_path.unlink()
+            with self.assertRaises(ValueError):
+                updates.rescan_and_plan(root)
+            self.assertEqual((state_dir / "inventory.json").read_bytes(), prior[".exam-prep/inventory.json"])
+            check_path.write_bytes(check_record)
             second_inv = inventory.scan_inventory(root, write=True)
             upd_plan = updates.build_update_plan(first_inv, second_inv)
             self.assertEqual(upd_plan["classification"], "lightweight")
             self.assertEqual(upd_plan["sources_to_extract"], [])
             self.assertEqual(upd_plan["required_roles"], [])
 
+            gate = state_dir / "planning/final-check.json"
+            check = gate.read_bytes()
+            gate.unlink()
+            with self.assertRaises(ValueError):
+                updates.apply_update_plan(root, upd_plan)
+            for name, body in prior.items():
+                if name != ".exam-prep/inventory.json":
+                    self.assertEqual((root / name).read_bytes(), body, name)
+            gate.write_bytes(check)
             applied = updates.apply_update_plan(root, upd_plan)
+            self.assertTrue(any(
+                all((folder / name).is_file() and (folder / name).read_bytes() == body
+                    for name, body in prior.items())
+                for folder in (state_dir / "history").iterdir()
+            ))
             self.assertEqual(applied["status"], "lightweight_refresh_applied")
             self.assertTrue(applied.get("relinked_module_files"))
 
@@ -484,6 +539,14 @@ class TestIncrementalRefreshAndLinkRepair(unittest.TestCase):
             self.assertTrue(markdown_lint.lint_markdown(plan_md, doc_name="POO plan.md", root=root)["ok"])
             self.assertTrue(markdown_lint.lint_markdown(report_md, doc_name="POO exam patterns.md", root=root)["ok"])
             self.assertTrue(checklist.validate_module_parity(plan_md, mobile_txt)["ok"])
+
+            history = state_dir / "history"
+            existing = set(history.iterdir())
+            (root / new_course_rel).rename(root / course_rel)
+            self.assertEqual(updates.rescan_and_plan(root)["status"], "lightweight_refresh_applied")
+            snapshot, = set(history.iterdir()) - existing
+            self.assertEqual((snapshot / "POO plan.md").read_text(), plan_md)
+            self.assertEqual(json.loads((snapshot / ".exam-prep/course-map.json").read_text()), relinked_cm)
 
     def test_refresh_affected_evidence_reuses_unchanged_and_retires_removed_or_changed(self) -> None:
         reconciled = {
@@ -630,6 +693,7 @@ class TestEndToEndIssue25Workflows(unittest.TestCase):
                 write=True,
             )
             plan1 = synthesis.build_study_plan(syn1, strategy="80/20", course_map=cm, root=root, write=True)
+            review_for_publication(root)
             pub1 = checklist.publish_module_outputs(
                 root, module_name="POO", study_plan=plan1, synthesis_products=syn1
             )
@@ -698,6 +762,7 @@ class TestEndToEndIssue25Workflows(unittest.TestCase):
             plan2 = synthesis.build_study_plan(
                 syn2, strategy="80/20", course_map=cm, previous_plan=plan1, root=root, write=True
             )
+            review_for_publication(root)
             pub2 = checklist.publish_module_outputs(
                 root, module_name="POO", study_plan=plan2, synthesis_products=syn2
             )
@@ -805,6 +870,7 @@ class TestEndToEndIssue25Workflows(unittest.TestCase):
             }
             syn1 = synthesis.synthesize_evidence(reconciled1, course_map=cm, root=root, write=True)
             plan1 = synthesis.build_study_plan(syn1, strategy="80/20", course_map=cm, root=root, write=True)
+            review_for_publication(root)
             checklist.publish_module_outputs(
                 root, module_name="POO", study_plan=plan1, synthesis_products=syn1, completed_ids=["T01"]
             )
@@ -869,6 +935,7 @@ class TestEndToEndIssue25Workflows(unittest.TestCase):
             revision = intake.get_gate_status(root)["gate_revision"]
             intake.approve_gate(root, "adjudicated_plan", revision=revision)
             intake.approve_gate(root, "checklists", revision=revision)
+            review_for_publication(root)
             pub2 = checklist.publish_module_outputs(
                 root, module_name="POO", study_plan=plan2, synthesis_products=syn2
             )
@@ -889,6 +956,7 @@ class TestEndToEndIssue25Workflows(unittest.TestCase):
             plan3 = synthesis.build_study_plan(
                 syn3, strategy="80/20", course_map=cm, previous_plan=plan2, root=root, write=True
             )
+            review_for_publication(root)
             pub3 = checklist.publish_module_outputs(
                 root, module_name="POO", study_plan=plan3, synthesis_products=syn3
             )
@@ -927,6 +995,7 @@ class TestEndToEndIssue25Workflows(unittest.TestCase):
             reconciled = {"assessments": [], "question_bank": [], "exclusions": [], "unreadable_sources": []}
             syn = synthesis.synthesize_evidence(reconciled, course_map=cm, root=root, write=True)
             plan1 = synthesis.build_study_plan(syn, strategy="80/20", course_map=cm, root=root, write=True)
+            review_for_publication(root)
             checklist.publish_module_outputs(
                 root, module_name="POO", study_plan=plan1, synthesis_products=syn, completed_ids=["T01"]
             )
@@ -955,6 +1024,7 @@ class TestEndToEndIssue25Workflows(unittest.TestCase):
             revision = intake.get_gate_status(root)["gate_revision"]
             intake.approve_gate(root, "adjudicated_plan", revision=revision)
             intake.approve_gate(root, "checklists", revision=revision)
+            review_for_publication(root)
             pub2 = checklist.publish_module_outputs(
                 root, module_name="POO", study_plan=plan2, synthesis_products=syn, exam_guidance=new_guidance
             )

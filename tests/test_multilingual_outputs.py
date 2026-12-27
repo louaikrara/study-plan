@@ -9,6 +9,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from tests.publication_fixture import review_for_publication
 from scripts import checklist, markdown_lint, progress, synthesis
 
 
@@ -205,7 +206,8 @@ def _build_multilingual_fixture(
 
     if not with_exams:
         reconciled = {"assessments": [], "question_bank": [], "exclusions": [], "unreadable_sources": []}
-        products = synthesis.synthesize_evidence(reconciled, course_map=course_map, write=False)
+        products = synthesis.synthesize_evidence(
+            reconciled, course_map=course_map, regime={"regime": "course_td_tp", "is_no_exam": True})
         return course_map, products, profile
 
     if unusable_only:
@@ -480,6 +482,7 @@ class TestMultilingualModulePublication(unittest.TestCase):
                         profile=profile,
                     )
                     done_id = plan_data["tasks"][0]["id"]
+                    review_for_publication(root)
                     res = checklist.publish_module_outputs(
                         root,
                         module_name="POO",
@@ -594,6 +597,7 @@ class TestMultilingualModulePublication(unittest.TestCase):
                 with_exams=False,
             )
             plan_data = synthesis.build_study_plan(products, strategy="80/20", course_map=course_map, profile=profile)
+            review_for_publication(root)
             res = checklist.publish_module_outputs(
                 root,
                 module_name="البرمجة",
@@ -606,6 +610,16 @@ class TestMultilingualModulePublication(unittest.TestCase):
             ar_mob = (root / "البرمجة plan mobile.txt").read_text(encoding="utf-8")
             self.assertIn("لا توجد امتحانات سابقة متاحة", ar_plan)
             self.assertIn("التكرار غير متاح", ar_mob)
+            self.assertIn("no_past_exams", {gap["kind"] for gap in plan_data["gaps"]})
+            for language in ("arabic", "french", "custom"):
+                outputs, _ = checklist.render_module_outputs(
+                    root=root, module_name="POO", study_plan=plan_data, synthesis_products=products,
+                    output_language=language, language_mix_instructions="Arabic prose with French technical terms"
+                    if language == "custom" else None)
+                for body in outputs.values():
+                    self.assertNotIn("No past exams available", body)
+                    self.assertNotIn("No matching TD/TP", body)
+                    self.assertNotIn("No course reading", body)
             self.assertTrue(checklist.validate_module_parity(ar_plan, ar_mob)["ok"])
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -617,6 +631,7 @@ class TestMultilingualModulePublication(unittest.TestCase):
                 unusable_only=True,
             )
             plan_data = synthesis.build_study_plan(products, strategy="80/20", course_map=course_map, profile=profile)
+            review_for_publication(root)
             res = checklist.publish_module_outputs(
                 root,
                 module_name="POO",
@@ -629,6 +644,8 @@ class TestMultilingualModulePublication(unittest.TestCase):
             fr_rep = (root / "POO exam patterns.md").read_text(encoding="utf-8")
             for body in (fr_plan, fr_mob, fr_rep):
                 self.assertIn("illisible", body.lower())
+                self.assertNotIn("Indeterminate or unreadable", body)
+                self.assertNotIn("Past papers exist", body)
                 self.assertNotIn("0/0", body)
 
         # CLI reads output_language & language_mix_instructions from student-profile.json
@@ -651,6 +668,7 @@ class TestMultilingualModulePublication(unittest.TestCase):
             for key, fname in synthesis.SYNTHESIS_FILENAMES.items():
                 (state_dir / "synthesis" / fname).write_text(json.dumps(products[key], ensure_ascii=False), encoding="utf-8")
 
+            review_for_publication(root)
             proc = subprocess.run(
                 [sys.executable, "scripts/checklist.py", "publish-module", "--root", str(root)],
                 cwd=Path(__file__).resolve().parent.parent,
@@ -687,6 +705,7 @@ class TestMultilingualModulePublication(unittest.TestCase):
             self.assertGreaterEqual(len(plan_data["tasks"]), 2)
             t1, t2 = plan_data["tasks"][0]["id"], plan_data["tasks"][1]["id"]
 
+            review_for_publication(root)
             checklist.publish_module_outputs(
                 root,
                 module_name="POO",
@@ -718,6 +737,7 @@ class TestMultilingualModulePublication(unittest.TestCase):
             self.assertEqual(parsed_txt["checked"], [t2])
 
             # Republish in French -> BOTH checked tasks from Arabic Markdown & mobile survive intact!
+            review_for_publication(root)
             res_fr = checklist.publish_module_outputs(
                 root,
                 module_name="POO",

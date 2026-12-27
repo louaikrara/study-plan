@@ -10,12 +10,13 @@ from pathlib import Path
 from typing import Any
 
 try:
-    from scripts import checkpoints, curriculum, evidence, markdown_lint, subject_state
+    from scripts import checkpoints, curriculum, evidence, markdown_lint, progress, subject_state
 except ImportError:
     import checkpoints
     import curriculum
     import evidence
     import markdown_lint
+    import progress
     import subject_state
 
 SYNTHESIS_SCHEMA_VERSION = "1.2.0"
@@ -1270,6 +1271,12 @@ def build_frequency_matrix(
     }
 
 
+def _exercise_part(item: dict) -> str:
+    part = str(item.get("subpart") or "").strip()
+    inline = re.search(r"\(([^()]+)\)\s*$", str(item.get("exercise") or ""))
+    return part or (inline.group(1).strip() if inline else "")
+
+
 def build_td_tp_mapping(
     question_bank: list[dict[str, Any]],
     families: list[dict[str, Any]],
@@ -1293,7 +1300,7 @@ def build_td_tp_mapping(
 
     bridges: list[dict[str, Any]] = []
     covered_families: set[str] = set()
-    seen_bridge_keys: set[tuple[str, str, str]] = set()
+    seen_bridge_keys: set[tuple[str, str, str, str]] = set()
     seq = 1
 
     # 1. Explicit validated bridges (preferred when supplied by synthesis/main agent)
@@ -1326,7 +1333,7 @@ def build_td_tp_mapping(
             evidence=str(eb.get("evidence") or ""),
             confidence=str(eb.get("confidence") or "medium"),
         )
-        key = (fid, src_kind, src_ref)
+        key = (fid, src_kind, src_ref, _exercise_part(eb))
         seen_bridge_keys.add(key)
         covered_families.add(fid)
         bridges.append({
@@ -1335,6 +1342,9 @@ def build_td_tp_mapping(
             "target_question_ids": target_qids,
             "source_kind": src_kind,
             "source_ref": src_ref,
+            "exam_format": eb.get("exam_format") or eb.get("question_format") or eb.get("format"),
+            "subpart": eb.get("subpart"),
+            "exercise": eb.get("exercise"),
             "source_id": eb.get("source_id"),
             "locator": eb.get("locator"),
             "span": eb.get("span"),
@@ -1362,7 +1372,7 @@ def build_td_tp_mapping(
                     continue
                 src_kind = "tp" if lnk.get("tp_id") else ("worked_example" if lnk.get("example_id") else "td")
                 src_ref = str(lnk.get("td_id") or lnk.get("tp_id") or lnk.get("example_id") or lnk.get("locator") or "").strip()
-                key = (fid, src_kind, src_ref)
+                key = (fid, src_kind, src_ref, _exercise_part(lnk))
                 if key in seen_bridge_keys:
                     continue
                 detected = _detect_item_changes(lnk, q)
@@ -1384,6 +1394,9 @@ def build_td_tp_mapping(
                     "target_question_ids": [str(q.get("canonical_id") or "")],
                     "source_kind": src_kind,
                     "source_ref": src_ref,
+                    "exam_format": lnk.get("exam_format") or lnk.get("question_format") or lnk.get("format"),
+                    "subpart": lnk.get("subpart"),
+                    "exercise": lnk.get("exercise"),
                     "source_id": lnk.get("source_id"),
                     "locator": lnk.get("locator"),
                     "span": lnk.get("span"),
@@ -1419,7 +1432,7 @@ def build_td_tp_mapping(
                         if not isinstance(lnk, dict):
                             continue
                         src_ref = str(lnk.get(id_key) or lnk.get("locator") or "").strip()
-                        key = (fid, kind, src_ref)
+                        key = (fid, kind, src_ref, _exercise_part(lnk))
                         if key in seen_bridge_keys:
                             continue
                         seen_bridge_keys.add(key)
@@ -1430,6 +1443,9 @@ def build_td_tp_mapping(
                             "target_question_ids": [str(q.get("canonical_id") or "") for q in qs_by_family.get(fid, ())],
                             "source_kind": kind,
                             "source_ref": src_ref,
+                            "exam_format": lnk.get("exam_format") or lnk.get("question_format") or lnk.get("format"),
+                            "subpart": lnk.get("subpart"),
+                            "exercise": lnk.get("exercise"),
                             "source_id": lnk.get("source_id"),
                             "locator": lnk.get("locator"),
                             "span": lnk.get("span"),
@@ -1960,6 +1976,7 @@ def _normalize_exam_guidance(
     hints = _split_guidance_tokens(g.get("hints"))
     scope_topics = _split_guidance_tokens(g.get("scope_topics") if g.get("scope_topics") is not None else prof.get("scope_topics"))
 
+    scope_topics = [topic for topic in scope_topics if topic.casefold() not in {"confirmed_syllabus", "unknown", "all"}]
     return {
         "professor_messages": prof_msg,
         "emphasized_topics": sorted(emphasized_topics),
@@ -1968,7 +1985,7 @@ def _normalize_exam_guidance(
         "excluded_families": sorted(excluded_families),
         "exam_format": exam_format,
         "hints": hints,
-        "scope_topics": scope_topics,
+        "scope_topics": sorted(_resolve_topics(scope_topics)),
         "has_guidance": bool(
             prof_msg
             or emphasized_topics
@@ -1976,6 +1993,7 @@ def _normalize_exam_guidance(
             or excluded_topics
             or excluded_families
             or hints
+            or scope_topics
             or (exam_format.casefold() not in {"unknown", ""})
         ),
     }
@@ -2503,6 +2521,7 @@ def synthesize_evidence(
 
     if write and root is not None:
         canonical_root = subject_state.resolve_subject_root(root)
+        subject_state.snapshot_subject(canonical_root)
         synth_dir = subject_state.ensure_state_dir(canonical_root) / "synthesis"
         synth_dir.mkdir(parents=True, exist_ok=True)
         for key, filename in SYNTHESIS_FILENAMES.items():
@@ -3575,7 +3594,7 @@ def task_identity_key(task: dict[str, Any]) -> str:
     if kind == "td_tp":
         src_ref = str(task.get("source_id") or task.get("source_kind") or "td").strip().casefold()
         item = str(task.get("item_id") or task.get("exercise") or "").strip().casefold()
-        sub = str(task.get("subpart") or "").strip().casefold()
+        sub = _exercise_part(task).casefold()
         return f"td_tp:{topic_id}:{src_ref}:{item}:{sub}"
     if kind == "exam_practice":
         qid = str(task.get("question_id") or "").strip()
@@ -3595,6 +3614,71 @@ def _parse_task_num(task_id: Any) -> int:
         return 0
     m = re.fullmatch(r"T(\d+)", task_id.strip())
     return int(m.group(1)) if m else 0
+
+
+_GAP_TRANSLATIONS = {
+    "french": {
+        "no_past_exams": "Aucun ancien sujet disponible. Les priorités suivent le programme.",
+        "indeterminate_exam_evidence": "Les sujets illisibles ou incertains sont exclus du dénominateur ({papers} épreuves, {sources} sources non attribuées).",
+        "missing_exam_denominator": "Aucune épreuve lisible et comparable ne permet de calculer la récurrence.",
+        "missing_reading_evidence": "Référence de lecture introuvable pour {target}.",
+        "missing_td_tp_practice": "Aucun exercice de TD ou TP correspondant à {target}.",
+        "missing_td_tp_bridge": "Aucun lien avec un TD ou TP pour {target}.",
+        "indeterminate_sittings": "Nombre de sujets incertains pour {target} — {count}.",
+        "combined_transfer_check": "Prévoir un exercice combiné pour {target} ou signaler son absence.",
+    },
+    "arabic": {
+        "no_past_exams": "لا تتوفر امتحانات سابقة. تستند الأولويات إلى المنهج.",
+        "indeterminate_exam_evidence": "استُبعدت الأدلة غير المقروءة أو غير المؤكدة من المقام ({papers} امتحانات، {sources} مصادر غير منسوبة).",
+        "missing_exam_denominator": "لا يوجد امتحان مقروء وقابل للمقارنة لحساب التكرار.",
+        "missing_reading_evidence": "لم يُعثر على مرجع للقراءة في موضوع {target}.",
+        "missing_td_tp_practice": "لا يوجد تمرين تطبيقي مناسب لموضوع {target}.",
+        "missing_td_tp_bridge": "لا يوجد رابط بتمرين تطبيقي لموضوع {target}.",
+        "indeterminate_sittings": "عدد الامتحانات غير المؤكدة لموضوع {target} — {count}.",
+        "combined_transfer_check": "أدرج تمرينًا مركبًا لموضوع {target} أو وضّح غيابه.",
+    },
+}
+
+
+def gap_detail(gap: dict, language: str) -> str:
+    template = _GAP_TRANSLATIONS.get(language, {}).get(gap.get("kind"))
+    if template:
+        return template.format(target=gap.get("title") or gap.get("target"), count=gap.get("count", "؟"),
+                               papers=gap.get("papers", "؟"), sources=gap.get("sources", "؟"))
+    return gap.get("original_detail") or gap.get("detail") or gap.get("kind") or "gap"
+
+
+def _matches_exam_format(item: dict, requested: str) -> bool:
+    """Use declared formats and recognizable question actions, leaving general guidance open."""
+    formats = {
+        "mcq": r"\b(?:mcqs?|qcm|multiple[- ]choice)\b",
+        "coding": r"\b(?:code|coding|programming|implement|implementation)\b",
+        "trace": r"\b(?:trace|tracing|dry run)\b",
+        "theory": r"\b(?:theory|theoretical|explain|definition)\b",
+        "proof": r"\b(?:prove|proofs?)\b",
+        "written": r"\bwritten\b",
+        "oral": r"\boral\b",
+        "practical": r"\b(?:practical|lab)\b",
+    }
+    def categories(value):
+        return {key for key, pattern in formats.items() if re.search(pattern, value, re.I)}
+
+    wanted = categories(requested)
+    declared = item.get("exam_format") or item.get("question_format") or item.get("format")
+    if "practical" in wanted:
+        wanted.add("coding")
+    if "oral" in wanted:
+        wanted.add("theory")
+    if declared:
+        actual = categories(str(declared))
+        if actual and wanted:
+            return bool(actual & wanted)
+        return requested.casefold() in {"", "unknown", "mixed"} or str(declared).casefold() in requested.casefold()
+    if not wanted or "written" in wanted:
+        return True
+    actual = categories(" ".join(str(item.get(k) or "") for k in
+                                 ("question_type", "action", "pattern_label", "prompt", "title", "family_id")))
+    return bool(actual & wanted) if actual else "only" not in requested.casefold()
 
 
 def build_study_plan(
@@ -3624,10 +3708,13 @@ def build_study_plan(
     patterns = synthesis_products.get("exercise_patterns") or {}
     is_no_exam = bool(tp.get("is_no_exam") or freq.get("is_no_exam"))
 
+    guidance = dict(tp.get("exam_guidance") or {})
+    for key in ("scope_topics", "exam_format"):
+        if key in (profile or {}):
+            guidance[key] = profile[key]
+    guidance.update((profile or {}).get("exam_guidance") or {})
     norm_guidance = _normalize_exam_guidance(
-        exam_guidance if exam_guidance is not None else tp.get("exam_guidance"),
-        profile,
-        course_map,
+        exam_guidance if exam_guidance is not None else guidance, profile, course_map,
     )
     g_emph_topics = set(norm_guidance["emphasized_topics"])
     g_emph_fams = set(norm_guidance["emphasized_families"])
@@ -3644,6 +3731,21 @@ def build_study_plan(
         if isinstance(t, dict) and t.get("topic_id"):
             cm_topics[str(t["topic_id"]).strip()] = t
 
+    scope = set(norm_guidance["scope_topics"])
+    allowed_topics = scope.copy()
+    pending = list(scope - g_excl_topics)
+    while pending:
+        current = pending.pop()
+        deps = list(cm_topics.get(current, {}).get("prerequisites") or ())
+        for pri in priorities_list:
+            if current in (pri.get("topic_ids") or ()):
+                deps.extend(pri.get("prerequisites") or ())
+        for dep in deps:
+            if dep not in allowed_topics and dep not in g_excl_topics:
+                allowed_topics.add(dep)
+                pending.append(dep)
+    exam_format = norm_guidance["exam_format"]
+
     # Index families by topic_id
     fams_by_tid: dict[str, list[dict[str, Any]]] = {}
     for pri in priorities_list:
@@ -3658,7 +3760,7 @@ def build_study_plan(
     # Index TD/TP bridges by family_id
     bridges_by_fid: dict[str, list[dict[str, Any]]] = {}
     for br in (td_tp.get("bridges") or ()):
-        if isinstance(br, dict) and br.get("family_id"):
+        if isinstance(br, dict) and br.get("family_id") and _matches_exam_format(br, exam_format):
             bridges_by_fid.setdefault(str(br["family_id"]).strip(), []).append(br)
 
     # Index exam questions by family_id
@@ -3666,7 +3768,9 @@ def build_study_plan(
     for q in (qb.get("questions") or ()):
         if isinstance(q, dict):
             fid = _effective_family_id(q)
-            if fid:
+            if fid and _matches_exam_format(q, exam_format):
+                if scope and q.get("topic_ids") and not scope.intersection(q["topic_ids"]):
+                    continue
                 qs_by_fid.setdefault(fid, []).append(q)
 
     # Separate excluded vs in-scope topics without mutating frequency_matrix
@@ -3681,6 +3785,7 @@ def build_study_plan(
         is_excl = bool(
             cm_t.get("excluded")
             or tid in g_excl_topics
+            or (scope and tid not in allowed_topics)
             or (t_fams and all(
                 p.get("tier") == "omitted"
                 or p.get("guidance_excluded")
@@ -3793,11 +3898,11 @@ def build_study_plan(
     gaps: list[dict[str, Any]] = []
     seen_gap_keys: set[tuple[str, str]] = set()
 
-    def _add_gap(kind: str, target: str, detail: str) -> None:
+    def _add_gap(kind: str, target: str, detail: str, **context) -> None:
         key = (kind, target)
         if key not in seen_gap_keys:
             seen_gap_keys.add(key)
-            gaps.append({"kind": kind, "target": target, "detail": detail})
+            gaps.append({"kind": kind, "target": target, "detail": detail, **context})
 
     if is_no_exam:
         _add_gap(
@@ -3822,6 +3927,7 @@ def build_study_plan(
                 "indeterminate_exam_evidence",
                 "module",
                 f"Indeterminate or unreadable exam evidence excluded from denominators ({len(indet_assessments)} assessment(s), {len(unattr_indet)} unattributed source(s)).",
+                papers=len(indet_assessments), sources=len(unattr_indet),
             )
         has_assessments = bool(qb.get("assessments"))
         any_readable = any(int((e or {}).get("total_readable_sittings", 0)) > 0 for e in by_family_freq.values())
@@ -3880,8 +3986,11 @@ def build_study_plan(
             if isinstance(k, str) and isinstance(v, str) and k.strip() and v.strip():
                 known_id_map[k.strip()] = v.strip()
 
-    task_counter = max((_parse_task_num(v) for v in known_id_map.values()), default=0)
+    legacy = progress.legacy_task_labels(subject_state.resolve_subject_root(root) / subject_state.STATE_DIR_NAME) if root else {}
+    reserved = set(known_id_map.values()) | set(legacy)
+    task_counter = max((_parse_task_num(v) for v in reserved), default=0)
     assigned_this_plan: set[str] = set()
+    scheduled_questions: set[str] = set()
     updated_id_map: dict[str, str] = dict(known_id_map)
 
     def _assign_task_id(task_obj: dict[str, Any]) -> dict[str, Any]:
@@ -3929,18 +4038,23 @@ def build_study_plan(
                 "worked_examples": copy.deepcopy(cm_t.get("worked_examples") or []),
             }))
         else:
-            _add_gap("missing_reading_evidence", tid, f"No course reading locator found for topic {tid} ({title}).")
+            _add_gap("missing_reading_evidence", tid, f"No course reading locator found for topic {tid} ({title}).", title=title)
 
+        prerequisite_only = bool(scope and tid not in scope)
+        if prerequisite_only:
+            t_fams = []
         # 2. Introductory TD/TP work where useful (avoiding whole-sheet dumps by default)
         td_candidates: list[dict[str, Any]] = []
-        seen_td: set[tuple[str, str]] = set()
+        seen_td: set[tuple[str, str, str]] = set()
         for link in list(cm_t.get("td_links") or ()) + list(cm_t.get("tp_links") or ()):
-            if not isinstance(link, dict):
+            if prerequisite_only or not isinstance(link, dict) or not _matches_exam_format(link, exam_format):
                 continue
             loc = str(link.get("locator") or "").strip()
             ex_id = str(link.get("exercise") or link.get("td_id") or link.get("tp_id") or "").strip()
-            if (loc, ex_id) not in seen_td and (loc or ex_id):
-                seen_td.add((loc, ex_id))
+            part = _exercise_part(link)
+            if (loc, ex_id, part) not in seen_td and (loc or ex_id):
+                seen_td.add((loc, ex_id, part))
+                seen_td.add((loc, str(link.get("td_id") or link.get("tp_id") or ex_id), part))
                 td_candidates.append({
                     "source_kind": "tp" if link.get("tp_id") else "td",
                     "source_id": link.get("source_id"),
@@ -3956,15 +4070,16 @@ def build_study_plan(
             for br in bridges_by_fid.get(fid, ()):
                 loc = str(br.get("locator") or "").strip()
                 ex_id = str(br.get("source_ref") or "").strip()
-                if (loc, ex_id) not in seen_td and (loc or ex_id):
-                    seen_td.add((loc, ex_id))
+                part = _exercise_part(br)
+                if (loc, ex_id, part) not in seen_td and (loc or ex_id):
+                    seen_td.add((loc, ex_id, part))
                     td_candidates.append({
                         "source_kind": str(br.get("source_kind") or "td"),
                         "source_id": br.get("source_id"),
                         "source_locator": loc,
                         "pages": copy.deepcopy(br.get("pages")),
                         "span": str(br.get("span") or "").strip() or None,
-                        "exercise": ex_id or None,
+                        "exercise": br.get("exercise") or ex_id or None,
                         "subpart": str(br.get("subpart") or "").strip() or None,
                         "item_id": ex_id or None,
                     })
@@ -3989,8 +4104,8 @@ def build_study_plan(
                     "title": f"Optional {cand['exercise'] or cand['source_kind'].upper()} for {title}",
                     **cand,
                 }))
-        else:
-            _add_gap("missing_td_tp_practice", tid, f"No matching TD/TP exercise found for topic {tid} ({title}).")
+        elif not prerequisite_only:
+            _add_gap("missing_td_tp_practice", tid, f"No matching TD/TP exercise found for topic {tid} ({title}).", title=title)
 
         # 3. Representative past questions & variations with distinct learning value
         if not is_no_exam:
@@ -4001,6 +4116,10 @@ def build_study_plan(
                 if not distinct_qs:
                     continue
                 for idx, q in enumerate(distinct_qs):
+                    qid = str(q.get("canonical_id") or "").strip()
+                    if qid and qid in scheduled_questions:
+                        continue
+                    scheduled_questions.add(qid)
                     lv = "representative" if idx == 0 else "distinct_variation"
                     task_obj = _assign_task_id({
                         "kind": "exam_practice",
@@ -4095,19 +4214,32 @@ def build_study_plan(
         all_optional_tasks.extend(block["tasks"])
         all_optional_tasks.extend(extra_opt)
 
+    if legacy:
+        tasks = all_active_tasks + all_optional_tasks
+        matches = progress.match_legacy_tasks(legacy, tasks)
+        for task in tasks:
+            key = task["task_key"]
+            if key in matches and key not in known_id_map and matches[key] not in assigned_this_plan:
+                task["id"] = updated_id_map[key] = matches[key]
+
     # Propagate synthesis & course_map gaps
     for cg in (tp.get("coverage_gaps") or ()):
         if isinstance(cg, dict):
             _add_gap(
                 str(cg.get("kind") or "coverage_gap"),
                 str(cg.get("family_id") or cg.get("topic_id") or "general"),
-                str(cg.get("detail") or cg.get("kind") or "coverage gap"),
+                str(cg.get("detail") or cg.get("kind") or "coverage gap"), count=cg.get("count"),
             )
 
     lang_cfg = markdown_lint.resolve_language_config(
         (profile or {}).get("output_language"),
         (profile or {}).get("language_mix_instructions"),
     )
+    for gap in gaps:
+        localized = gap_detail(gap, lang_cfg["base"])
+        if localized != gap["detail"]:
+            gap["original_detail"] = gap["detail"]
+            gap["detail"] = localized
     plan: dict[str, Any] = {
         "schema_version": SYNTHESIS_SCHEMA_VERSION,
         "planning_mode": "simplified",
@@ -4142,6 +4274,7 @@ def build_study_plan(
 
     if write and root is not None:
         canonical_root = subject_state.resolve_subject_root(root)
+        subject_state.snapshot_subject(canonical_root)
         plan_dir = subject_state.ensure_state_dir(canonical_root) / "planning"
         plan_dir.mkdir(parents=True, exist_ok=True)
         subject_state.atomic_write_json(plan_dir / "study-plan.json", plan)

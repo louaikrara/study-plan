@@ -8,7 +8,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from scripts import checklist, markdown_lint, subject_state, synthesis
+from tests.publication_fixture import review_for_publication
+from scripts import checklist, inventory, markdown_lint, review_flow, subject_state, synthesis
 
 
 class TestModuleOutputNames(unittest.TestCase):
@@ -352,6 +353,78 @@ class TestModuleExamPatternsReport(unittest.TestCase):
 
 
 class TestModulePublication(unittest.TestCase):
+    def test_review_and_effective_policy_are_required_even_after_success(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            course, products, _ = _build_poo_fixture(root, with_exams=False)
+            plan = synthesis.build_study_plan(products, course_map=course)
+            base = subject_state.ensure_state_dir(root)
+            subject_state.StateManifest(root).init(subject_name="POO")
+            review_for_publication(root)
+
+            def publish():
+                return checklist.publish_module_outputs(root, module_name="POO", study_plan=plan,
+                                                        synthesis_products=products)
+
+            published = publish()
+            before = {name: (root / name).read_bytes() for name in published["published_files"]}
+            for policy in ("always", "automatic", "scripts_only"):
+                profile = {"final_check_policy": policy, "risk_signals": {"uncertain_coverage": True}}
+                subject_state.atomic_write_json(base / "student-profile.json", profile)
+                with self.assertRaises(ValueError):
+                    publish()
+                self.assertEqual(before, {name: (root / name).read_bytes() for name in before})
+            for policy in ("always", "automatic", "scripts_only"):
+                subject_state.atomic_write_json(base / "student-profile.json", dict(profile, final_check_policy=policy))
+                route = review_flow.decide_final_check_route(policy, risk_signals=profile["risk_signals"])
+                review_flow.record_final_check_outcome(root, route_decision=route, outcome="passed")
+                self.assertTrue(publish()["ok"])
+            (base / "planning/decisions.json").unlink()
+            with self.assertRaisesRegex(ValueError, "draft review"):
+                publish()
+            review_for_publication(root)
+            subject_state.StateManifest(root).update(gate_revision=2)
+            with self.assertRaisesRegex(ValueError, "revision"):
+                publish()
+
+    def test_plan_built_before_legacy_import_does_not_inherit_unrelated_progress(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            course, products, _ = _build_poo_fixture(root, with_exams=False)
+            plan = synthesis.build_study_plan(products, course_map=course)
+            base = subject_state.ensure_state_dir(root)
+            subject_state.atomic_write_json(base / "tasks.json", {"tasks": [
+                {"id": "T01", "checked": True, "title": "Vectors", "notes": ["old note"]}]})
+            review_for_publication(root)
+            for _ in range(2):
+                checklist.publish_module_outputs(root, module_name="POO", study_plan=plan,
+                                                 synthesis_products=products)
+                text = (root / "POO plan.md").read_text()
+                self.assertNotIn("[x] T01", text)
+                self.assertNotIn("old note", text)
+                self.assertIn("old note", (base / "student-notes.md").read_text())
+
+    def test_unowned_late_destination_blocks_entire_publication(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            course, products, _ = _build_poo_fixture(root, with_exams=True)
+            plan = synthesis.build_study_plan(products, course_map=course)
+            inventory.scan_inventory(root, write=True)
+            target = root / "POO exam patterns.md"
+            target.write_text("student work")
+            review_for_publication(root)
+            with self.assertRaises(subject_state.LocatorCollisionError):
+                checklist.publish_module_outputs(root, module_name="POO", study_plan=plan,
+                                                 synthesis_products=products)
+            self.assertEqual(target.read_text(), "student work")
+            self.assertFalse((root / "POO plan.md").exists())
+            self.assertFalse((root / ".exam-prep/history").exists())
+            self.assertNotIn(target.name, inventory.scan_inventory(root, write=True)["files"])
+            with self.assertRaises(subject_state.LocatorCollisionError):
+                checklist.publish_module_outputs(root, module_name="POO", study_plan=plan,
+                                                 synthesis_products=products)
+            self.assertEqual(target.read_text(), "student work")
+
     def test_publish_three_outputs_recurrence_line_links_and_mobile_parity(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -370,6 +443,7 @@ class TestModulePublication(unittest.TestCase):
             course_path = root / "Courses/Course 03 [OOP] — محاضرة.pdf"
             orig_bytes = course_path.read_bytes()
 
+            review_for_publication(root)
             result = checklist.publish_module_outputs(
                 root,
                 module_name="POO",
@@ -432,6 +506,7 @@ class TestModulePublication(unittest.TestCase):
             plan_data = synthesis.build_study_plan(
                 products, strategy="80/20", course_map=course_map, profile=profile
             )
+            review_for_publication(root)
             res = checklist.publish_module_outputs(
                 root,
                 module_name="Algèbre",
@@ -455,6 +530,7 @@ class TestModulePublication(unittest.TestCase):
             plan_data = synthesis.build_study_plan(
                 products, strategy="80/20", course_map=course_map, profile=profile
             )
+            review_for_publication(root)
             res = checklist.publish_module_outputs(
                 root,
                 module_name="POO",
@@ -498,7 +574,7 @@ class TestModulePublication(unittest.TestCase):
                 ("STUDY_MARKING_m1.md", "leg-mark"),
             ]:
                 p = root / fname
-                content = f"# Legacy\n\n- [x] {first_tid} (10 min) Done task\n" if fname == "STUDY_CHECKLIST.md" else "# Legacy\n"
+                content = f"# Legacy\n\n- [x] {first_tid} (10 min) {plan_data['tasks'][0]['title']}\n" if fname == "STUDY_CHECKLIST.md" else "# Legacy\n"
                 p.write_text(content, encoding="utf-8")
                 reg.register(
                     artifact_id=aid,
@@ -511,6 +587,7 @@ class TestModulePublication(unittest.TestCase):
             unowned_plan = root / "STUDY_PLAN.md"
             unowned_plan.write_text("# My own unrelated notes\n", encoding="utf-8")
 
+            review_for_publication(root)
             res = checklist.publish_module_outputs(
                 root,
                 module_name="POO",
@@ -575,6 +652,7 @@ class TestModulePublication(unittest.TestCase):
             for key, fname in synthesis.SYNTHESIS_FILENAMES.items():
                 (state_dir / "synthesis" / fname).write_text(json.dumps(products[key]), encoding="utf-8")
 
+            review_for_publication(root)
             proc = subprocess.run(
                 [sys.executable, "scripts/checklist.py", "publish-module", "--root", str(root)],
                 cwd=Path(__file__).resolve().parent.parent,
@@ -609,6 +687,7 @@ class TestModulePublication(unittest.TestCase):
                 profile=profile,
             )
             # First publish with exams -> 3 files
+            review_for_publication(root)
             res1 = checklist.publish_module_outputs(
                 root,
                 module_name="البرمجة [S2]",
@@ -652,6 +731,7 @@ class TestModulePublication(unittest.TestCase):
             no_exam_plan = synthesis.build_study_plan(
                 no_exam_products, strategy="80/20", course_map=course_map, profile=profile
             )
+            review_for_publication(root)
             res2 = checklist.publish_module_outputs(
                 root,
                 module_name="البرمجة [S2]",

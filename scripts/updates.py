@@ -11,6 +11,7 @@ import re
 import shutil
 import sys
 import uuid
+from contextlib import nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -422,48 +423,18 @@ def refresh_affected_evidence(
 def _republish_relinked_module_outputs(root: Path, *, owner_role: str = "parent") -> list[str]:
     """Republish existing module-named outputs after a lightweight relink so links stay valid."""
     state_dir = root / subject_state.STATE_DIR_NAME
-    plan_doc = _read_json(state_dir / "planning" / "study-plan.json")
-    if not isinstance(plan_doc, dict):
-        return []
-    profile = _read_json(state_dir / "student-profile.json") or {}
-    state = _read_json(state_dir / "state.json") or {}
-    mod_name = str(
-        (profile.get("module_name") if isinstance(profile, dict) else None)
-        or (profile.get("subject") if isinstance(profile, dict) else None)
-        or (state.get("subject_name") if isinstance(state, dict) else None)
-        or ""
-    ).strip()
-    if not mod_name:
+    if not (state_dir / "planning/study-plan.json").is_file():
         return []
     try:
-        names = subject_state.module_output_names(mod_name, include_report=True)
-    except ValueError:
-        return []
-    if not (root / names["plan"]).is_file() and not (root / names["mobile"]).is_file():
-        return []
-
-    try:
-        from scripts import checklist as checklist_mod, synthesis as synthesis_mod
+        from scripts import checklist
     except ImportError:
-        import checklist as checklist_mod
-        import synthesis as synthesis_mod
+        import checklist
 
-    syn_products: dict[str, dict[str, Any]] = {}
-    syn_dir = state_dir / "synthesis"
-    for key, fname in synthesis_mod.SYNTHESIS_FILENAMES.items():
-        loaded = _read_json(syn_dir / fname)
-        if isinstance(loaded, dict):
-            syn_products[key] = loaded
-    pub = checklist_mod.publish_module_outputs(
-        root,
-        module_name=mod_name,
-        study_plan=plan_doc,
-        synthesis_products=syn_products,
-        exam_guidance=profile.get("exam_guidance") if isinstance(profile, dict) else None,
-        owner_role=owner_role,
-        output_language=profile.get("output_language") if isinstance(profile, dict) else None,
-        language_mix_instructions=profile.get("language_mix_instructions") if isinstance(profile, dict) else None,
-    )
+    inputs = checklist.load_module_inputs(state_dir, None)
+    names = subject_state.module_output_names(inputs["module_name"], include_report=True)
+    if not any((root / names[key]).is_file() for key in ("plan", "mobile")):
+        return []
+    pub = checklist.publish_module_outputs(root, **inputs, owner_role=owner_role)
     return list(pub.get("published_files") or ())
 
 
@@ -477,6 +448,12 @@ def apply_update_plan(
 ) -> dict[str, Any]:
     """Apply the deterministic parts of a plan: relink, reopen affected approvals, route final check."""
     canonical = subject_state.resolve_subject_root(root)
+    changing = write and (plan.get("relinks") or plan.get("classification") == "material")
+    with subject_state.preserve_update(canonical) if changing else nullcontext():
+        return _apply_update(canonical, plan, final_check_policy, owner_role, write)
+
+
+def _apply_update(canonical: Path, plan: dict, final_check_policy: str, owner_role: str, write: bool) -> dict:
     state_dir = canonical / subject_state.STATE_DIR_NAME
     course_map_path = state_dir / "course-map.json"
     course_map_before = subject_state.sha256_file(course_map_path) if course_map_path.is_file() else None
@@ -487,25 +464,24 @@ def apply_update_plan(
     result["republished_module_files"] = []
     if write and result["relinked_module_files"] and plan.get("classification") == "lightweight":
         result["republished_module_files"] = _republish_relinked_module_outputs(canonical, owner_role=owner_role)
-
     route: dict[str, Any] | None = None
     reopened: list[str] = []
     new_revision: int | None = None
     if plan.get("classification") == "material":
+        manifest = subject_state.StateManifest(canonical, owner_role=owner_role)
+        state = manifest.load() if manifest.exists() else {}
+        current_rev = state.get("gate_revision") or state.get("output_revision") or 0
+        profile = _read_json(state_dir / "student-profile.json") or {}
+        policy = profile.get("final_check_policy") or state.get("final_check_policy") or final_check_policy
         route = review_flow.decide_final_check_route(
-            final_check_policy, is_material_revision=True, draft_review_completed=True,
+            policy, revision=current_rev + 1, is_material_revision=True, draft_review_completed=True,
         )
         result["required_roles"] = list(plan.get("required_roles") or ["fresh_matching_planner", "independent_reviewer"])
         if route.get("run_final_checker") and "final_checker" not in result["required_roles"]:
             result["required_roles"].append("final_checker")
         result["final_check_route"] = route
-        manifest = subject_state.StateManifest(canonical, owner_role=owner_role)
         if write and manifest.exists():
-            state = manifest.load()
-            current_rev = state.get("gate_revision")
-            if not isinstance(current_rev, int) or isinstance(current_rev, bool):
-                current_rev = state.get("output_revision") if isinstance(state.get("output_revision"), int) else 0
-            new_revision = int(current_rev) + 1
+            new_revision = route["revision"]
             review_flow.invalidate_approvals_for_revision(
                 canonical, new_revision=new_revision, invalidate_from="adjudicated_plan",
                 reason="; ".join(plan.get("reasons") or [])[:500], owner_role=owner_role,
@@ -1304,9 +1280,12 @@ def rescan_and_plan(root: str | Path, *, final_check_policy: str = "automatic") 
     previous = _read_json(state_dir / "inventory.json") or {}
     profile = _read_json(state_dir / "student-profile.json") or {}
     completed = [str(x) for x in (profile.get("completed") or ()) if isinstance(x, str)]
-    current = inventory_mod.scan_inventory(canonical, write=True)
+    current = inventory_mod.scan_inventory(canonical, write=False)
     plan = build_update_plan(previous, current, completed_task_ids=completed)
-    return apply_update_plan(canonical, plan, final_check_policy=final_check_policy)
+    with subject_state.preserve_update(canonical) if not current["unchanged"] else nullcontext():
+        result = apply_update_plan(canonical, plan, final_check_policy=final_check_policy)
+        inventory_mod.save_inventory(canonical, current)
+        return result
 
 
 def main(argv: list[str] | None = None) -> int:

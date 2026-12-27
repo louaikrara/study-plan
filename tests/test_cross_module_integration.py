@@ -53,6 +53,8 @@ class TestStudyPlanWorkflow(unittest.TestCase):
             has_exams=mixed, needs_visual_escalation=form["needs_visual_escalation"])
         self.assertTrue(settings["ok"], settings["blockers"])
         profile = settings["effective_settings"]
+        if mixed:
+            profile["final_check_policy"] = "always"
         self.assertEqual(profile["output_language"], language.lower())
         state = root / ".exam-prep"
         subject_state.atomic_write_json(state / "student-profile.json", profile)
@@ -201,6 +203,19 @@ class TestStudyPlanWorkflow(unittest.TestCase):
         checked = review_flow.record_final_check_outcome(root, route_decision=route, outcome=outcome)
         self.assertTrue(checked["overall_success"])
 
+        check_path = state / "planning/final-check.json"
+        saved = check_path.read_bytes()
+        check_path.unlink()
+        with self.assertRaisesRegex(ValueError, "final check"):
+            checklist.publish_module_outputs(root, module_name="Algebra", study_plan=plan,
+                                             synthesis_products=products)
+        if mixed:
+            missing = json.loads(check_path.read_bytes())["outcome"]
+            self.assertEqual(missing["status"], "unverified_final_check")
+            self.assertTrue(missing["retry_offered"])
+            review_flow.record_final_check_outcome(root, route_decision=route, outcome="passed")
+        else:
+            check_path.write_bytes(saved)
         published = run_cli("checklist.py", "publish-module")
         self.assertEqual(published["include_report"], mixed)
         desktop = root / "Algebra plan.md"

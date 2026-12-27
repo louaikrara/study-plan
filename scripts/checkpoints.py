@@ -271,6 +271,7 @@ def validate_chunk(
     chunk: Any,
     *,
     expected_attempt_id: str,
+    expected_role: str | None = None,
     expected_batch_id: str | None = None,
     expected_source_versions: dict[str, str] | None = None,
     assigned_spans: list[dict[str, Any]] | None = None,
@@ -345,25 +346,39 @@ def validate_chunk(
                     errors.append(f"spans[{idx}]: duplicate span coverage {ukey!r}")
                 seen_span_units.add(ukey)
 
-    records = chunk.get("questions")
-    if records is None:
-        records = chunk.get("records")
-    if records is not None and not isinstance(records, list):
-        errors.append("questions/records must be a list")
-        records = []
-    rec_list = records if isinstance(records, list) else []
+    if expected_role and chunk.get("role", expected_role) != expected_role:
+        errors.append("chunk role differs from registered attempt")
+    fields = {
+        "questions": (("id", "question_id", "canonical_id", "local_id"), ("prompt", "text")),
+        "topics": (("topic_id",), ("title",)),
+        "exercises": (("exercise_id", "td_id"), ("title", "exercise", "prompt")),
+        "tps": (("tp_id",), ("title", "exercise", "prompt")),
+    }
+    fields["records"] = fields["questions"]
+    allowed = {
+        "course_reader": {"topics"},
+        "td_tp_reader": {"exercises", "tps"},
+        "exam_reader": {"questions", "records"},
+        "difficult_scan": {"questions", "records"},
+    }
+    counts = dict.fromkeys(fields, 0)
+    for field, groups in fields.items():
+        items = chunk.get(field, [])
+        if not isinstance(items, list):
+            errors.append(f"{field} must be a list")
+            continue
+        counts[field] = len(items)
+        if items and expected_role and field not in allowed.get(expected_role, ()):
+            errors.append(f"{field} incompatible with {expected_role}")
+        for index, item in enumerate(items):
+            if not isinstance(item, dict) or not all(
+                any(isinstance(item.get(key), str) and item[key].strip() for key in group)
+                for group in groups
+            ):
+                errors.append(f"{field}[{index}] missing extraction identity or content")
 
-    material_lists: dict[str, list[Any]] = {}
-    for field in ("topics", "exercises", "tps"):
-        raw_val = chunk.get(field)
-        if raw_val is not None:
-            if not isinstance(raw_val, list):
-                errors.append(f"{field} must be a list")
-                material_lists[field] = []
-            else:
-                material_lists[field] = raw_val
-
-    extracted_count = len(rec_list) + sum(len(items) for items in material_lists.values())
+    question_count = counts["questions"] + counts["records"]
+    extracted_count = sum(counts.values())
 
     # A chunk with zero extracted items (questions/records/topics/exercises/tps) is valid ONLY
     # when every span carries an explicit non-question disposition (unreadable, excluded, duplicate, gap).
@@ -382,13 +397,13 @@ def validate_chunk(
             errors.append(
                 f"coverage.span_count ({coverage['span_count']!r}) != len(spans) ({len(spans)})"
             )
-        if "question_count" in coverage and coverage["question_count"] != len(rec_list):
+        if "question_count" in coverage and coverage["question_count"] != question_count:
             errors.append(
-                f"coverage.question_count ({coverage['question_count']!r}) != len(questions) ({len(rec_list)})"
+                f"coverage.question_count ({coverage['question_count']!r}) != len(questions) ({question_count})"
             )
         for cov_key, field in (("topic_count", "topics"), ("exercise_count", "exercises"), ("tp_count", "tps")):
             if cov_key in coverage:
-                actual_len = len(material_lists.get(field, []))
+                actual_len = counts[field]
                 if coverage[cov_key] != actual_len:
                     errors.append(
                         f"coverage.{cov_key} ({coverage[cov_key]!r}) != len({field}) ({actual_len})"
@@ -627,6 +642,7 @@ def reconcile_attempt_chunks(
             ok, errs = validate_chunk(
                 payload,
                 expected_attempt_id=safe_attempt,
+                expected_role=att.get("role"),
                 expected_batch_id=eff_batch_id,
                 expected_source_versions=eff_versions,
                 assigned_spans=eff_assigned,

@@ -1300,6 +1300,60 @@ def decide_final_check_route(
     return decision
 
 
+def require_verified_publication(base: Path, state: dict, profile: dict, plan: dict) -> None:
+    """Check persisted adjudication and final-check evidence for the active gate revision."""
+    def load(name: str) -> dict:
+        path = base / name
+        doc = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+        if not isinstance(doc, dict):
+            raise ValueError(f"Invalid publication record {name}")
+        return doc
+
+    revision = state.get("gate_revision", 1)
+    check = load("planning/final-check.json")
+    route = check.get("route_decision") or {}
+    outcome = check.get("outcome") or {}
+    if type(revision) is not int or revision < 1 or not isinstance(route, dict):
+        raise ValueError("Invalid plan revision or final check route")
+    update = load("update-plan.json")
+    update_route = update.get("final_check_route") or {}
+    policy = (profile.get("final_check_policy") or state.get("final_check_policy")
+              or update_route.get("policy") or "automatic")
+    signals = {}
+    for source in (profile, state, plan):
+        for key in HIGH_RISK_CONDITIONS:
+            if source.get(key) or (source.get("risk_signals") or {}).get(key):
+                signals[key] = True
+    for decision in (route, state.get("final_check_route") or {}, update_route):
+        signals.update(dict.fromkeys(decision.get("triggered_risk_signals") or (), True))
+    expected = decide_final_check_route(policy, risk_signals=signals, is_material_revision=revision > 1, revision=revision)
+    required = expected["run_final_checker"]
+    if required and not outcome:
+        record_final_check_outcome(
+            base.parent, route_decision=expected, revision=revision, outcome="unavailable",
+            failure_reason="Required final check is missing. Request approval to retry.",
+        )
+    if not isinstance(outcome, dict) or outcome.get("overall_success") is not True:
+        status = outcome.get("status") if isinstance(outcome, dict) else None
+        raise ValueError(f"Publication blocked by final check: {status or 'unverified_final_check'}")
+    review = load("planning/decisions.json")
+    if (not review.get("checked_evidence") or review.get("requires_rereview") is not False
+            or route.get("draft_review_completed") is not True):
+        raise ValueError("Publication requires independent draft review and adjudication")
+    if any(type(value) is not int or value != revision for value in (
+        review.get("revision"), route.get("revision"), outcome.get("revision"), outcome.get("verified_revision")
+    )):
+        raise ValueError("Review or final check belongs to a different plan revision")
+    if (route.get("ok") is not True or not route.get("reason")
+            or (required and route.get("fresh_context") is not True)
+            or route.get("parent_semantic_verified") is not True
+            or outcome.get("outcome") != "passed" or outcome.get("missing_bundle_items")
+            or outcome.get("status") != ("verified" if required else "verified_without_extra_checker")
+            or any(record.get("policy") != expected["policy"] or record.get("route") != expected["route"]
+                   or record.get("run_final_checker") is not required for record in (route, outcome))):
+        raise ValueError("Publication blocked by final check policy or incomplete verification")
+
+
 def record_final_check_outcome(
     root: str | Path,
     *,

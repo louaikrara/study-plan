@@ -5,7 +5,10 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import uuid
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -448,6 +451,59 @@ class StateManifest:
         data["output_revision"] = rev
         self.save(data)
         return rev
+
+
+_update_snapshot: ContextVar[tuple[Path, Path | None] | None] = ContextVar("update_snapshot", default=None)
+
+
+def snapshot_subject(root: Path) -> Path | None:
+    """Capture structured inputs, review records, reports and owned outputs together."""
+    current = _update_snapshot.get()
+    if current and current[0] == root:
+        return current[1]
+    base = root / STATE_DIR_NAME
+    owned = ArtifactRegistry(root).owned_locators(include_retired=False)
+    if not owned and not (base / "planning/study-plan.json").is_file():
+        return None
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    backup = base / "history" / stamp
+    paths = [root / name for name in owned if Path(name).name == name]
+    paths.extend(base.iterdir())
+    for folder in ("planning", "synthesis", "reports", "evidence"):
+        paths.extend((base / folder).rglob("*"))
+    for path in paths:
+        if path.is_symlink() or not path.is_file():
+            continue
+        target = backup / path.relative_to(root)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(path, target)
+    return backup
+
+
+@contextmanager
+def preserve_update(root: Path):
+    """Restore pre-update file contents if a relink cannot be completed."""
+    current = _update_snapshot.get()
+    if current and current[0] == root:
+        yield
+        return
+    backup = snapshot_subject(root)
+    token = _update_snapshot.set((root, backup))
+    try:
+        yield
+    except Exception:
+        if backup:
+            for path in backup.rglob("*"):
+                if not path.is_file():
+                    continue
+                target = root / path.relative_to(backup)
+                if not target.exists() or target.read_bytes() != path.read_bytes():
+                    temp = target.with_name(f".{target.name}.{uuid.uuid4().hex}.tmp")
+                    shutil.copy2(path, temp)
+                    os.replace(temp, target)
+        raise
+    finally:
+        _update_snapshot.reset(token)
 
 
 class ArtifactRegistry:

@@ -232,6 +232,84 @@ def _make_six_paper_fixture() -> tuple[dict, dict]:
 
 
 class TestGuidanceAndPriorityRanking(unittest.TestCase):
+    def test_practical_format_excludes_written_bridges_and_selects_coding(self):
+        course, evidence = _make_six_paper_fixture()
+        topic = course["topics"][1]
+        for link in topic["td_links"]:
+            link["exam_format"] = "written"
+        topic["tp_links"][0]["exam_format"] = "practical"
+        for question in evidence["question_bank"]:
+            if question["family_id"] == "FAM-CTOR":
+                question["action"] = "implement"
+                question["prompt"] = "Implement a hierarchy"
+        products = synthesis.synthesize_evidence(evidence, course_map=course)
+        for strategy in ("80/20", "Excellence"):
+            plan = synthesis.build_study_plan(products, course_map=course, strategy=strategy,
+                profile={"scope_topics": ["TOP-INHERIT"], "exam_format": "practical"})
+            tasks = plan["tasks"] + plan["optional_tasks"]
+            self.assertEqual({t["source_kind"] for t in tasks if t["kind"] == "td_tp"}, {"tp"})
+            self.assertEqual({t["family_id"] for t in tasks if t["kind"] == "exam_practice"}, {"FAM-CTOR"})
+
+    def test_scope_and_format_limit_practice_but_keep_prerequisite_readings(self):
+        course, evidence = _make_six_paper_fixture()
+        for q in evidence["question_bank"]:
+            q["format"] = "MCQ" if q["family_id"] == "FAM-CTOR" else "written"
+        products = synthesis.synthesize_evidence(evidence, course_map=course)
+        history = copy.deepcopy(products["frequency_matrix"])
+        for strategy in ("80/20", "Excellence"):
+            plan = synthesis.build_study_plan(products, course_map=course, strategy=strategy,
+                exam_guidance={"scope_topics": ["Inheritance"], "exam_format": "MCQ only"})
+            tasks = plan["tasks"] + plan["optional_tasks"]
+            self.assertEqual([t["topic_id"] for t in tasks if t["kind"] == "read"],
+                             ["TOP-CLASSES", "TOP-INHERIT"])
+            self.assertEqual({t["family_id"] for t in tasks if t["kind"] == "exam_practice"}, {"FAM-CTOR"})
+            self.assertEqual({t["topic_id"] for t in tasks if t["kind"] != "read"}, {"TOP-INHERIT"})
+            self.assertEqual(products["frequency_matrix"], history)
+
+    def test_inline_subparts_keep_separate_ids_on_rebuild(self):
+        course, evidence = _make_six_paper_fixture()
+        links = course["topics"][0]["td_links"]
+        links[:] = [dict(links[0], exercise=part) for part in ("1(a)", "1(b)")]
+        products = synthesis.synthesize_evidence(evidence, course_map=course)
+        first = synthesis.build_study_plan(products, course_map=course, strategy="Excellence")
+        links.reverse()
+        second = synthesis.build_study_plan(products, course_map=course, strategy="Excellence", previous_plan=first)
+        def ids(plan):
+            return {t["exercise"]: t["id"] for t in plan["tasks"] if t.get("source_id") == "TD01"}
+        self.assertEqual(set(ids(first)), {"1(a)", "1(b)"})
+        self.assertEqual(ids(first), ids(second))
+
+    def test_excellence_keeps_distinct_td_subparts_on_reorder(self):
+        course, evidence = _make_six_paper_fixture()
+        links = course["topics"][0]["td_links"]
+        links[:] = [dict(links[0], subpart=part) for part in ("a", "b", "a")]
+        products = synthesis.synthesize_evidence(evidence, course_map=course)
+        first = synthesis.build_study_plan(products, course_map=course, strategy="Excellence")
+        links.reverse()
+        links.insert(0, links.pop(1))
+        second = synthesis.build_study_plan(products, course_map=course, strategy="Excellence", previous_plan=first)
+        def ids(plan):
+            return {t["subpart"]: t["id"] for t in plan["tasks"] if t.get("exercise") == "exercise 1"
+                    and t["topic_id"] == "TOP-CLASSES" and t["kind"] == "td_tp"}
+        self.assertEqual(set(ids(first)), {"a", "b"})
+        self.assertEqual(ids(first), ids(second))
+
+    def test_multi_topic_question_appears_once_across_rebuilds(self):
+        course, evidence = _make_six_paper_fixture()
+        for q in evidence["question_bank"]:
+            if q["family_id"] == "FAM-OVERRIDE":
+                q["topic_ids"].append("TOP-CLASSES")
+        products = synthesis.synthesize_evidence(evidence, course_map=course)
+        previous = None
+        for _ in range(3):
+            plan = synthesis.build_study_plan(products, course_map=course, previous_plan=previous)
+            tasks = plan["tasks"] + plan["optional_tasks"]
+            ids = [t["question_id"] for t in tasks if t["kind"] == "exam_practice"]
+            self.assertEqual(len(ids), len(set(ids)))
+            if previous:
+                self.assertEqual(plan["task_id_map"], previous["task_id_map"])
+            previous = plan
+
     def test_guidance_exclusions_and_emphasis_change_priorities_without_mutating_historical_counts(self) -> None:
         course_map, reconciled = _make_six_paper_fixture()
 

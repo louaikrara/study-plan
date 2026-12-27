@@ -308,7 +308,7 @@ class CheckpointValidationAndReconciliationTests(unittest.TestCase):
                 work,
                 attempt_id="b1-a1",
                 batch_id="B001",
-                lineage_id="B001",
+                lineage_id="B001", role="exam_reader",
                 assigned_spans=assigned,
                 expected_source_versions=versions,
                 is_nonempty_reader=True,
@@ -342,6 +342,14 @@ class CheckpointValidationAndReconciliationTests(unittest.TestCase):
                 },
             )
 
+            for cid, items in (("null", [None]), ("wrong", [{"title": "Rank", "topic_id": "rank"}]),
+                               ("empty", [{}])):
+                invalid = _make_valid_chunk("b1-a1", "B001", cid, version="sha256:v1", questions=[])
+                invalid["topics"] = items
+                checkpoints.write_worker_chunk(work, "b1-a1", invalid)
+            for cid, item in (("null-question", None), ("empty-prompt", {"id": "q", "prompt": " "})):
+                invalid = _make_valid_chunk("b1-a1", "B001", cid, version="sha256:v1", questions=[item])
+                checkpoints.write_worker_chunk(work, "b1-a1", invalid)
             clock.advance(120.0)  # now = 220
             rec = checkpoints.reconcile_attempt_chunks(
                 work, "b1-a1", now=clock.now, expected_batch_id="B001",

@@ -1789,17 +1789,36 @@ def _collect_module_progress(
             if cleaned and cleaned not in bucket:
                 bucket.append(cleaned)
 
+    prog_doc = progress.load_progress(base)
+    previous = prog_doc.get("task_id_map") or {}
+    active = [task for key in ("tasks", "optional_tasks") for task in (study_plan or {}).get(key, [])]
+    labels = progress.legacy_task_labels(base)
+    matches = progress.match_legacy_tasks(labels, active)
+    ambiguous = {
+        task["id"] for task in active if task["id"] in labels
+        and matches.get(task.get("task_key")) != task["id"]
+        and (labels[task["id"]] or previous.get(task.get("task_key")) != task["id"])
+    }
+
+    def legacy_id(tid: str) -> str:
+        return f"legacy-{tid}" if tid in ambiguous else tid
+
+    matched_ids = {task["id"] for task in active if previous.get(task.get("task_key")) == task["id"]}
+
+    def saved_id(tid: str) -> str:
+        return tid if tid in matched_ids else legacy_id(tid)
+
     profile = _read_optional("student-profile.json", base=base) or {}
     for x in profile.get("completed") or ():
         if isinstance(x, str) and x.strip():
-            completed.add(x.strip())
+            completed.add(legacy_id(x.strip()))
     for rec in profile.get("completed_records") or ():
         if isinstance(rec, dict) and isinstance(rec.get("id"), str) and rec["id"].strip():
-            completed.add(rec["id"].strip())
+            completed.add(legacy_id(rec["id"].strip()))
     tasks_doc = _read_optional("tasks.json", base=base) or {}
     for t in tasks_doc.get("tasks") or ():
         if isinstance(t, dict) and isinstance(t.get("id"), str):
-            tid = t["id"].strip()
+            tid = legacy_id(t["id"].strip())
             if t.get("checked") is True:
                 completed.add(tid)
             _merge_notes(tid, t.get("notes"))
@@ -1811,11 +1830,10 @@ def _collect_module_progress(
                     if t.get("checked") is True:
                         completed.add(tid)
                     _merge_notes(tid, t.get("notes"))
-    prog_doc = progress.load_progress(base)
-    completed.update(prog_doc.get("exported_checked") or ())
+    completed.update(saved_id(tid) for tid in prog_doc["exported_checked"])
     for tid, nlist in (prog_doc.get("notes") or {}).items():
-        _merge_notes(str(tid).strip(), nlist)
-    undo_revs = prog_doc.get("undo_revisions") or {}
+        _merge_notes(saved_id(tid), nlist)
+    undo_revs = {saved_id(tid): rev for tid, rev in prog_doc["undo_revisions"].items()}
 
     candidate_files = [
         root / "STUDY_CHECKLIST.md",
@@ -1832,9 +1850,11 @@ def _collect_module_progress(
                 continue
             parsed = progress.parse_checklist_progress(raw)
             parsed["source"] = path.name
+            translate = legacy_id if path.name in {"STUDY_CHECKLIST.md", "STUDY_CHECKLIST_MOBILE.txt"} else saved_id
+            parsed["checked"] = [translate(tid) for tid in parsed["checked"]]
             parsed_imports.append(parsed)
             for tid, nlist in (parsed.get("notes") or {}).items():
-                _merge_notes(str(tid).strip(), nlist)
+                _merge_notes(translate(tid), nlist)
     conflicts: list[dict[str, Any]] = []
     ignored_stale_undo: list[str] = []
     if parsed_imports:
@@ -1884,6 +1904,15 @@ def _is_obsolete_simplified_locator(locator: str, *, suppress_report_name: str |
     return False
 
 
+def _has_exam_report(study_plan: dict, products: dict) -> bool:
+    assessments = (products.get("question_bank") or {}).get("assessments") or ()
+    return any(isinstance(a, dict) for a in assessments) and not any(
+        doc.get("is_no_exam") for doc in (
+            study_plan, products.get("topic_priorities") or {}, products.get("frequency_matrix") or {}
+        )
+    )
+
+
 def render_module_outputs(
     *,
     module_name: str,
@@ -1902,7 +1931,7 @@ def render_module_outputs(
     freq = synthesis_products.get("frequency_matrix") or {}
     qb = synthesis_products.get("question_bank") or {}
     assessments = [a for a in (qb.get("assessments") or ()) if isinstance(a, dict)]
-    is_no_exam = bool(study_plan.get("is_no_exam") or tp.get("is_no_exam") or freq.get("is_no_exam") or not assessments)
+    is_no_exam = not _has_exam_report(study_plan, synthesis_products)
     by_family_freq = freq.get("by_family") or {}
     any_readable = any(int((e or {}).get("total_readable_sittings", 0)) > 0 for e in by_family_freq.values())
     is_unusable = (not is_no_exam) and (not any_readable)
@@ -2066,7 +2095,7 @@ def render_module_outputs(
         mobile_lines.extend([h_gaps, ""])
         for g in gaps:
             detail = markdown_lint.bidi_format_mixed(
-                _sanitize_module_text(g.get("detail") or g.get("kind") or "gap"),
+                _sanitize_module_text(synthesis.gap_detail(g, base_lang)),
                 rtl=base_rtl,
             )
             body = _base_line(detail)
@@ -2128,30 +2157,29 @@ def publish_module_outputs(
 ) -> dict[str, Any]:
     """Atomically publish module outputs, preserve legacy progress, retire owned obsolete outputs, and protect unowned files."""
     canonical_root = subject_state.resolve_subject_root(root)
-    base = subject_state.ensure_state_dir(canonical_root)
+    base = canonical_root / subject_state.STATE_DIR_NAME
     reg = subject_state.ArtifactRegistry(canonical_root, owner_role=owner_role)
 
     all_names = subject_state.module_output_names(module_name, include_report=True)
     inv_doc = _read_optional("inventory.json", base=base) or {}
     inv_files = inv_doc.get("files") if isinstance(inv_doc.get("files"), dict) else {}
-    for target_name in all_names.values():
-        if target_name in inv_files:
-            raise subject_state.LocatorCollisionError(
-                f"Module output filename {target_name!r} collides with source file in inventory.json"
-            )
+    if owner_role != "parent":
+        raise subject_state.WriterOwnershipError("Only the parent may publish module outputs")
+    destinations = subject_state.module_output_names(module_name, include_report=_has_exam_report(study_plan, synthesis_products))
+    owned = reg.owned_locators(include_retired=False)
+    for fname in destinations.values():
+        if fname in inv_files:
+            raise subject_state.LocatorCollisionError(f"Module destination {fname!r} is in the source inventory")
+        target = canonical_root / fname
+        if target.is_symlink() or (target.exists() and (fname not in owned or not target.is_file())):
+            raise subject_state.LocatorCollisionError(f"Cannot replace unowned destination {fname!r}")
 
     state_doc = _read_optional("state.json", base=base) or {}
-    final_check = _read_optional("planning/final-check.json", base=base)
-    if final_check is not None:
-        outcome = final_check["outcome"]
-        require(outcome.get("overall_success") is True, f"Publication blocked: {outcome.get('status')}")
-        if state_doc.get("gate_revision") is not None:
-            require(outcome.get("verified_revision") == state_doc["gate_revision"],
-                    "Final check belongs to a different plan revision")
     if state_doc.get("execution") == "interactive":
         review_flow.assert_gate_approved(canonical_root, stage="adjudicated_plan")
         review_flow.assert_gate_approved(canonical_root, stage="checklists")
     profile_doc = _read_optional("student-profile.json", base=base) or {}
+    review_flow.require_verified_publication(base, state_doc, profile_doc, study_plan)
     eff_lang = (
         output_language
         if output_language is not None
@@ -2196,13 +2224,7 @@ def publish_module_outputs(
     )
 
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
-    # Back up existing module outputs before replacement
-    backup_dir = base / "history" / stamp
-    for fname in outputs:
-        existing = canonical_root / fname
-        if existing.is_file():
-            backup_dir.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(existing, backup_dir / fname)
+    subject_state.snapshot_subject(canonical_root)
 
     # Retire owned obsolete outputs (archiving privately under .exam-prep/archive/)
     suppress_report = None if meta["include_report"] else all_names["report"]
@@ -2300,9 +2322,10 @@ def publish_module_outputs(
     return result
 
 
-def _module_inputs(base: Path, module_name: str | None) -> dict[str, Any]:
+def load_module_inputs(base: Path, module_name: str | None) -> dict[str, Any]:
     profile = _read_optional("student-profile.json", base=base) or {}
-    name = module_name or profile.get("module_name") or profile.get("subject")
+    state = _read_optional("state.json", base=base) or {}
+    name = module_name or profile.get("module_name") or profile.get("subject") or state.get("subject_name")
     require(name, "module name is required (--module or student-profile.json module_name)")
     products = {}
     for key, fname in synthesis.SYNTHESIS_FILENAMES.items():
@@ -2325,7 +2348,7 @@ def verify_module_outputs(root: Path, *, module_name: str | None = None) -> dict
     base = root / subject_state.STATE_DIR_NAME
     exported = progress.load_progress(base)
     expected, meta = render_module_outputs(
-        root=root, **_module_inputs(base, module_name), revision=exported["exported_revision"],
+        root=root, **load_module_inputs(base, module_name), revision=exported["exported_revision"],
         checked_ids=set(exported["exported_checked"]), notes_by_id=exported.get("notes"),
     )
     for name, body in expected.items():
@@ -2363,7 +2386,7 @@ def main(argv: list[str] | None = None) -> int:
                 report = verify_module_outputs(root, module_name=args.module)
             else:
                 report = publish_module_outputs(
-                    root, **_module_inputs(base, args.module), confirm_conflicts=args.confirm_conflicts,
+                    root, **load_module_inputs(base, args.module), confirm_conflicts=args.confirm_conflicts,
                 )
         except (OSError, KeyError, ValueError, TypeError, AttributeError, review_flow.GateBlockedError, subject_state.LocatorCollisionError) as exc:
             print(json.dumps({"ok": False, "failure": str(exc)}, ensure_ascii=False))

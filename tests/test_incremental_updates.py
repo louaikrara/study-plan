@@ -262,6 +262,7 @@ class TestMaterialLightweightHostE16(unittest.TestCase):
             self.assertEqual(applied["approvals_reopened"], ["adjudicated_plan", "checklists"])
             state = subject_state.StateManifest(root).load()
             self.assertEqual(state["gate_revision"], 2)
+            self.assertEqual(applied["final_check_route"]["revision"], 2)
             self.assertEqual(state["approvals"]["adjudicated_plan"]["status"], "pending")
             self.assertEqual(state["approvals"]["adjudicated_plan"]["revision"], 2)
             self.assertEqual(state["approvals"]["checklists"]["status"], "invalidated")

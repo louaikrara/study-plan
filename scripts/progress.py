@@ -109,6 +109,7 @@ def parse_checklist_progress(
     txt_task_pat = _MODULE_TXT_TASK_RE if use_module_re else _TXT_TASK_RE
 
     task_ids: list[str] = []
+    titles: dict[str, str] = {}
     checked: list[str] = []
     notes: dict[str, list[str]] = {}
     current: str | None = None
@@ -138,6 +139,7 @@ def parse_checklist_progress(
             if tm:
                 current = tm.group(2)
                 task_ids.append(current)
+                titles[current] = tm.group(3 if use_module_re else 4)
                 if tm.group(1).strip():
                     checked.append(current)
                 continue
@@ -173,6 +175,7 @@ def parse_checklist_progress(
             if tm:
                 current = tm.group(2)
                 task_ids.append(current)
+                titles[current] = tm.group(3 if use_module_re else 4)
                 if tm.group(1).strip():
                     checked.append(current)
                 in_note = False
@@ -209,6 +212,7 @@ def parse_checklist_progress(
         "format": detected,
         "revision": revision,
         "task_ids": task_ids,
+        "titles": titles,
         "unchecked": [t for t in task_ids if t not in set(checked)],
         "checked": checked,
         "notes": notes,
@@ -308,6 +312,51 @@ def _load_optional_json(path: Path) -> dict[str, Any] | None:
     except (OSError, ValueError):
         return None
     return data if isinstance(data, dict) else None
+
+
+def legacy_task_labels(base: Path) -> dict[str, set[str]]:
+    """Reserve old IDs even when the only surviving record is a note or checkmark."""
+    labels: dict[str, set[str]] = {}
+    profile = _load_optional_json(base / "student-profile.json") or {}
+    tasks = _load_optional_json(base / "tasks.json") or {}
+    saved = load_progress(base)
+    for tid in (*_str_list(profile.get("completed")), *saved["exported_checked"],
+                *saved["notes"], *saved["undo_revisions"]):
+        labels.setdefault(tid, set())
+    for task in (tasks.get("tasks") or []) + (profile.get("completed_records") or []):
+        if isinstance(task, dict) and task.get("id"):
+            bucket = labels.setdefault(str(task["id"]), set())
+            if task.get("task_key"):
+                bucket.add(str(task["task_key"]))
+            elif task.get("title"):
+                bucket.add(str(task["title"]).strip().casefold())
+    for name in ("STUDY_CHECKLIST.md", "STUDY_CHECKLIST_MOBILE.txt"):
+        path = base.parent / name
+        if path.is_file():
+            parsed = parse_checklist_progress(path.read_text(encoding="utf-8-sig"))
+            for tid, title in parsed["titles"].items():
+                labels.setdefault(tid, set()).add(title.strip().casefold())
+    return labels
+
+
+def match_legacy_tasks(labels: dict[str, set[str]], tasks: list[dict]) -> dict[str, str]:
+    """Only unambiguous, reciprocal matches can carry a legacy ID into a new plan."""
+    by_title: dict[str, list[str]] = {}
+    for task in tasks:
+        key = task.get("task_key")
+        if not key:
+            continue
+        titles = {key, str(task.get("title") or "").strip().casefold()}
+        if task.get("kind") == "td_tp" and task.get("source_locator"):
+            titles.add("solve " + Path(task["source_locator"]).stem.casefold())
+        for title in titles:
+            by_title.setdefault(title, []).append(key)
+    matches: dict[str, list[str]] = {}
+    for tid, titles in labels.items():
+        candidates = [by_title.get(title, []) for title in titles]
+        if candidates and all(len(keys) == 1 and keys == candidates[0] for keys in candidates):
+            matches.setdefault(candidates[0][0], []).append(tid)
+    return {key: ids[0] for key, ids in matches.items() if len(ids) == 1}
 
 
 def _iter_study_plan_tasks(plan_doc: dict[str, Any] | None) -> list[dict[str, Any]]:
