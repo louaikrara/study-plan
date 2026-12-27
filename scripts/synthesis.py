@@ -1530,10 +1530,10 @@ def _build_exercise_patterns(
             if not raw_label:
                 title = str(pri.get("title") or tid).strip()
                 method_phrase = f" using {methods[0]}" if methods else ""
-                raw_label = f"Apply {title}{method_phrase}"
+                raw_label = f"Solve {title}{method_phrase}"
             label_info = validate_pattern_label(
                 raw_label,
-                action=str(ov.get("action") or "apply"),
+                action=str(ov.get("action") or "solve"),
                 method=str(ov.get("method") or (methods[0] if methods else "")),
                 constraints=ov.get("constraints"),
             )
@@ -1882,6 +1882,104 @@ def _topological_family_order(families: list[dict[str, Any]]) -> list[str]:
     return ordered
 
 
+def _split_guidance_tokens(raw: Any) -> list[str]:
+    if raw is None:
+        return []
+    if isinstance(raw, str):
+        cleaned = raw.strip()
+        if not cleaned or cleaned.casefold() in {"none", "n/a", "no", "null"}:
+            return []
+        return [tok.strip() for tok in re.split(r"[,;\n]+", cleaned) if tok.strip()]
+    if isinstance(raw, (list, tuple, set)):
+        out: list[str] = []
+        for item in raw:
+            if isinstance(item, dict):
+                val = item.get("topic_id") or item.get("family_id") or item.get("id") or item.get("title") or item.get("name")
+                if val:
+                    out.append(str(val).strip())
+            elif item is not None and str(item).strip():
+                out.append(str(item).strip())
+        return out
+    return []
+
+
+def _normalize_exam_guidance(
+    exam_guidance: dict[str, Any] | None,
+    profile: dict[str, Any] | None = None,
+    course_map: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Normalize structured or intake-derived exam guidance without mutating historical counts."""
+    prof = profile if isinstance(profile, dict) else {}
+    g = exam_guidance if isinstance(exam_guidance, dict) else {}
+
+    topic_lookup: dict[str, str] = {}
+    for t in ((course_map or {}).get("topics") or ()):
+        if isinstance(t, dict) and t.get("topic_id"):
+            tid = str(t["topic_id"]).strip()
+            topic_lookup[tid.casefold()] = tid
+            title = str(t.get("title") or "").strip()
+            if title:
+                topic_lookup[title.casefold()] = tid
+
+    def _resolve_topics(tokens: list[str]) -> set[str]:
+        resolved: set[str] = set()
+        for tok in tokens:
+            low = tok.casefold()
+            if low in topic_lookup:
+                resolved.add(topic_lookup[low])
+            else:
+                matched = False
+                for key, tid in topic_lookup.items():
+                    if len(low) >= 4 and (low in key or key in low):
+                        resolved.add(tid)
+                        matched = True
+                if not matched:
+                    resolved.add(tok)
+        return resolved
+
+    prof_msg = str(
+        g.get("professor_messages")
+        if g.get("professor_messages") is not None
+        else (prof.get("professor_messages") or "")
+    ).strip()
+    if prof_msg.casefold() in {"none", "n/a", "no"}:
+        prof_msg = ""
+
+    raw_excl_topics = _split_guidance_tokens(g.get("excluded_topics")) + _split_guidance_tokens(g.get("exclusions"))
+    if not raw_excl_topics and prof.get("exclusions") is not None:
+        raw_excl_topics = _split_guidance_tokens(prof.get("exclusions"))
+    excluded_topics = _resolve_topics(raw_excl_topics)
+    excluded_families = set(_split_guidance_tokens(g.get("excluded_families")))
+
+    raw_emph_topics = _split_guidance_tokens(g.get("emphasized_topics")) + _split_guidance_tokens(g.get("priority_topics"))
+    emphasized_topics = _resolve_topics(raw_emph_topics)
+    emphasized_families = set(_split_guidance_tokens(g.get("emphasized_families")) + _split_guidance_tokens(g.get("priority_families")))
+
+    exam_format = str(g.get("exam_format") or prof.get("exam_format") or "unknown").strip() or "unknown"
+    hints = _split_guidance_tokens(g.get("hints"))
+    scope_topics = _split_guidance_tokens(g.get("scope_topics") if g.get("scope_topics") is not None else prof.get("scope_topics"))
+
+    return {
+        "professor_messages": prof_msg,
+        "emphasized_topics": sorted(emphasized_topics),
+        "emphasized_families": sorted(emphasized_families),
+        "excluded_topics": sorted(excluded_topics),
+        "excluded_families": sorted(excluded_families),
+        "exam_format": exam_format,
+        "hints": hints,
+        "scope_topics": scope_topics,
+        "has_guidance": bool(
+            prof_msg
+            or emphasized_topics
+            or emphasized_families
+            or excluded_topics
+            or excluded_families
+            or hints
+            or (exam_format.casefold() not in {"unknown", ""})
+        ),
+    }
+
+
 def rank_priorities(
     families: list[dict[str, Any]],
     frequency_matrix: dict[str, Any],
@@ -1891,6 +1989,7 @@ def rank_priorities(
     course_map: dict[str, Any] | None = None,
     curriculum_priorities: dict[str, Any] | None = None,
     profile: dict[str, Any] | None = None,
+    exam_guidance: dict[str, Any] | None = None,
     regime: dict[str, Any] | None = None,
     task_links: dict[str, list[str]] | None = None,
     omissions: dict[str, dict[str, Any]] | None = None,
@@ -1899,6 +1998,11 @@ def rank_priorities(
 ) -> dict[str, Any]:
     """Rank exercise families using reasoned tiers without hardcoded weights or fabricated probabilities (D09)."""
     prof = profile if isinstance(profile, dict) else {}
+    norm_guidance = _normalize_exam_guidance(exam_guidance, prof, course_map)
+    g_emph_topics = set(norm_guidance["emphasized_topics"])
+    g_emph_fams = set(norm_guidance["emphasized_families"])
+    g_excl_topics = set(norm_guidance["excluded_topics"])
+    g_excl_fams = set(norm_guidance["excluded_families"])
     mastered = {str(x) for x in (prof.get("mastered_topics") or ())}
     weak = {str(x) for x in (prof.get("weak_topics") or ())}
     is_no_exam = bool(
@@ -1951,18 +2055,43 @@ def rank_priorities(
                         "locator": br.get("locator"),
                     })
             omit_rec = omit_map.get(fid)
+            tids_no_exam = list(fam.get("topic_ids") or ())
+            g_excl = bool(
+                fam.get("excluded_by_guidance")
+                or fid in g_excl_fams
+                or any(t in g_excl_topics for t in tids_no_exam)
+            )
+            g_emph = (not g_excl) and bool(
+                fid in g_emph_fams or any(t in g_emph_topics for t in tids_no_exam)
+            )
+            if not omit_rec and g_excl:
+                omit_rec = {
+                    "reason": str(fam.get("exclusion_reason") or "excluded by exam guidance"),
+                    "source": "exam_guidance",
+                    "excluded_by_guidance": True,
+                }
             if omit_rec:
                 tier = "omitted"
+            elif g_emph:
+                tier = "core"
+            reason_txt = str(
+                cpri.get("tier_reason")
+                or "grounded in curriculum evidence (learning outcomes, TD repetitions, TP deliverables, rubrics, announcements)"
+            )
+            if g_excl:
+                reason_txt += "; excluded by upcoming exam guidance"
+            elif g_emph:
+                reason_txt += "; emphasized by upcoming exam guidance"
             priorities.append({
                 "family_id": fid,
                 "label": fam["label"],
-                "topic_ids": list(fam.get("topic_ids") or ()),
+                "topic_ids": tids_no_exam,
                 "tier": tier,
                 "high_value": tier in HIGH_VALUE_TIERS,
-                "tier_reason": str(
-                    cpri.get("tier_reason")
-                    or "grounded in curriculum evidence (learning outcomes, TD repetitions, TP deliverables, rubrics, announcements)"
-                ),
+                "tier_reason": reason_txt,
+                "guidance_emphasized": g_emph,
+                "guidance_excluded": g_excl,
+                "guidance_impact": "excluded" if g_excl else ("emphasized" if g_emph else "none"),
                 "prerequisites": list(fam.get("prerequisites") or ()),
                 "curriculum_evidence": copy.deepcopy(cpri.get("curriculum_evidence") or {}),
                 "historical_measures": {
@@ -2000,6 +2129,7 @@ def rank_priorities(
         priorities.sort(
             key=lambda p: (
                 tier_rank.get(p["tier"], 9),
+                0 if p.get("guidance_emphasized") else 1,
                 -sum(1 for t in p["topic_ids"] if t in weak),
                 -sum(topic_dependents.get(t, 0) for t in p["topic_ids"]),
                 p["family_id"],
@@ -2018,6 +2148,7 @@ def rank_priorities(
                 (curriculum_priorities or {}).get("evidence_disclosure")
                 or "Priorities grounded strictly in curriculum evidence; historical exam measures are unavailable."
             ),
+            "exam_guidance": norm_guidance,
             "historical_measures": {
                 "frequency": UNAVAILABLE,
                 "observed_marks": UNAVAILABLE,
@@ -2102,14 +2233,29 @@ def rank_priorities(
             })
 
         omit_rec = omit_map.get(fid)
-        if not omit_rec and fam.get("excluded_by_guidance"):
+        g_excl = bool(
+            fam.get("excluded_by_guidance")
+            or fid in g_excl_fams
+            or any(t in g_excl_topics for t in tids)
+        )
+        g_emph = (not g_excl) and bool(
+            fid in g_emph_fams or any(t in g_emph_topics for t in tids)
+        )
+        if not omit_rec and g_excl:
             omit_rec = {
                 "reason": str(fam.get("exclusion_reason") or "excluded by exam guidance"),
                 "source": "exam_guidance",
                 "excluded_by_guidance": True,
             }
+        if g_excl:
+            reasons.append("excluded by upcoming exam guidance (historical counts preserved)")
+        elif g_emph:
+            reasons.append("emphasized by upcoming exam guidance")
+
         if omit_rec:
             tier = "omitted"
+        elif g_emph:
+            tier = "core"
         elif is_mastered and not is_weak and not fam.get("is_combined"):
             tier = "optional"
         elif is_recurring or (present_sittings >= 1 and (has_marks or prereq_lev > 0 or is_weak or fam.get("is_combined"))):
@@ -2132,6 +2278,9 @@ def rank_priorities(
             "tier": tier,
             "high_value": tier in HIGH_VALUE_TIERS,
             "tier_reason": "; ".join(reasons),
+            "guidance_emphasized": g_emph,
+            "guidance_excluded": g_excl,
+            "guidance_impact": "excluded" if g_excl else ("emphasized" if g_emph else "none"),
             "prerequisites": list(fam.get("prerequisites") or ()),
             "factors": {
                 "observed_marks": {
@@ -2181,6 +2330,7 @@ def rank_priorities(
     priorities.sort(
         key=lambda p: (
             tier_rank.get(p["tier"], 9),
+            0 if p.get("guidance_emphasized") else 1,
             0 if p["factors"]["recurrence"]["is_recurring"] else 1,
             -p["factors"]["recurrence"]["present_sittings"],
             -float(p["factors"]["observed_marks"]["direct_marks"]),
@@ -2196,6 +2346,7 @@ def rank_priorities(
     return {
         "schema_version": SYNTHESIS_SCHEMA_VERSION,
         "is_no_exam": False,
+        "exam_guidance": norm_guidance,
         "priorities": priorities,
         "execution_order": exec_order,
         "coverage_gaps": coverage_gaps,
@@ -2212,6 +2363,7 @@ def synthesize_evidence(
     course_map: dict[str, Any] | None = None,
     curriculum_priorities: dict[str, Any] | None = None,
     profile: dict[str, Any] | None = None,
+    exam_guidance: dict[str, Any] | None = None,
     regime: dict[str, Any] | None = None,
     relationship_overrides: list[dict[str, Any]] | None = None,
     family_overrides: dict[str, dict[str, Any]] | None = None,
@@ -2318,6 +2470,7 @@ def synthesize_evidence(
         course_map=course_map,
         curriculum_priorities=curriculum_priorities,
         profile=profile,
+        exam_guidance=exam_guidance,
         regime=regime,
         task_links=task_links,
         omissions=omissions,
@@ -2831,6 +2984,566 @@ def render_exam_patterns_md(
     return md
 
 
+def _normalize_strategy(strategy: str | None) -> str:
+    raw = str(strategy or "80/20").strip().casefold()
+    if raw in {"a", "80/20", "80_20", "80-20", "core"}:
+        return "80/20"
+    if raw in {"b", "excellence", "full", "comprehensive"}:
+        return "Excellence"
+    raise ValueError(f"Unsupported strategy {strategy!r}; expected '80/20' (A) or 'Excellence' (B).")
+
+
+def _order_topics_prereq_first(
+    topic_ids: list[str],
+    prereqs_by_tid: dict[str, list[str]],
+    rank_index: dict[str, int],
+) -> list[str]:
+    """Place real in-scope prerequisites immediately before their dependent topics."""
+    allowed = set(topic_ids)
+    emitted: list[str] = []
+    emitted_set: set[str] = set()
+
+    def _emit(tid: str, visiting: set[str]) -> None:
+        if tid in emitted_set or tid in visiting or tid not in allowed:
+            return
+        visiting.add(tid)
+        deps = [p for p in prereqs_by_tid.get(tid, ()) if p in allowed and p not in emitted_set]
+        deps.sort(key=lambda p: (rank_index.get(p, 9999), p))
+        for dep in deps:
+            _emit(dep, visiting)
+        visiting.remove(tid)
+        emitted.append(tid)
+        emitted_set.add(tid)
+
+    for tid in topic_ids:
+        _emit(tid, set())
+    return emitted
+
+
+def _variant_learning_key(q: dict[str, Any]) -> tuple[str, tuple[str, ...]]:
+    vid = str(q.get("variant_id") or "").strip()
+    constraints = tuple(sorted(str(c).strip().casefold() for c in (q.get("constraints") or ()) if str(c).strip()))
+    return (vid, constraints)
+
+
+def _select_distinct_exam_questions(
+    questions: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Select one representative per distinct learning-value variant, ordered standard -> harder/distinct."""
+    by_key: dict[tuple[str, tuple[str, ...]], list[dict[str, Any]]] = {}
+    for q in questions:
+        if not isinstance(q, dict):
+            continue
+        if q.get("final_scope") == "out_of_scope":
+            continue
+        by_key.setdefault(_variant_learning_key(q), []).append(q)
+
+    chosen: list[tuple[tuple[int, int, int, str], dict[str, Any]]] = []
+    for key, group in by_key.items():
+        # Pick the best representative within this variant group: complete locators + most recent year
+        def _rep_score(item: dict[str, Any]) -> tuple[int, int, int, int, str]:
+            has_loc = 1 if str(item.get("source_locator") or "").strip() else 0
+            has_pages = 1 if item.get("pages") else 0
+            has_ex_sub = 1 if (item.get("exercise") and item.get("subpart")) else 0
+            year = item.get("year") if isinstance(item.get("year"), int) else 0
+            return (-has_loc, -has_pages, -has_ex_sub, -year, str(item.get("canonical_id") or ""))
+
+        group_sorted = sorted(group, key=_rep_score)
+        best = group_sorted[0]
+        # More common / simpler variant first, rarer / harder (more constraints) after
+        vid_low = key[0].casefold()
+        is_harder = 1 if any(tok in vid_low for tok in ("hard", "multi", "edge", "combined", "advanced")) else 0
+        order_key = (is_harder, -len(group), len(key[1]), key[0])
+        chosen.append((order_key, best))
+
+    chosen.sort(key=lambda pair: pair[0])
+    return [pair[1] for pair in chosen]
+
+
+def build_study_plan(
+    synthesis_products: dict[str, dict[str, Any]],
+    *,
+    strategy: str = "80/20",
+    course_map: dict[str, Any] | None = None,
+    exam_guidance: dict[str, Any] | None = None,
+    profile: dict[str, Any] | None = None,
+    root: str | Path | None = None,
+    write: bool = False,
+    owner_role: str = "parent",
+) -> dict[str, Any]:
+    """Build a budget-free, prerequisite-ordered 80/20 or Excellence study plan from synthesis & materials (#22)."""
+    if write:
+        checkpoints.require_parent_writer(owner_role, "study plan")
+        if root is None:
+            raise ValueError("root is required when write=True")
+
+    norm_strategy = _normalize_strategy(strategy)
+    tp = synthesis_products.get("topic_priorities") or {}
+    freq = synthesis_products.get("frequency_matrix") or {}
+    td_tp = synthesis_products.get("td_tp_mapping") or {}
+    qb = synthesis_products.get("question_bank") or {}
+    patterns = synthesis_products.get("exercise_patterns") or {}
+    is_no_exam = bool(tp.get("is_no_exam") or freq.get("is_no_exam"))
+
+    norm_guidance = _normalize_exam_guidance(
+        exam_guidance if exam_guidance is not None else tp.get("exam_guidance"),
+        profile,
+        course_map,
+    )
+    g_emph_topics = set(norm_guidance["emphasized_topics"])
+    g_emph_fams = set(norm_guidance["emphasized_families"])
+    g_excl_topics = set(norm_guidance["excluded_topics"])
+    g_excl_fams = set(norm_guidance["excluded_families"])
+
+    by_topic_freq = freq.get("by_topic") or {}
+    by_family_freq = freq.get("by_family") or {}
+    priorities_list = [p for p in (tp.get("priorities") or ()) if isinstance(p, dict)]
+
+    # Index course_map topics
+    cm_topics: dict[str, dict[str, Any]] = {}
+    for t in ((course_map or {}).get("topics") or ()):
+        if isinstance(t, dict) and t.get("topic_id"):
+            cm_topics[str(t["topic_id"]).strip()] = t
+
+    # Index families by topic_id
+    fams_by_tid: dict[str, list[dict[str, Any]]] = {}
+    for pri in priorities_list:
+        tids = [str(t).strip() for t in (pri.get("topic_ids") or ()) if str(t).strip()]
+        if not tids:
+            tids = [str(pri.get("family_id") or "unknown")]
+        for tid in tids:
+            fams_by_tid.setdefault(tid, []).append(pri)
+
+    all_tids = sorted(set(cm_topics.keys()) | set(by_topic_freq.keys()) | set(fams_by_tid.keys()))
+
+    # Index TD/TP bridges by family_id
+    bridges_by_fid: dict[str, list[dict[str, Any]]] = {}
+    for br in (td_tp.get("bridges") or ()):
+        if isinstance(br, dict) and br.get("family_id"):
+            bridges_by_fid.setdefault(str(br["family_id"]).strip(), []).append(br)
+
+    # Index exam questions by family_id
+    qs_by_fid: dict[str, list[dict[str, Any]]] = {}
+    for q in (qb.get("questions") or ()):
+        if isinstance(q, dict):
+            fid = _effective_family_id(q)
+            if fid:
+                qs_by_fid.setdefault(fid, []).append(q)
+
+    # Separate excluded vs in-scope topics without mutating frequency_matrix
+    excluded: list[dict[str, Any]] = []
+    in_scope_tids: list[str] = []
+    prereqs_by_tid: dict[str, list[str]] = {}
+
+    for tid in all_tids:
+        cm_t = cm_topics.get(tid) or {}
+        t_fams = fams_by_tid.get(tid, [])
+        t_freq = by_topic_freq.get(tid) or {}
+        is_excl = bool(
+            cm_t.get("excluded")
+            or tid in g_excl_topics
+            or (t_fams and all(
+                p.get("tier") == "omitted"
+                or p.get("guidance_excluded")
+                or str(p.get("family_id") or "") in g_excl_fams
+                for p in t_fams
+            ))
+        )
+        if is_excl:
+            excl_reason = (
+                str(cm_t.get("exclusion_reason") or "").strip()
+                or next(
+                    (str((p.get("omission") or {}).get("reason") or "").strip() for p in t_fams if p.get("omission")),
+                    "",
+                )
+                or "excluded by exam guidance"
+            )
+            excluded.append({
+                "topic_id": tid,
+                "title": str(cm_t.get("title") or t_freq.get("title") or tid),
+                "reason": excl_reason,
+                "excluded_by_guidance": bool(tid in g_excl_topics or any(p.get("guidance_excluded") for p in t_fams)),
+                "historical_recurrence": (
+                    {
+                        "present_sittings": t_freq.get("total_present_sittings", 0),
+                        "readable_sittings": t_freq.get("total_readable_sittings", 0),
+                    }
+                    if (not is_no_exam and t_freq)
+                    else UNAVAILABLE
+                ),
+            })
+            continue
+        in_scope_tids.append(tid)
+        raw_prereqs = list(cm_t.get("prerequisites") or ())
+        for p in t_fams:
+            for pr in (p.get("prerequisites") or ()):
+                if pr not in raw_prereqs:
+                    raw_prereqs.append(pr)
+        prereqs_by_tid[tid] = [str(p).strip() for p in raw_prereqs if str(p).strip()]
+
+    # Score and rank in-scope topics by recurrence + upcoming exam relevance (or curriculum emphasis)
+    def _topic_sort_key(tid: str) -> tuple[Any, ...]:
+        t_fams = [p for p in fams_by_tid.get(tid, []) if p.get("tier") != "omitted" and str(p.get("family_id") or "") not in g_excl_fams]
+        t_freq = by_topic_freq.get(tid) or {}
+        g_emph = bool(tid in g_emph_topics or any(p.get("guidance_emphasized") or str(p.get("family_id") or "") in g_emph_fams for p in t_fams))
+        if is_no_exam:
+            tier_map = {"core": 0, "high": 1, "partial": 2, "supporting": 2, "optional": 3}
+            best_tier = min((tier_map.get(str(p.get("tier") or "partial"), 9) for p in t_fams), default=3)
+            cm_emph = 0 if (cm_topics.get(tid) or {}).get("emphasized") else 1
+            best_rank = min((int(p.get("rank", 999)) for p in t_fams), default=999)
+            return (0 if g_emph else 1, best_tier, cm_emph, best_rank, tid)
+        present = int(t_freq.get("total_present_sittings", 0))
+        recurring = 0 if (present >= 2 or any(((by_family_freq.get(str(p.get("family_id") or "")) or {}).get("is_recurring_any_cohort")) for p in t_fams)) else 1
+        best_rank = min((int(p.get("rank", 999)) for p in t_fams), default=999)
+        return (0 if g_emph else 1, recurring, -present, best_rank, tid)
+
+    ranked_in_scope = sorted(in_scope_tids, key=_topic_sort_key)
+    rank_index = {tid: idx for idx, tid in enumerate(ranked_in_scope)}
+
+    # Identify core topic set (smallest useful core for 80/20, and shared starting core for Excellence)
+    core_seed: set[str] = set()
+    for tid in ranked_in_scope:
+        t_fams = [p for p in fams_by_tid.get(tid, []) if p.get("tier") != "omitted" and str(p.get("family_id") or "") not in g_excl_fams]
+        t_freq = by_topic_freq.get(tid) or {}
+        g_emph = bool(tid in g_emph_topics or any(p.get("guidance_emphasized") or str(p.get("family_id") or "") in g_emph_fams for p in t_fams))
+        if is_no_exam:
+            if g_emph or any(str(p.get("tier") or "") == "core" for p in t_fams):
+                core_seed.add(tid)
+        else:
+            present = int(t_freq.get("total_present_sittings", 0))
+            is_rec = present >= 2 or any(bool((by_family_freq.get(str(p.get("family_id") or "")) or {}).get("is_recurring_any_cohort")) for p in t_fams)
+            is_comb = any(bool(p.get("is_combined")) for p in t_fams)
+            is_weak = any((p.get("factors") or {}).get("current_mastery") == "weak" for p in t_fams)
+            if g_emph or is_rec or is_comb or is_weak:
+                core_seed.add(tid)
+
+    # Fallback if no topic met strict core threshold (e.g. single exam or curriculum with only 'high' topics)
+    if not core_seed and ranked_in_scope:
+        if is_no_exam:
+            high_tids = [
+                tid for tid in ranked_in_scope
+                if any(str(p.get("tier") or "") in {"core", "high"} for p in fams_by_tid.get(tid, []))
+                or (cm_topics.get(tid) or {}).get("emphasized")
+            ]
+            core_seed.update(high_tids or ranked_in_scope[:1])
+        else:
+            core_seed.add(ranked_in_scope[0])
+
+    # Pull real in-scope prerequisites of core topics into core so prerequisites always precede dependent work
+    in_scope_set = set(in_scope_tids)
+    queue = list(core_seed)
+    while queue:
+        cur = queue.pop()
+        for pr in prereqs_by_tid.get(cur, ()):
+            if pr in in_scope_set and pr not in core_seed:
+                core_seed.add(pr)
+                queue.append(pr)
+
+    core_ranked = [tid for tid in ranked_in_scope if tid in core_seed]
+    core_ordered = _order_topics_prereq_first(core_ranked, prereqs_by_tid, rank_index)
+    remaining_ranked = [tid for tid in ranked_in_scope if tid not in core_seed]
+    remaining_ordered = _order_topics_prereq_first(remaining_ranked, prereqs_by_tid, rank_index)
+
+    if norm_strategy == "Excellence":
+        active_topic_order = core_ordered + remaining_ordered
+        optional_topic_order: list[str] = []
+    else:
+        active_topic_order = core_ordered
+        optional_topic_order = remaining_ordered
+
+    gaps: list[dict[str, Any]] = []
+    seen_gap_keys: set[tuple[str, str]] = set()
+
+    def _add_gap(kind: str, target: str, detail: str) -> None:
+        key = (kind, target)
+        if key not in seen_gap_keys:
+            seen_gap_keys.add(key)
+            gaps.append({"kind": kind, "target": target, "detail": detail})
+
+    if is_no_exam:
+        _add_gap(
+            "no_past_exams",
+            "module",
+            "No past exams available; priorities use curriculum emphasis and recurrence is unavailable.",
+        )
+    else:
+        # Check indeterminate papers & zero-denominator gaps from frequency_matrix and assessments
+        total_indet = sum(int((e or {}).get("total_indeterminate_sittings", 0)) for e in by_family_freq.values())
+        unattr_indet = list(freq.get("unattributed_indeterminate_sources") or ())
+        indet_assessments = [
+            a for a in (qb.get("assessments") or ())
+            if isinstance(a, dict)
+            and (
+                str(a.get("readability") or "").strip().casefold() in {"indeterminate", "unreadable"}
+                or bool(a.get("indeterminate"))
+            )
+        ]
+        if total_indet > 0 or unattr_indet or indet_assessments:
+            _add_gap(
+                "indeterminate_exam_evidence",
+                "module",
+                f"Indeterminate or unreadable exam evidence excluded from denominators ({len(indet_assessments)} assessment(s), {len(unattr_indet)} unattributed source(s)).",
+            )
+        has_assessments = bool(qb.get("assessments"))
+        any_readable = any(int((e or {}).get("total_readable_sittings", 0)) > 0 for e in by_family_freq.values())
+        if has_assessments and not any_readable:
+            _add_gap(
+                "missing_exam_denominator",
+                "module",
+                "Past papers exist but no readable comparable sitting established a denominator.",
+            )
+
+    task_counter = 0
+
+    def _next_task_id() -> str:
+        nonlocal task_counter
+        task_counter += 1
+        return f"T{task_counter:02d}"
+
+    def _build_topic_block(tid: str, *, section: str, full_variants: bool) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        cm_t = cm_topics.get(tid) or {}
+        t_freq = by_topic_freq.get(tid) or {}
+        t_fams = [
+            p for p in fams_by_tid.get(tid, [])
+            if p.get("tier") != "omitted" and str(p.get("family_id") or "") not in g_excl_fams
+        ]
+        t_fams.sort(key=lambda p: (int(p.get("rank", 999)), str(p.get("family_id") or "")))
+        title = str(cm_t.get("title") or t_freq.get("title") or tid)
+
+        topic_tasks: list[dict[str, Any]] = []
+        extra_opt_tasks: list[dict[str, Any]] = []
+
+        # 1. Precise reading from course_map
+        reading_loc = str(cm_t.get("locator") or "").strip()
+        if reading_loc:
+            topic_tasks.append({
+                "id": _next_task_id(),
+                "kind": "read",
+                "section": section,
+                "topic_id": tid,
+                "title": f"Read {title}",
+                "source_id": cm_t.get("source_id"),
+                "source_locator": reading_loc,
+                "pages": copy.deepcopy(cm_t.get("pages")),
+                "span": str(cm_t.get("span") or "").strip() or None,
+                "worked_examples": copy.deepcopy(cm_t.get("worked_examples") or []),
+            })
+        else:
+            _add_gap("missing_reading_evidence", tid, f"No course reading locator found for topic {tid} ({title}).")
+
+        # 2. Introductory TD/TP work where useful (avoiding whole-sheet dumps by default)
+        td_candidates: list[dict[str, Any]] = []
+        seen_td: set[tuple[str, str]] = set()
+        for link in list(cm_t.get("td_links") or ()) + list(cm_t.get("tp_links") or ()):
+            if not isinstance(link, dict):
+                continue
+            loc = str(link.get("locator") or "").strip()
+            ex_id = str(link.get("exercise") or link.get("td_id") or link.get("tp_id") or "").strip()
+            if (loc, ex_id) not in seen_td and (loc or ex_id):
+                seen_td.add((loc, ex_id))
+                td_candidates.append({
+                    "source_kind": "tp" if link.get("tp_id") else "td",
+                    "source_id": link.get("source_id"),
+                    "source_locator": loc,
+                    "pages": copy.deepcopy(link.get("pages")),
+                    "span": str(link.get("span") or "").strip() or None,
+                    "exercise": str(link.get("exercise") or link.get("td_id") or link.get("tp_id") or "").strip() or None,
+                    "subpart": str(link.get("subpart") or "").strip() or None,
+                    "item_id": link.get("td_id") or link.get("tp_id"),
+                })
+        for p in t_fams:
+            fid = str(p.get("family_id") or "")
+            for br in bridges_by_fid.get(fid, ()):
+                loc = str(br.get("locator") or "").strip()
+                ex_id = str(br.get("source_ref") or "").strip()
+                if (loc, ex_id) not in seen_td and (loc or ex_id):
+                    seen_td.add((loc, ex_id))
+                    td_candidates.append({
+                        "source_kind": str(br.get("source_kind") or "td"),
+                        "source_id": br.get("source_id"),
+                        "source_locator": loc,
+                        "pages": copy.deepcopy(br.get("pages")),
+                        "span": str(br.get("span") or "").strip() or None,
+                        "exercise": ex_id or None,
+                        "subpart": str(br.get("subpart") or "").strip() or None,
+                        "item_id": ex_id or None,
+                    })
+
+        if td_candidates:
+            # In 80/20 select introductory subset (up to 2 targeted exercises); in Excellence include all distinct bridges
+            selected_td = td_candidates if full_variants else td_candidates[:2]
+            deferred_td = [] if full_variants else td_candidates[2:]
+            for cand in selected_td:
+                topic_tasks.append({
+                    "id": _next_task_id(),
+                    "kind": "td_tp",
+                    "section": section,
+                    "topic_id": tid,
+                    "title": f"Solve {cand['exercise'] or cand['source_kind'].upper()} for {title}",
+                    **cand,
+                })
+            for cand in deferred_td:
+                extra_opt_tasks.append({
+                    "id": _next_task_id(),
+                    "kind": "td_tp",
+                    "section": "optional",
+                    "topic_id": tid,
+                    "title": f"Optional {cand['exercise'] or cand['source_kind'].upper()} for {title}",
+                    **cand,
+                })
+        else:
+            _add_gap("missing_td_tp_practice", tid, f"No matching TD/TP exercise found for topic {tid} ({title}).")
+
+        # 3. Representative past questions & variations with distinct learning value
+        if not is_no_exam:
+            for p in t_fams:
+                fid = str(p.get("family_id") or "")
+                f_label = str(p.get("label") or fid)
+                distinct_qs = _select_distinct_exam_questions(qs_by_fid.get(fid, []))
+                if not distinct_qs:
+                    continue
+                for idx, q in enumerate(distinct_qs):
+                    lv = "representative" if idx == 0 else "distinct_variation"
+                    task_obj = {
+                        "id": _next_task_id(),
+                        "kind": "exam_practice",
+                        "section": section if (full_variants or idx == 0 or (idx == 1 and bool(p.get("is_combined")))) else "optional",
+                        "topic_id": tid,
+                        "family_id": fid,
+                        "title": f"Solve {f_label} ({q.get('year') or 'exam'} {q.get('exercise') or q.get('canonical_id')})",
+                        "question_id": q.get("canonical_id"),
+                        "assessment_id": q.get("canonical_assessment_id"),
+                        "year": q.get("year"),
+                        "source_locator": str(q.get("source_locator") or "").strip(),
+                        "pages": copy.deepcopy(q.get("pages")),
+                        "exercise": str(q.get("exercise") or "").strip() or None,
+                        "subpart": str(q.get("subpart") or "").strip() or None,
+                        "variant_id": str(q.get("variant_id") or "").strip() or None,
+                        "constraints": list(q.get("constraints") or ()),
+                        "learning_value": lv,
+                    }
+                    if task_obj["section"] == section:
+                        topic_tasks.append(task_obj)
+                    else:
+                        extra_opt_tasks.append(task_obj)
+
+        # Build concise recurrence summary (distinct from exam guidance)
+        if is_no_exam:
+            recurrence_summary: Any = UNAVAILABLE
+            qt_counts: list[dict[str, Any]] = []
+        else:
+            t_present = int(t_freq.get("total_present_sittings", 0))
+            t_readable = int(t_freq.get("total_readable_sittings", 0))
+            t_indet = int(t_freq.get("total_indeterminate_sittings", 0))
+            recurrence_summary = {
+                "present_sittings": t_present,
+                "readable_sittings": t_readable,
+                "indeterminate_sittings": t_indet,
+                "ratio": f"{t_present}/{t_readable}" if t_readable > 0 else INSUFFICIENT_EVIDENCE,
+            }
+            qt_counts = []
+            for p in t_fams:
+                fid = str(p.get("family_id") or "")
+                fe = by_family_freq.get(fid) or {}
+                qt_counts.append({
+                    "family_id": fid,
+                    "label": str(p.get("label") or fid),
+                    "present_sittings": int(fe.get("total_present_sittings", 0)),
+                    "readable_sittings": int(fe.get("total_readable_sittings", 0)),
+                    "guidance_emphasized": bool(p.get("guidance_emphasized")),
+                })
+
+        guidance_notes: list[str] = []
+        if tid in g_emph_topics or any(p.get("guidance_emphasized") for p in t_fams):
+            guidance_notes.append("Emphasized by upcoming exam guidance")
+        if norm_guidance["exam_format"].casefold() not in {"unknown", ""}:
+            guidance_notes.append(f"Upcoming exam format: {norm_guidance['exam_format']}")
+
+        block = {
+            "topic_id": tid,
+            "title": title,
+            "section": section,
+            "prerequisites": [pr for pr in prereqs_by_tid.get(tid, ()) if pr in in_scope_set],
+            "recurrence": recurrence_summary,
+            "question_types": qt_counts,
+            "guidance_notes": guidance_notes,
+            "tasks": topic_tasks,
+        }
+        return (block, extra_opt_tasks)
+
+    core_topics: list[dict[str, Any]] = []
+    optional_topics: list[dict[str, Any]] = []
+    all_active_tasks: list[dict[str, Any]] = []
+    all_optional_tasks: list[dict[str, Any]] = []
+
+    for pos, tid in enumerate(active_topic_order, start=1):
+        block, extra_opt = _build_topic_block(
+            tid,
+            section="core",
+            full_variants=(norm_strategy == "Excellence"),
+        )
+        block["order"] = pos
+        core_topics.append(block)
+        all_active_tasks.extend(block["tasks"])
+        all_optional_tasks.extend(extra_opt)
+
+    for pos, tid in enumerate(optional_topic_order, start=1):
+        block, extra_opt = _build_topic_block(
+            tid,
+            section="optional",
+            full_variants=True,
+        )
+        block["order"] = pos
+        optional_topics.append(block)
+        all_optional_tasks.extend(block["tasks"])
+        all_optional_tasks.extend(extra_opt)
+
+    # Propagate synthesis & course_map gaps
+    for cg in (tp.get("coverage_gaps") or ()):
+        if isinstance(cg, dict):
+            _add_gap(
+                str(cg.get("kind") or "coverage_gap"),
+                str(cg.get("family_id") or cg.get("topic_id") or "general"),
+                str(cg.get("detail") or cg.get("kind") or "coverage gap"),
+            )
+
+    plan: dict[str, Any] = {
+        "schema_version": SYNTHESIS_SCHEMA_VERSION,
+        "planning_mode": "simplified",
+        "strategy": norm_strategy,
+        "is_no_exam": is_no_exam,
+        "requires_time_budget": False,
+        "retired_features_dropped": [
+            "scheduling",
+            "time_budgets",
+            "diagnostics",
+            "solutions",
+            "mocks",
+            "reserved_questions",
+        ],
+        "exam_guidance": norm_guidance,
+        "core_topics": core_topics,
+        "optional_topics": optional_topics,
+        "tasks": all_active_tasks,
+        "optional_tasks": all_optional_tasks,
+        "excluded": excluded,
+        "gaps": gaps,
+        "evidence_disclosure": (
+            str(tp.get("evidence_disclosure") or "Priorities grounded in curriculum emphasis; recurrence is unavailable.")
+            if is_no_exam
+            else "Historical recurrence counts are preserved separately from upcoming exam guidance."
+        ),
+    }
+
+    if write and root is not None:
+        canonical_root = subject_state.resolve_subject_root(root)
+        plan_dir = subject_state.ensure_state_dir(canonical_root) / "planning"
+        plan_dir.mkdir(parents=True, exist_ok=True)
+        subject_state.atomic_write_json(plan_dir / "study-plan.json", plan)
+
+    return plan
+
+
 def build_planner_brief(
     synthesis: dict[str, dict[str, Any]],
     *,
@@ -2841,16 +3554,29 @@ def build_planner_brief(
     requested_outputs: list[str] | None = None,
     protected_ids: list[str] | set[str] | frozenset[str] | None = None,
     deeper_lookups: list[str] | None = None,
+    strategy: str | None = None,
+    exam_guidance: dict[str, Any] | None = None,
+    study_plan: dict[str, Any] | None = None,
     root: str | Path | None = None,
     write: bool = False,
     owner_role: str = "parent",
 ) -> dict[str, Any]:
-    """Build compact planner-brief JSON and Markdown with direct evidence IDs (no raw archive dumps) (D09)."""
+    """Build compact planner-brief JSON and Markdown with direct evidence IDs (no raw archive dumps) (D09, #22)."""
     if write:
         checkpoints.require_parent_writer(owner_role, "planner brief")
         if root is None:
             raise ValueError("root is required when write=True")
 
+    is_simplified = (
+        daily_budgets is None
+        and protected_ids is None
+        and (
+            study_plan is not None
+            or exam_guidance is not None
+            or strategy is not None
+            or bool((profile or {}).get("module_name"))
+        )
+    )
     held_set, snippets, _locs = _collect_protected_material(synthesis, protected_ids, None, None)
 
     tp = synthesis.get("topic_priorities") or {}
@@ -2979,38 +3705,119 @@ def build_planner_brief(
         "predicted_probability": UNAVAILABLE,
     }
 
+    prof = profile if isinstance(profile, dict) else {}
+    norm_guidance = _normalize_exam_guidance(
+        exam_guidance if exam_guidance is not None else tp.get("exam_guidance"),
+        prof,
+    )
+    resolved_strategy = _normalize_strategy(
+        strategy
+        or (study_plan.get("strategy") if isinstance(study_plan, dict) else None)
+        or prof.get("strategy")
+        or "80/20"
+    )
+    module_name = str(prof.get("module_name") or prof.get("subject") or "").strip()
+    if requested_outputs is not None:
+        resolved_outputs = list(requested_outputs)
+    elif is_simplified and module_name:
+        resolved_outputs = (
+            [f"{module_name} plan.md", f"{module_name} plan mobile.txt"]
+            if is_no_exam
+            else [f"{module_name} plan.md", f"{module_name} plan mobile.txt", f"{module_name} exam patterns.md"]
+        )
+    elif is_simplified:
+        resolved_outputs = ["plan.md", "plan mobile.txt"] if is_no_exam else ["plan.md", "plan mobile.txt", "exam patterns.md"]
+    else:
+        resolved_outputs = ["STUDY_PLAN.md", "STUDY_CHECKLIST.md", "STUDY_CHECKLIST_MOBILE.txt"]
+
+    by_topic_freq = freq.get("by_topic") or {}
+    topic_recurrence: dict[str, Any] = {}
+    for tid, t_entry in by_topic_freq.items():
+        if isinstance(t_entry, dict):
+            present = int(t_entry.get("total_present_sittings", 0))
+            readable = int(t_entry.get("total_readable_sittings", 0))
+            indet = int(t_entry.get("total_indeterminate_sittings", 0))
+            topic_recurrence[tid] = {
+                "title": t_entry.get("title", tid),
+                "present_sittings": present,
+                "readable_sittings": readable,
+                "indeterminate_sittings": indet,
+                "ratio": f"{present}/{readable}" if readable > 0 else INSUFFICIENT_EVIDENCE,
+                "excluded_by_guidance": bool(t_entry.get("excluded_by_guidance")),
+            }
+
     brief: dict[str, Any] = {
         "schema_version": SYNTHESIS_SCHEMA_VERSION,
-        "effective_profile": copy.deepcopy(profile or {}),
-        "budget_by_day": copy.deepcopy(daily_budgets if daily_budgets is not None else []),
+        "planning_mode": "simplified" if is_simplified else "legacy",
+        "strategy": resolved_strategy,
+        "effective_profile": copy.deepcopy(prof),
         "approved_scope": copy.deepcopy(approved_scope if approved_scope is not None else {}),
+        "exam_guidance": norm_guidance,
+        "topic_recurrence": topic_recurrence,
         "prerequisites": prerequisites,
         "ranked_families": ranked_families,
         "evidence_and_uncertainty": evidence_and_uncertainty,
         "representative_td_tp_locators": representative_locators,
         "grading_rules": grading_rules,
         "disputed_answers": disputed_answers,
-        "protected_ids": sorted(held_set),
         "deliberate_exclusions": deliberate_exclusions,
-        "requested_outputs": list(requested_outputs if requested_outputs is not None else ["STUDY_PLAN.md", "STUDY_CHECKLIST.md", "STUDY_CHECKLIST_MOBILE.txt"]),
+        "requested_outputs": resolved_outputs,
         "deeper_lookup_references": lookups,
     }
+    if is_simplified:
+        brief["requires_time_budget"] = False
+        brief["retired_features_dropped"] = [
+            "scheduling",
+            "time_budgets",
+            "diagnostics",
+            "solutions",
+            "mocks",
+            "reserved_questions",
+        ]
+        if isinstance(study_plan, dict):
+            brief["study_plan_summary"] = {
+                "strategy": study_plan.get("strategy"),
+                "core_topic_ids": [t.get("topic_id") for t in (study_plan.get("core_topics") or ())],
+                "optional_topic_ids": [t.get("topic_id") for t in (study_plan.get("optional_topics") or ())],
+                "core_task_count": len(study_plan.get("tasks") or ()),
+                "optional_task_count": len(study_plan.get("optional_tasks") or ()),
+                "excluded_topic_ids": [e.get("topic_id") for e in (study_plan.get("excluded") or ())],
+                "gap_count": len(study_plan.get("gaps") or ()),
+            }
+    else:
+        brief["budget_by_day"] = copy.deepcopy(daily_budgets if daily_budgets is not None else [])
+        brief["protected_ids"] = sorted(held_set)
 
     md_lines = [
         "# Planner Brief",
         "",
         "## Effective Profile",
         f"- Mode: {'no-exam curriculum route' if is_no_exam else 'evidence-synthesized exam route'}",
-        f"- Profile keys: {', '.join(sorted((profile or {}).keys())) or 'none supplied'}",
+        f"- Strategy: {resolved_strategy}",
+        f"- Profile keys: {', '.join(sorted(prof.keys())) or 'none supplied'}",
         "",
-        "## Budget By Day",
-        f"- Entries: {json.dumps(brief['budget_by_day'], ensure_ascii=False)}",
-        "",
+    ]
+    if not is_simplified:
+        md_lines.extend([
+            "## Budget By Day",
+            f"- Entries: {json.dumps(brief['budget_by_day'], ensure_ascii=False)}",
+            "",
+        ])
+    else:
+        md_lines.extend([
+            "## Exam Guidance",
+            f"- Professor messages: {_sanitize_md_inline(norm_guidance['professor_messages'] or 'none')}",
+            f"- Emphasized topics: {', '.join(norm_guidance['emphasized_topics']) or 'none'}",
+            f"- Excluded topics: {', '.join(norm_guidance['excluded_topics']) or 'none'}",
+            f"- Exam format: {_sanitize_md_inline(norm_guidance['exam_format'])}",
+            "",
+        ])
+    md_lines.extend([
         "## Approved Scope",
         f"- Scope: {json.dumps(brief['approved_scope'], ensure_ascii=False)}",
         "",
         "## Ranked Families and Prerequisites",
-    ]
+    ])
     for rf in ranked_families:
         prereq_txt = ", ".join(rf["prerequisites"]) or "none"
         md_lines.append(
@@ -3036,9 +3843,14 @@ def build_planner_brief(
         f"- Partial credit rules: {len(grading_rules['partial_credit'])}, method rules: {len(grading_rules['method_rules'])}, conventions: {len(grading_rules['notation_conventions'])}",
         f"- Disputed answers: {', '.join(str(d['canonical_id']) for d in disputed_answers) or 'none'}",
         "",
-        "## Protected IDs (details withheld)",
-        f"- {', '.join(brief['protected_ids']) or 'none'}",
-        "",
+    ])
+    if not is_simplified:
+        md_lines.extend([
+            "## Protected IDs (details withheld)",
+            f"- {', '.join(brief['protected_ids']) or 'none'}",
+            "",
+        ])
+    md_lines.extend([
         "## Deliberate Exclusions",
         f"- Count: {len(deliberate_exclusions)}",
         "",
@@ -3122,9 +3934,21 @@ def main(argv: list[str] | None = None) -> int:
     p_br = sub.add_parser("brief", help="Build compact planner-brief.json and planner-brief.md.")
     p_br.add_argument("--root", default=None)
     p_br.add_argument("--profile", default=None)
+    p_br.add_argument("--strategy", default=None)
+    p_br.add_argument("--guidance", default=None, help="Path to exam guidance JSON.")
     p_br.add_argument("--write", action="store_true")
     p_br.add_argument("--owner-role", default="parent", dest="owner_role")
     p_br.add_argument("--json", action="store_true", dest="as_json")
+
+    p_plan = sub.add_parser("plan", help="Build budget-free 80/20 or Excellence study plan under .exam-prep/planning/.")
+    p_plan.add_argument("--root", default=None)
+    p_plan.add_argument("--strategy", default="80/20")
+    p_plan.add_argument("--course-map", default=None, dest="course_map")
+    p_plan.add_argument("--profile", default=None)
+    p_plan.add_argument("--guidance", default=None, help="Path to exam guidance JSON.")
+    p_plan.add_argument("--write", action="store_true")
+    p_plan.add_argument("--owner-role", default="parent", dest="owner_role")
+    p_plan.add_argument("--json", action="store_true", dest="as_json")
 
     p_tr = sub.add_parser("validate-traceability", help="Validate D14 priority traceability.")
     p_tr.add_argument("--root", default=None)
@@ -3194,14 +4018,37 @@ def main(argv: list[str] | None = None) -> int:
             products = _load_synthesis_dir(root)
             prof_path = Path(args.profile) if args.profile else root / subject_state.STATE_DIR_NAME / "student-profile.json"
             prof = _load_json_if_exists(prof_path)
+            guidance_obj = _load_json_if_exists(Path(args.guidance)) if args.guidance else None
             brief = build_planner_brief(
                 products,
                 profile=prof,
+                strategy=args.strategy,
+                exam_guidance=guidance_obj,
                 root=root,
                 write=bool(args.write),
                 owner_role=args.owner_role,
             )
             _emit({"ok": True, "root": root.as_posix(), **brief}, as_json=args.as_json)
+            return 0
+
+        if args.command == "plan":
+            products = _load_synthesis_dir(root)
+            cm_path = Path(args.course_map) if args.course_map else root / subject_state.STATE_DIR_NAME / curriculum.COURSE_MAP_FILENAME
+            cm = _load_json_if_exists(cm_path)
+            prof_path = Path(args.profile) if args.profile else root / subject_state.STATE_DIR_NAME / "student-profile.json"
+            prof = _load_json_if_exists(prof_path)
+            guidance_obj = _load_json_if_exists(Path(args.guidance)) if args.guidance else None
+            plan = build_study_plan(
+                products,
+                strategy=args.strategy,
+                course_map=cm,
+                exam_guidance=guidance_obj,
+                profile=prof,
+                root=root,
+                write=bool(args.write),
+                owner_role=args.owner_role,
+            )
+            _emit({"ok": True, "root": root.as_posix(), **plan}, as_json=args.as_json)
             return 0
 
         if args.command == "validate-traceability":

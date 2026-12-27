@@ -32,11 +32,11 @@ Read [delegation and recovery](references/delegation.md). Scan sources non-destr
 
 ## 3. Delegate the draft, then challenge it
 
-Follow [planning](references/planning.md) and `scripts/review_flow.py`.
+Follow [planning](references/planning.md), `scripts/synthesis.py` (`plan` / `brief`), and `scripts/review_flow.py`.
 
-1. Hand the compact brief to a **fresh matching planner** (matching provider, model, and effort). Never author the first draft in the parent context.
-2. Only after a complete draft returns (and passes the `draft` gate in interactive mode), launch a **fresh independent reviewer** with original requirements, course map, evidence products, raw/excluded/merged subparts, draft, mock, and rubric (without planner self-evaluation). Challenge priorities, **family formation**, denominators, duplicates, prerequisites, math/conventions, TD/TP transfers, and mock leakage.
-3. Record `accept`, `modify`, or `reject` for every finding with evidence and time tradeoffs. Recompute affected totals and recheck priority traceability.
+1. Build a prioritized, budget-free study plan and compact brief (ranking by recurrence and upcoming exam relevance, respecting professor guidance and exclusions without mutating historical counts, placing real prerequisites immediately before dependent work, selecting precise readings, introductory TD/TP exercises, representative past questions, and distinct variations while flagging gaps; **80/20** separates core from ranked optional work, **Excellence** extends that core through the full in-scope syllabus; without exams, use curriculum emphasis; drop scheduling, diagnostics, solutions, mocks, and reserved questions from planning). Hand the compact brief to a **fresh matching planner** (matching provider, model, and effort). Never author the first draft in the parent context.
+2. Only after a complete standalone budget-free draft returns (and passes the `draft` gate in interactive mode), launch a **fresh independent reviewer** (`--simplified`) with original requirements, course map, evidence products, raw/excluded/merged subparts, draft, and rubric (without planner self-evaluation). Challenge priorities, **family formation**, denominators, duplicates, prerequisites, guidance/exclusions, task selection/locators, math/conventions, TD/TP transfers, strategy fit, and evidence gaps.
+3. Record `accept`, `modify`, or `reject` for every finding (`adjudicate --budget-free`) with reason and evidence. Recheck priority traceability, send major rewrites back to the fresh matching planner, and require independent re-review of material changes.
 4. Apply the selected final-check policy: **`automatic`** (default; fresh final checker on high-risk runs), **`always`**, or **`scripts_only`** (independent draft review still required). If a triggered check fails, record `unverified_final_check` and never report overall success or silently downgrade.
 
 ## 4. Publish and verify

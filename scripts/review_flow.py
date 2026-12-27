@@ -36,6 +36,13 @@ FINDING_REQUIRED_FIELDS: tuple[str, ...] = (
     "smallest_fix",
     "time_cut",
 )
+SIMPLIFIED_FINDING_REQUIRED_FIELDS: tuple[str, ...] = (
+    "id",
+    "impact",
+    "location",
+    "evidence",
+    "smallest_fix",
+)
 CHALLENGE_AREAS: tuple[str, ...] = (
     "priority_evidence",
     "missing_combinations",
@@ -51,6 +58,38 @@ CHALLENGE_AREAS: tuple[str, ...] = (
     "mark_totals",
     "strategy_fit",
 )
+SIMPLIFIED_CHALLENGE_AREAS: tuple[str, ...] = (
+    "priority_evidence",
+    "missing_combinations",
+    "eligibility_denominators",
+    "duplicate_handling",
+    "prerequisites",
+    "guidance_and_exclusions",
+    "task_selection_and_locators",
+    "math_correctness",
+    "method_restrictions",
+    "td_tp_transfer",
+    "source_locations",
+    "evidence_gaps",
+    "strategy_fit",
+)
+RETIRED_PLANNING_TASK_KINDS: frozenset[str] = frozenset({
+    "diagnostic",
+    "mock",
+    "solution",
+    "marking_guide",
+    "reserved_mock",
+})
+RETIRED_PLANNING_DRAFT_KEYS: frozenset[str] = frozenset({
+    "daily_totals",
+    "budget_by_day",
+    "availability_windows",
+    "mocks",
+    "reserved_questions",
+    "protected_ids",
+    "solutions",
+    "diagnostics",
+})
 FAMILY_AUDIT_CHECKS: tuple[str, ...] = (
     "false_merges",
     "missed_variants",
@@ -478,7 +517,7 @@ def _strip_self_evaluation(obj: Any, *, prefix: str = "") -> tuple[Any, list[str
     return (copy.deepcopy(obj), stripped)
 
 
-def _validate_complete_draft(draft: Any) -> dict[str, Any]:
+def _validate_complete_draft(draft: Any, *, simplified_planning: bool = False) -> dict[str, Any]:
     if not isinstance(draft, dict) or not draft:
         raise ReviewerBundleError("Complete standalone draft dict is required before launching reviewer.")
     author = str(draft.get("author_role") or "").strip().casefold()
@@ -491,19 +530,44 @@ def _validate_complete_draft(draft: Any) -> dict[str, Any]:
     }:
         raise ReviewerBundleError("Draft is marked incomplete; wait for a complete standalone draft before review.")
 
-    has_body = any(
-        isinstance(draft.get(k), str) and draft.get(k, "").strip()
-        for k in ("content", "body", "plan_md", "markdown")
-    ) or bool(draft.get("sections"))
+    is_simplified = bool(simplified_planning or str(draft.get("planning_mode") or "").strip().casefold() == "simplified")
+    has_body = (
+        any(isinstance(draft.get(k), str) and draft.get(k, "").strip() for k in ("content", "body", "plan_md", "markdown"))
+        or bool(draft.get("sections"))
+        or bool(draft.get("study_plan"))
+        or bool(draft.get("core_topics"))
+        or bool(draft.get("tasks"))
+    )
     if not has_body:
         raise ReviewerBundleError("Draft lacks standalone plan content.")
 
-    missing = [field for field in ("daily_totals", "omissions", "tradeoffs") if draft.get(field) is None]
-    if missing:
-        raise ReviewerBundleError(
-            "Complete draft must include daily_totals, omissions, and tradeoffs; missing: "
-            + ", ".join(missing)
-        )
+    if is_simplified:
+        retired_present = sorted(k for k in RETIRED_PLANNING_DRAFT_KEYS if draft.get(k) is not None)
+        if retired_present:
+            raise ReviewerBundleError(
+                "Simplified planning draft must drop retired features (scheduling, diagnostics, solutions, mocks, reserved questions); found: "
+                + ", ".join(retired_present)
+            )
+        plan_obj = draft.get("study_plan") if isinstance(draft.get("study_plan"), dict) else draft
+        for task in list(plan_obj.get("tasks") or ()) + list(plan_obj.get("optional_tasks") or ()):
+            if isinstance(task, dict):
+                tkind = str(task.get("kind") or "").strip().casefold()
+                if tkind in RETIRED_PLANNING_TASK_KINDS:
+                    raise ReviewerBundleError(
+                        f"Simplified planning draft contains retired task kind {tkind!r} ({task.get('id') or 'unnamed'})."
+                    )
+        missing = [field for field in ("omissions", "tradeoffs") if draft.get(field) is None]
+        if missing:
+            raise ReviewerBundleError(
+                "Complete simplified draft must include omissions and tradeoffs; missing: " + ", ".join(missing)
+            )
+    else:
+        missing = [field for field in ("daily_totals", "omissions", "tradeoffs") if draft.get(field) is None]
+        if missing:
+            raise ReviewerBundleError(
+                "Complete draft must include daily_totals, omissions, and tradeoffs; missing: "
+                + ", ".join(missing)
+            )
     return draft
 
 
@@ -524,16 +588,23 @@ def prepare_reviewer_bundle(
     planner_context_id: str | None = None,
     reviewer_config: dict[str, Any] | None = None,
     reviewer_context_id: str | None = None,
+    simplified_planning: bool = False,
     write: bool = False,
     owner_role: str = "parent",
 ) -> dict[str, Any]:
-    """Assemble the fresh independent reviewer bundle without planner self-evaluation (D12, D13.2-3)."""
+    """Assemble the fresh independent reviewer bundle without planner self-evaluation (D12, D13.2-3, #22)."""
     if write:
         checkpoints.require_parent_writer(owner_role, "reviewer bundle")
 
     canonical_root = subject_state.resolve_subject_root(root)
     assert_gate_approved(canonical_root, "draft", revision=revision)
-    _validate_complete_draft(draft)
+    is_simplified = bool(
+        simplified_planning
+        or (isinstance(draft, dict) and str(draft.get("planning_mode") or "").strip().casefold() == "simplified")
+    )
+    if is_simplified and mock is not None:
+        raise ReviewerBundleError("Mocks are dropped from simplified planning and cannot be included in the reviewer bundle.")
+    _validate_complete_draft(draft, simplified_planning=is_simplified)
 
     if not isinstance(student_requirements, dict) or not isinstance(course_map, dict) or not isinstance(evidence_products, dict):
         raise ReviewerBundleError(
@@ -552,6 +623,7 @@ def prepare_reviewer_bundle(
 
     bundle: dict[str, Any] = {
         "schema_version": REVIEW_FLOW_SCHEMA_VERSION,
+        "planning_mode": "simplified" if is_simplified else "legacy",
         "status": "ready_to_dispatch",
         "role": "reviewer",
         "revision": revision,
@@ -568,10 +640,10 @@ def prepare_reviewer_bundle(
         "merged_subparts": copy.deepcopy(list(merged_subparts)),
         "source_access_refs": copy.deepcopy(list(source_access_refs)),
         "draft": sanitized_draft,
-        "mock": copy.deepcopy(mock) if mock is not None else None,
+        "mock": None if is_simplified else (copy.deepcopy(mock) if mock is not None else None),
         "rubric": copy.deepcopy(rubric) if rubric is not None else None,
         "review_instructions": {
-            "challenge_areas": list(CHALLENGE_AREAS),
+            "challenge_areas": list(SIMPLIFIED_CHALLENGE_AREAS if is_simplified else CHALLENGE_AREAS),
             "family_formation_audit": {
                 "enabled": True,
                 "same_reviewer": True,
@@ -585,7 +657,7 @@ def prepare_reviewer_bundle(
                     "a separate agent for this audit."
                 ),
             },
-            "finding_schema": list(FINDING_REQUIRED_FIELDS),
+            "finding_schema": list(SIMPLIFIED_FINDING_REQUIRED_FIELDS if is_simplified else FINDING_REQUIRED_FIELDS),
             "require_checked_evidence_on_clean_review": True,
             "preserve_instructor_conventions": True,
             "do_not_rewrite_plan": True,
@@ -633,9 +705,10 @@ def validate_reviewer_output(
     *,
     require_family_audit: bool = False,
     required_family_checks: tuple[str, ...] | list[str] | None = None,
+    budget_free: bool = False,
     raise_on_error: bool = False,
 ) -> dict[str, Any]:
-    """Validate structured reviewer findings and concrete checked_evidence (D12, D13.3)."""
+    """Validate structured reviewer findings and concrete checked_evidence (D12, D13.3, #22)."""
     errors: list[str] = []
     if not isinstance(output, dict):
         errors.append("Reviewer output must be a JSON object.")
@@ -652,6 +725,7 @@ def validate_reviewer_output(
             raise ReviewerValidationError(errors)
         return res
 
+    req_fields = SIMPLIFIED_FINDING_REQUIRED_FIELDS if budget_free else FINDING_REQUIRED_FIELDS
     raw_findings = output.get("findings")
     norm_findings: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
@@ -663,7 +737,7 @@ def validate_reviewer_output(
                 errors.append(f"findings[{idx}] must be an object.")
                 continue
             missing_fields = [
-                f for f in FINDING_REQUIRED_FIELDS if not isinstance(item.get(f), str) or not item[f].strip()
+                f for f in req_fields if not isinstance(item.get(f), str) or not item[f].strip()
             ]
             if missing_fields:
                 errors.append(
@@ -857,19 +931,21 @@ def _render_decisions_md(record: dict[str, Any]) -> str:
         "",
     ]
     for dec in record["decisions"]:
+        tradeoff_part = f" | Tradeoff: {dec['time_tradeoff']}" if dec.get("time_tradeoff") else ""
         lines.append(
             f"- **{dec['finding_id']}** ({dec['disposition']}): {dec['reason']} | "
-            f"Evidence: {dec['evidence']} | Time tradeoff: {dec['time_tradeoff']}"
+            f"Evidence: {dec['evidence']}{tradeoff_part}"
         )
     if not record["decisions"]:
         lines.append("- No findings reported (clean review).")
-    lines.extend([
-        "",
-        "## Recomputed Totals",
-        f"- Before total: {record['recomputed_totals']['total_before']} min",
-        f"- After total: {record['recomputed_totals']['total_after']} min",
-        f"- Delta: {record['recomputed_totals']['delta_total']} min",
-    ])
+    if not record.get("budget_free"):
+        lines.extend([
+            "",
+            "## Recomputed Totals",
+            f"- Before total: {record['recomputed_totals']['total_before']} min",
+            f"- After total: {record['recomputed_totals']['total_after']} min",
+            f"- Delta: {record['recomputed_totals']['delta_total']} min",
+        ])
     return "\n".join(lines) + "\n"
 
 
@@ -889,15 +965,20 @@ def record_adjudication(
     revision: int = 1,
     next_revision: int | None = None,
     force_major_rewrite: bool = False,
+    budget_free: bool = False,
     write: bool = False,
     owner_role: str = "parent",
 ) -> dict[str, Any]:
-    """Record parent accept/modify/reject adjudication, recompute totals, and route follow-up (D13.4)."""
+    """Record parent accept/modify/reject adjudication, recompute totals when applicable, and route follow-up (D13.4, #22)."""
     if write:
         checkpoints.require_parent_writer(owner_role, "adjudication decisions")
 
     canonical_root = subject_state.resolve_subject_root(root)
-    validated = validate_reviewer_output(review_output, raise_on_error=True)
+    is_budget_free = bool(
+        budget_free
+        or (isinstance(draft, dict) and str(draft.get("planning_mode") or "").strip().casefold() == "simplified")
+    )
+    validated = validate_reviewer_output(review_output, budget_free=is_budget_free, raise_on_error=True)
     finding_ids = [str(f["id"]).strip() for f in validated["findings"]]
     finding_set = set(finding_ids)
 
@@ -924,7 +1005,8 @@ def record_adjudication(
                 f"Decision for {fid!r} has invalid disposition {raw.get('disposition')!r}; "
                 f"expected one of {ADJUDICATION_DISPOSITIONS}."
             )
-        for req_field in ("reason", "evidence", "time_tradeoff"):
+        req_dec_fields = ("reason", "evidence") if is_budget_free else ("reason", "evidence", "time_tradeoff")
+        for req_field in req_dec_fields:
             val = raw.get(req_field)
             if not isinstance(val, str) or not val.strip():
                 raise AdjudicationError(
@@ -935,7 +1017,7 @@ def record_adjudication(
         entry["disposition"] = disp
         entry["reason"] = raw["reason"].strip()
         entry["evidence"] = raw["evidence"].strip()
-        entry["time_tradeoff"] = raw["time_tradeoff"].strip()
+        entry["time_tradeoff"] = str(raw.get("time_tradeoff") or raw.get("tradeoff") or "").strip()
         norm_decisions.append(entry)
 
     missing_fids = [fid for fid in finding_ids if fid not in seen_fids]
@@ -989,6 +1071,7 @@ def record_adjudication(
 
     record: dict[str, Any] = {
         "schema_version": REVIEW_FLOW_SCHEMA_VERSION,
+        "budget_free": is_budget_free,
         "revision": revision,
         "target_revision": target_revision,
         "clean_review": validated["clean_review"],
@@ -1225,6 +1308,7 @@ def record_final_check_outcome(
     deterministic_passed: bool = True,
     parent_semantic_verified: bool = True,
     revision: int = 1,
+    budget_free: bool = False,
     owner_role: str = "parent",
 ) -> dict[str, Any]:
     """Persist final-check outcome; never report success or downgrade on incomplete triggered checks (D13.7, D21)."""
@@ -1293,7 +1377,7 @@ def record_final_check_outcome(
             ),
         })
     elif norm_outcome == "findings_reported":
-        validated = validate_reviewer_output(findings or {}, raise_on_error=True)
+        validated = validate_reviewer_output(findings or {}, budget_free=budget_free, raise_on_error=True)
         record.update({
             "status": "adjudication_required",
             "overall_success": False,
@@ -1404,6 +1488,7 @@ def main(argv: list[str] | None = None) -> int:
     p_rev.add_argument("--root", default=None)
     p_rev.add_argument("--input", required=True, help="Path or inline JSON containing bundle inputs.")
     p_rev.add_argument("--revision", type=int, default=1)
+    p_rev.add_argument("--simplified", action="store_true", dest="simplified")
     p_rev.add_argument("--write", action="store_true")
     p_rev.add_argument("--owner-role", default="parent", dest="owner_role")
     p_rev.add_argument("--json", action="store_true", dest="as_json")
@@ -1412,6 +1497,7 @@ def main(argv: list[str] | None = None) -> int:
     p_val.add_argument("--root", default=None)
     p_val.add_argument("--review", required=True, help="Path or inline JSON for reviewer output.")
     p_val.add_argument("--require-family-audit", action="store_true", dest="require_family_audit")
+    p_val.add_argument("--budget-free", action="store_true", dest="budget_free")
     p_val.add_argument("--json", action="store_true", dest="as_json")
 
     p_adj = sub.add_parser("adjudicate", help="Record accept/modify/reject adjudication and recompute totals.")
@@ -1420,6 +1506,7 @@ def main(argv: list[str] | None = None) -> int:
     p_adj.add_argument("--decisions", required=True)
     p_adj.add_argument("--draft", default=None)
     p_adj.add_argument("--revision", type=int, default=1)
+    p_adj.add_argument("--budget-free", action="store_true", dest="budget_free")
     p_adj.add_argument("--write", action="store_true")
     p_adj.add_argument("--owner-role", default="parent", dest="owner_role")
     p_adj.add_argument("--json", action="store_true", dest="as_json")
@@ -1486,6 +1573,7 @@ def main(argv: list[str] | None = None) -> int:
                 revision=args.revision,
                 planner_context_id=data.get("planner_context_id"),
                 reviewer_config=data.get("reviewer_config"),
+                simplified_planning=bool(args.simplified),
                 write=bool(args.write),
                 owner_role=args.owner_role,
             )
@@ -1496,6 +1584,7 @@ def main(argv: list[str] | None = None) -> int:
             res = validate_reviewer_output(
                 _load_json_arg(args.review),
                 require_family_audit=bool(args.require_family_audit),
+                budget_free=bool(args.budget_free),
             )
             _emit(res, as_json=args.as_json)
             return 0 if res["ok"] else 1
@@ -1507,6 +1596,7 @@ def main(argv: list[str] | None = None) -> int:
                 decisions=_load_json_arg(args.decisions),
                 draft=_load_json_arg(args.draft),
                 revision=args.revision,
+                budget_free=bool(args.budget_free),
                 write=bool(args.write),
                 owner_role=args.owner_role,
             )
