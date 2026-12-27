@@ -26,6 +26,18 @@ LEGACY_GENERATED_NAMES: tuple[str, ...] = (
 )
 MOCK_FILE_RE = re.compile(r"^STUDY_MOCK_([A-Za-z0-9][A-Za-z0-9._-]*)\.md$")
 MARKING_FILE_RE = re.compile(r"^STUDY_MARKING_([A-Za-z0-9][A-Za-z0-9._-]*)\.md$")
+MODULE_OUTPUT_SUFFIXES: dict[str, str] = {
+    "plan": " plan.md",
+    "mobile": " plan mobile.txt",
+    "report": " exam patterns.md",
+}
+OBSOLETE_SIMPLIFIED_FIXED_NAMES: tuple[str, ...] = (
+    "STUDY_PLAN.md",
+    "STUDY_CHECKLIST.md",
+    "STUDY_CHECKLIST_MOBILE.txt",
+    "STUDY_SOLUTIONS.md",
+    "EXAM_PATTERNS.md",
+)
 
 
 class UnsafeRootError(ValueError):
@@ -67,11 +79,47 @@ def normalize_rel_posix(locator: str) -> str:
     return "/".join(parts)
 
 
+def module_output_names(module_name: str, *, include_report: bool = True) -> dict[str, str]:
+    """Return exact root-level student deliverable filenames for a confirmed module name."""
+    if not isinstance(module_name, str):
+        raise ValueError(f"Invalid module name: {module_name!r}")
+    clean = " ".join(module_name.split()).strip()
+    if (
+        not clean
+        or "/" in clean
+        or "\\" in clean
+        or clean in {".", "..", STATE_DIR_NAME}
+        or "\x00" in clean
+    ):
+        raise ValueError(f"Invalid module name for deliverable filenames: {module_name!r}")
+    names = {
+        "plan": f"{clean}{MODULE_OUTPUT_SUFFIXES['plan']}",
+        "mobile": f"{clean}{MODULE_OUTPUT_SUFFIXES['mobile']}",
+    }
+    if include_report:
+        names["report"] = f"{clean}{MODULE_OUTPUT_SUFFIXES['report']}"
+    return names
+
+
+def is_module_deliverable_name(filename: str) -> bool:
+    """Return True if filename is a root-level <Module> plan/mobile/exam patterns deliverable."""
+    if not isinstance(filename, str) or "/" in filename or "\\" in filename:
+        return False
+    for suffix in MODULE_OUTPUT_SUFFIXES.values():
+        if filename.endswith(suffix):
+            prefix = filename[: -len(suffix)]
+            if prefix.strip() and prefix == prefix.strip():
+                return True
+    return False
+
+
 def is_valid_deliverable_kind(kind: str) -> bool:
     """Return True if kind matches a supported deliverable kind."""
     if kind in FIXED_DELIVERABLE_KINDS:
         return True
-    if kind in {"STUDY_MOCK", "STUDY_MARKING"}:
+    if kind in {"STUDY_MOCK", "STUDY_MARKING", "MODULE_PLAN", "MODULE_MOBILE", "MODULE_EXAM_PATTERNS"}:
+        return True
+    if is_module_deliverable_name(kind):
         return True
     return bool(MOCK_FILE_RE.match(kind) or MARKING_FILE_RE.match(kind))
 
@@ -133,6 +181,8 @@ def is_known_deliverable_path(rel_posix: str) -> bool:
     if "/" in rel_posix:
         return False
     if rel_posix in FIXED_DELIVERABLE_KINDS or rel_posix in LEGACY_GENERATED_NAMES:
+        return True
+    if is_module_deliverable_name(rel_posix):
         return True
     return bool(MOCK_FILE_RE.match(rel_posix) or MARKING_FILE_RE.match(rel_posix))
 

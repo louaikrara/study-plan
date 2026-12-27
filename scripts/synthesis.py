@@ -10,11 +10,12 @@ from pathlib import Path
 from typing import Any
 
 try:
-    from scripts import checkpoints, curriculum, evidence, subject_state
+    from scripts import checkpoints, curriculum, evidence, markdown_lint, subject_state
 except ImportError:
     import checkpoints
     import curriculum
     import evidence
+    import markdown_lint
     import subject_state
 
 SYNTHESIS_SCHEMA_VERSION = "1.2.0"
@@ -2978,6 +2979,315 @@ def render_exam_patterns_md(
                 sha256=subject_state.sha256_file(target_path),
                 dependencies=dep_list,
                 exposure_rule="spoiler_free",
+                status="active",
+            )
+
+    return md
+
+
+def render_module_exam_patterns_md(
+    synthesis: dict[str, dict[str, Any]],
+    *,
+    module_name: str,
+    exam_guidance: dict[str, Any] | None = None,
+    root: str | Path | None = None,
+    write: bool = False,
+    register_artifact: bool = True,
+    revision: int = 1,
+    dependencies: list[str] | tuple[str, ...] = (),
+    owner_role: str = "parent",
+) -> str:
+    """Render <Module> exam patterns.md with linked evidence and guidance separated from history (#23)."""
+    report_name = subject_state.module_output_names(module_name, include_report=True)["report"]
+    if write:
+        checkpoints.require_parent_writer(owner_role, report_name)
+        if root is None:
+            raise ValueError("root is required when write=True")
+
+    tp = synthesis.get("topic_priorities") or {}
+    patterns = synthesis.get("exercise_patterns") or {}
+    freq = synthesis.get("frequency_matrix") or {}
+    qb = synthesis.get("question_bank") or {}
+    assessments = [a for a in (qb.get("assessments") or ()) if isinstance(a, dict)]
+    is_no_exam = bool(tp.get("is_no_exam") or freq.get("is_no_exam") or not assessments)
+    if is_no_exam:
+        raise ValueError("Cannot render exam patterns report when no past papers are available.")
+
+    canonical_root = Path(root).resolve() if root is not None else None
+    norm_guidance = _normalize_exam_guidance(
+        exam_guidance if exam_guidance is not None else tp.get("exam_guidance")
+    )
+    g_emph_topics = set(norm_guidance["emphasized_topics"])
+    g_excl_topics = set(norm_guidance["excluded_topics"])
+    g_emph_fams = set(norm_guidance["emphasized_families"])
+    g_excl_fams = set(norm_guidance["excluded_families"])
+
+    by_family_freq = freq.get("by_family") or {}
+    by_topic_freq = freq.get("by_topic") or {}
+    fam_by_id = {
+        str(f.get("family_id") or ""): f
+        for f in (patterns.get("families") or ())
+        if isinstance(f, dict) and f.get("family_id")
+    }
+    qs_by_fid: dict[str, list[dict[str, Any]]] = {}
+    for q in (qb.get("questions") or ()):
+        if isinstance(q, dict):
+            fid = _effective_family_id(q)
+            if fid:
+                qs_by_fid.setdefault(fid, []).append(q)
+
+    any_readable = any(int((e or {}).get("total_readable_sittings", 0)) > 0 for e in by_family_freq.values())
+    unattr_indet = list(freq.get("unattributed_indeterminate_sources") or ())
+    unreadable_assessments = [
+        a for a in assessments
+        if str(a.get("readability") or "").strip().casefold() in {"indeterminate", "unreadable"}
+        or bool(a.get("indeterminate"))
+    ]
+
+    lines: list[str] = [
+        f"# {_sanitize_md_inline(module_name)} Exam Patterns",
+        "",
+        "Detailed question-type recurrence, variants, and linked past-exam evidence.",
+        "Historical recurrence counts are reported separately from upcoming exam guidance.",
+        "",
+    ]
+
+    # Upcoming exam guidance section (distinct from historical evidence)
+    lines.extend(["## Upcoming exam guidance", ""])
+    has_guidance = False
+    if norm_guidance["exam_format"].casefold() not in {"", "unknown"}:
+        lines.append(f"- Format: {_sanitize_md_inline(norm_guidance['exam_format'])}")
+        has_guidance = True
+    if g_emph_topics or g_emph_fams:
+        labels = sorted(g_emph_topics | g_emph_fams)
+        lines.append("- Emphasized: " + ", ".join(_sanitize_md_inline(x) for x in labels))
+        has_guidance = True
+    if g_excl_topics or g_excl_fams:
+        labels = sorted(g_excl_topics | g_excl_fams)
+        lines.append("- Excluded from required work: " + ", ".join(_sanitize_md_inline(x) for x in labels))
+        has_guidance = True
+    notes = norm_guidance.get("instructor_notes")
+    if isinstance(notes, str) and notes.strip():
+        lines.append(f"- Instructor guidance: {_sanitize_md_inline(notes)}")
+        has_guidance = True
+    elif isinstance(notes, list):
+        for n in notes:
+            if str(n).strip():
+                lines.append(f"- Instructor guidance: {_sanitize_md_inline(str(n))}")
+                has_guidance = True
+    if not has_guidance:
+        lines.append("- No upcoming exam guidance supplied; priorities rely on historical evidence alone.")
+    lines.append("")
+
+    # Unusable papers / evidence gap disclosure (no fabricated ratios)
+    if not any_readable:
+        lines.extend([
+            "## Evidence gap",
+            "",
+            f"- Past papers were found ({len(assessments)} assessment(s)), but none are readable and comparable enough to establish a frequency denominator.",
+            "- No recurrence ratio is reported until readable comparable papers are supplied.",
+        ])
+        for a in unreadable_assessments:
+            ref_str = markdown_lint.format_source_ref_md(
+                a.get("source_locator"),
+                label=str(a.get("sitting_id") or a.get("canonical_assessment_id") or "unreadable paper"),
+                root=canonical_root,
+            )
+            lines.append(f"- Unreadable paper: {ref_str}")
+        for src in unattr_indet:
+            ref_str = markdown_lint.format_source_ref_md(src, root=canonical_root)
+            lines.append(f"- Unreadable source: {ref_str}")
+        lines.append("")
+        md = "\n".join(lines).rstrip() + "\n"
+        if canonical_root is not None:
+            markdown_lint.lint_markdown(md, doc_name=report_name, root=canonical_root, raise_on_error=True)
+        if write and canonical_root is not None:
+            target_path = canonical_root / report_name
+            subject_state.atomic_write_text(target_path, md)
+            if register_artifact:
+                reg = subject_state.ArtifactRegistry(canonical_root, owner_role=owner_role)
+                dep_list = list(dependencies) or [f"{SYNTHESIS_DIR_REL}/{fname}" for fname in SYNTHESIS_FILENAMES.values()]
+                reg.register(
+                    artifact_id=f"MODULE_EXAM_PATTERNS:{module_name}",
+                    kind=report_name,
+                    revision=revision,
+                    locator=report_name,
+                    sha256=subject_state.sha256_file(target_path),
+                    dependencies=dep_list,
+                    exposure_rule="public",
+                    status="active",
+                )
+        return md
+
+    # Topic historical recurrence summary (union of distinct comparable sittings)
+    if by_topic_freq:
+        lines.extend(["## Historical evidence by topic", ""])
+        for tid in sorted(by_topic_freq.keys()):
+            te = by_topic_freq[tid] or {}
+            title = _sanitize_md_inline(str(te.get("title") or tid))
+            pres = int(te.get("total_present_sittings", 0))
+            read = int(te.get("total_readable_sittings", 0))
+            indet = int(te.get("total_indeterminate_sittings", 0))
+            ratio_txt = f"{pres}/{read} exams" if read > 0 else "insufficient evidence (no readable denominator)"
+            indet_txt = f", {indet} unreadable excluded" if indet > 0 else ""
+            lines.append(f"- {title}: **{ratio_txt}**{indet_txt}")
+        lines.append("")
+
+    # Question types (including excluded ones so history stays truthful)
+    lines.extend(["## Question types", ""])
+    priorities_list = [p for p in (tp.get("priorities") or ()) if isinstance(p, dict)]
+    seen_fids: set[str] = set()
+    ordered_entries: list[tuple[dict[str, Any], str]] = []
+    for pri in priorities_list:
+        fid = str(pri.get("family_id") or "")
+        if fid and fid not in seen_fids:
+            seen_fids.add(fid)
+            ordered_entries.append((pri, fid))
+    for fid in sorted(by_family_freq.keys()):
+        if fid not in seen_fids:
+            ordered_entries.append(({"family_id": fid, "label": by_family_freq[fid].get("label", fid), "tier": "omitted", "rank": "-"}, fid))
+
+    for pri, fid in ordered_entries:
+        fam = fam_by_id.get(fid, {})
+        f_entry = by_family_freq.get(fid) or {}
+        qs = qs_by_fid.get(fid, [])
+        label = _sanitize_md_inline(str(pri.get("label") or fam.get("label") or f_entry.get("label") or fid))
+        rank = pri.get("rank", "-")
+        tier = _sanitize_md_inline(str(pri.get("tier") or "partial"))
+        tier_reason = _sanitize_md_inline(str(pri.get("tier_reason") or "evidenced priority"))
+        topic_ids = sorted({str(t).strip() for t in (pri.get("topic_ids") or fam.get("topic_ids") or ()) if str(t).strip()})
+
+        pres = int(f_entry.get("total_present_sittings", 0))
+        read = int(f_entry.get("total_readable_sittings", 0))
+        indet = int(f_entry.get("total_indeterminate_sittings", 0))
+        ratio_txt = f"{pres}/{read} exams" if read > 0 else "insufficient evidence (no readable denominator)"
+        if indet > 0:
+            ratio_txt += f" ({indet} unreadable excluded)"
+
+        sittings_set: set[str] = set()
+        years_set: set[int] = set()
+        variants_list: list[str] = []
+        seen_vars: set[str] = set()
+        for coh in (f_entry.get("cohorts") or ()):
+            for sid in (coh.get("present_sittings") or ()):
+                sittings_set.add(str(sid))
+            for yr in (coh.get("years") or ()):
+                if isinstance(yr, int):
+                    years_set.add(yr)
+            for vd in (coh.get("variant_details") or ()):
+                vid = str(vd.get("variant_id") or "").strip()
+                if vid and vid not in seen_vars:
+                    seen_vars.add(vid)
+                    c_txt = ", ".join(str(c) for c in (vd.get("constraints") or ()))
+                    variants_list.append(f"{vid} ({c_txt})" if c_txt else vid)
+        for q in qs:
+            if q.get("sitting_id"):
+                sittings_set.add(str(q["sitting_id"]))
+            if isinstance(q.get("year"), int):
+                years_set.add(q["year"])
+            vid = str(q.get("variant_id") or "").strip()
+            if vid and vid not in seen_vars:
+                seen_vars.add(vid)
+                variants_list.append(vid)
+
+        formulation = ""
+        for q in qs:
+            prompt = str(q.get("prompt") or "").strip()
+            if prompt:
+                formulation = _sanitize_md_inline(prompt)
+                break
+        if not formulation:
+            formulation = _sanitize_md_inline(str(fam.get("action") or label))
+
+        is_excl = bool(
+            pri.get("guidance_excluded")
+            or f_entry.get("excluded_by_guidance")
+            or fid in g_excl_fams
+            or any(tid in g_excl_topics for tid in topic_ids)
+        )
+        excl_reason = (
+            str((pri.get("omission") or {}).get("reason") or "").strip()
+            or str(f_entry.get("exclusion_reason") or "").strip()
+            or "excluded by upcoming exam guidance"
+        )
+        is_emph = bool(
+            pri.get("guidance_emphasized")
+            or fid in g_emph_fams
+            or any(tid in g_emph_topics for tid in topic_ids)
+        )
+
+        lines.append(f"### {rank}. {label}")
+        lines.append("")
+        if topic_ids:
+            lines.append(f"- Topic: {', '.join(_sanitize_md_inline(t) for t in topic_ids)}")
+        lines.append(f"- Priority: {tier} — {tier_reason}")
+        lines.append(f"- Historical evidence: **{ratio_txt}**")
+        if years_set:
+            lines.append(f"- Years: {', '.join(str(y) for y in sorted(years_set))}")
+        if sittings_set:
+            lines.append(f"- Sittings: {', '.join(sorted(sittings_set))}")
+        if is_excl:
+            lines.append(f"- Upcoming exam guidance: excluded from required work ({_sanitize_md_inline(excl_reason)}); historical count unchanged.")
+        elif is_emph:
+            lines.append("- Upcoming exam guidance: emphasized for upcoming exam; historical count unchanged.")
+        else:
+            lines.append("- Upcoming exam guidance: none affecting this question type.")
+        lines.append(f"- Typical formulation: {formulation}")
+        if variants_list:
+            lines.append("- Meaningful variants: " + "; ".join(_sanitize_md_inline(v) for v in variants_list))
+        else:
+            lines.append("- Meaningful variants: single observed formulation")
+
+        if qs:
+            lines.append("- Linked evidence:")
+            for q in sorted(qs, key=lambda x: (str(x.get("year") or ""), str(x.get("canonical_id") or ""))):
+                yr_label = f"{q['year']} exam" if q.get("year") else str(q.get("sitting_id") or "exam")
+                ref_md = markdown_lint.format_source_ref_md(
+                    q.get("source_locator"),
+                    label=yr_label,
+                    pages=q.get("pages"),
+                    exercise=q.get("exercise"),
+                    subpart=q.get("subpart"),
+                    root=canonical_root,
+                )
+                lines.append(f"  - {ref_md}")
+        else:
+            lines.append("- Linked evidence: Missing reference (no question locator recorded)")
+        lines.append("")
+
+    # Unreadable / indeterminate evidence gaps
+    if unreadable_assessments or unattr_indet:
+        lines.extend(["## Evidence gaps", ""])
+        for a in unreadable_assessments:
+            ref_str = markdown_lint.format_source_ref_md(
+                a.get("source_locator"),
+                label=str(a.get("sitting_id") or a.get("canonical_assessment_id") or "unreadable paper"),
+                root=canonical_root,
+            )
+            lines.append(f"- Unreadable paper excluded from denominator: {ref_str}")
+        for src in unattr_indet:
+            ref_str = markdown_lint.format_source_ref_md(src, root=canonical_root)
+            lines.append(f"- Unreadable source excluded from denominator: {ref_str}")
+        lines.append("")
+
+    md = "\n".join(lines).rstrip() + "\n"
+    if canonical_root is not None:
+        markdown_lint.lint_markdown(md, doc_name=report_name, root=canonical_root, raise_on_error=True)
+
+    if write and canonical_root is not None:
+        target_path = canonical_root / report_name
+        subject_state.atomic_write_text(target_path, md)
+        if register_artifact:
+            reg = subject_state.ArtifactRegistry(canonical_root, owner_role=owner_role)
+            dep_list = list(dependencies) or [f"{SYNTHESIS_DIR_REL}/{fname}" for fname in SYNTHESIS_FILENAMES.values()]
+            reg.register(
+                artifact_id=f"MODULE_EXAM_PATTERNS:{module_name}",
+                kind=report_name,
+                revision=revision,
+                locator=report_name,
+                sha256=subject_state.sha256_file(target_path),
+                dependencies=dep_list,
+                exposure_rule="public",
                 status="active",
             )
 

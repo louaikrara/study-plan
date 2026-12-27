@@ -25,6 +25,7 @@ _HTML_TAG_RE = re.compile(r"</?[A-Za-z][^>]*>")
 _MD_LINK_TARGET_RE = re.compile(r"\]\(([^)]*)\)")
 _VALID_MD_LINK_RE = re.compile(r"\[[^\[\]]*\]\([^)]*\)")
 _CHECKBOX_PREFIX_RE = re.compile(r"^(\s*(?:[-*+] )?)\[[xX ]\] ")
+_PDF_PAGE_FRAGMENT_RE = re.compile(r"^page=([1-9]\d*)$")
 
 
 class MarkdownLintError(ValueError):
@@ -47,9 +48,16 @@ def _violation(code: str, message: str, *, line: int | None = None, **extra: Any
     return rec
 
 
-def encode_md_link_target(path: str) -> str:
-    """Percent-encode a relative POSIX path for Markdown links (encoding '[' as %5B and ']' as %5D)."""
-    return quote(path, safe="/-._~")
+def encode_md_link_target(path: str, *, page: int | None = None) -> str:
+    """Percent-encode a relative POSIX path for Markdown links, with optional PDF #page=N target."""
+    encoded = quote(path, safe="/-._~")
+    if page is None:
+        return encoded
+    if isinstance(page, bool) or not isinstance(page, int) or page < 1:
+        raise ValueError(f"PDF page target must be a positive integer (got {page!r})")
+    if not path.lower().endswith(".pdf"):
+        raise ValueError(f"PDF page target is only supported for .pdf files (got {path!r})")
+    return f"{encoded}#page={page}"
 
 
 def format_md_display_label(path: str) -> str:
@@ -57,15 +65,112 @@ def format_md_display_label(path: str) -> str:
     return path.replace("[", "(").replace("]", ")")
 
 
-def format_md_link(path: str, label: str | None = None) -> str:
+def format_md_link(path: str, label: str | None = None, *, page: int | None = None) -> str:
     """Build a safe Markdown relative link with non-backslash bracket display and percent-encoded target."""
     display = format_md_display_label(path if label is None else label)
-    return f"[{display}]({encode_md_link_target(path)})"
+    return f"[{display}]({encode_md_link_target(path, page=page)})"
 
 
 def format_mobile_path(path: str) -> str:
     """Return a plain-text mobile path keeping literal brackets and Unicode characters intact."""
     return path
+
+
+def _is_safe_rel_locator(locator: str | None) -> str | None:
+    if not isinstance(locator, str):
+        return None
+    norm = locator.strip()
+    if not norm or "\\" in norm or norm.startswith("/"):
+        return None
+    if Path(norm).is_absolute() or Path(norm).drive:
+        return None
+    parts = [p for p in norm.split("/") if p and p != "."]
+    if not parts or ".." in parts or ".exam-prep" in parts:
+        return None
+    return "/".join(parts)
+
+
+def format_page_range(pages: Any) -> tuple[int | None, str]:
+    """Return (first_page, readable_range) for page ints, [lo, hi] lists, or {start, end} dicts."""
+    lo: int | None = None
+    hi: int | None = None
+    if isinstance(pages, int) and not isinstance(pages, bool) and pages >= 1:
+        lo = hi = pages
+    elif isinstance(pages, (list, tuple)) and len(pages) == 2:
+        a, b = pages
+        if type(a) is int and type(b) is int and 1 <= a <= b:
+            lo, hi = a, b
+    elif isinstance(pages, dict):
+        a = pages.get("start")
+        b = pages.get("end")
+        if type(a) is int and type(b) is int and 1 <= a <= b:
+            lo, hi = a, b
+    if lo is None or hi is None:
+        return (None, "")
+    return (lo, f"p. {lo}" if lo == hi else f"pp. {lo}–{hi}")
+
+
+def format_exercise_ref(exercise: str | None = None, subpart: str | None = None) -> str:
+    """Format exercise and subpart identifiers into concise readable text."""
+    parts: list[str] = []
+    if isinstance(exercise, str) and exercise.strip():
+        parts.append(" ".join(exercise.split()))
+    if isinstance(subpart, str) and subpart.strip():
+        parts.append(" ".join(subpart.split()))
+    return ", ".join(parts)
+
+
+def _format_ref_descriptor(pages: Any = None, exercise: str | None = None, subpart: str | None = None) -> tuple[int | None, str]:
+    first_page, page_text = format_page_range(pages)
+    ex_text = format_exercise_ref(exercise, subpart)
+    pieces = [p for p in (page_text, ex_text) if p]
+    return (first_page, ", ".join(pieces))
+
+
+def format_source_ref_md(
+    locator: str | None,
+    *,
+    label: str | None = None,
+    pages: Any = None,
+    exercise: str | None = None,
+    subpart: str | None = None,
+    root: Path | None = None,
+    bold: bool = False,
+) -> str:
+    """Format a validated local Markdown reference with PDF page jump, or flag missing evidence."""
+    first_page, desc = _format_ref_descriptor(pages, exercise, subpart)
+    safe_loc = _is_safe_rel_locator(locator)
+    is_valid = bool(safe_loc and (root is None or _is_valid_local_file(safe_loc, root=root)))
+    if not is_valid:
+        details = [d for d in (format_md_display_label(label.strip()) if isinstance(label, str) and label.strip() else "", desc) if d]
+        return f"Missing reference ({', '.join(details)})" if details else "Missing reference (locator unavailable)"
+    assert safe_loc is not None
+    display_label = label.strip() if isinstance(label, str) and label.strip() else Path(safe_loc).name
+    page_target = first_page if safe_loc.lower().endswith(".pdf") else None
+    link_md = format_md_link(safe_loc, label=display_label, page=page_target)
+    head = f"**{link_md}**" if bold else link_md
+    return f"{head} — {desc}" if desc else head
+
+
+def format_source_ref_plain(
+    locator: str | None,
+    *,
+    label: str | None = None,
+    pages: Any = None,
+    exercise: str | None = None,
+    subpart: str | None = None,
+    root: Path | None = None,
+) -> str:
+    """Format an identifiable plain-text mobile reference (no Markdown links, intact brackets/Unicode)."""
+    _, desc = _format_ref_descriptor(pages, exercise, subpart)
+    safe_loc = _is_safe_rel_locator(locator)
+    is_valid = bool(safe_loc and (root is None or _is_valid_local_file(safe_loc, root=root)))
+    if not is_valid:
+        details = [d for d in (label.strip() if isinstance(label, str) and label.strip() else "", desc) if d]
+        return f"Missing reference: {', '.join(details)}" if details else "Missing reference: locator unavailable"
+    assert safe_loc is not None
+    head = format_mobile_path(safe_loc)
+    return f"{head} — {desc}" if desc else head
 
 
 def _is_valid_local_file(name: str, *, root: Path | None = None) -> bool:
@@ -96,7 +201,7 @@ def _doc_policy(
         fenced_mode = "all"
     elif allow_fenced_code is False:
         fenced_mode = "none"
-    elif base in _FENCED_ALL_DOCS or _MOCK_NAME_RE.match(base) or _MARKING_NAME_RE.match(base):
+    elif base in _FENCED_ALL_DOCS or _MOCK_NAME_RE.match(base) or _MARKING_NAME_RE.match(base) or base.endswith(" exam patterns.md"):
         fenced_mode = "all"
     elif base == "STUDY_PLAN.md":
         fenced_mode = "practical_only"
@@ -366,7 +471,7 @@ def lint_markdown(
                     line=lineno,
                 )
             )
-        if "***" in masked_line:
+        if "***" in _VALID_MD_LINK_RE.sub("LINK", masked_line):
             violations.append(
                 _violation("triple_emphasis", "Triple emphasis ('***') is disallowed outside code.", line=lineno)
             )
@@ -392,8 +497,24 @@ def lint_markdown(
                 violations.append(_violation("broken_link_syntax", "Broken Markdown link syntax.", line=lineno))
             for target in targets:
                 links.append(target)
-                path = unquote(target)
-                if target != encode_md_link_target(path) or not _is_valid_local_file(path, root=root):
+                if target.count("#") > 1:
+                    violations.append(
+                        _violation("invalid_link_fragment", f"invalid link fragment {target}", line=lineno, target=target)
+                    )
+                    continue
+                if "#" in target:
+                    raw_path, fragment = target.split("#", 1)
+                else:
+                    raw_path, fragment = target, None
+                path = unquote(raw_path)
+                if fragment is not None:
+                    frag_match = _PDF_PAGE_FRAGMENT_RE.match(fragment)
+                    if not frag_match or not path.lower().endswith(".pdf"):
+                        violations.append(
+                            _violation("invalid_link_fragment", f"invalid link fragment {target}", line=lineno, target=target)
+                        )
+                        continue
+                if raw_path != encode_md_link_target(path) or not _is_valid_local_file(path, root=root):
                     violations.append(
                         _violation("invalid_local_link", f"invalid local link {target}", line=lineno, target=target)
                     )
