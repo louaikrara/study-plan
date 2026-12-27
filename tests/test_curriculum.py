@@ -715,15 +715,16 @@ class TestNoExamHostAndCLI(unittest.TestCase):
 
             caps = self._capabilities(concurrency_cap=5)
             form = intake.build_intake_form(
-                mode="advanced",
+                profile={"subject": "Linear Algebra", "no_previous_exams": True},
                 inventory=inv,
                 capabilities=caps,
-                profile={"subject": "Linear Algebra", "no_previous_exams": True},
             )
             keys = {q["key"] for q in form["questions"]}
             self.assertNotIn("role_exam_reader", keys)
             self.assertNotIn("role_difficult_scan", keys)
-            self.assertIn("role_solution_specialist", keys)
+            self.assertNotIn("role_solution_specialist", keys)
+            self.assertIn("role_course_reader", keys)
+            self.assertIn("role_td_tp_reader", keys)
 
             cmap = curriculum.build_course_map(
                 root,

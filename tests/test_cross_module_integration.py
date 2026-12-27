@@ -16,7 +16,6 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 
 class TestIntakeToDownstreamContracts(unittest.TestCase):
     def test_max_quality_self_scored_max_hints_and_answers_flow_end_to_end(self) -> None:
-        caps = make_base_capabilities()
         inventory = {
             "files": {
                 "course.md": {
@@ -35,57 +34,17 @@ class TestIntakeToDownstreamContracts(unittest.TestCase):
                 },
             }
         }
-        profile_seed = {
-            "schema_version": "1.2.0",
-            "subject": "Linear Algebra",
-            "has_exams": False,
+        # Legacy v1.2.0 downstream settings passed directly (retired from #19 intake).
+        effective = {
+            "preset": "max_quality",
+            "strategy": "A",
+            "execution": "autonomous",
+            "solution_depth": "max",
+            "answer_visibility": "hints_and_answers",
+            "diagnostic": "self_scored",
+            "max_workers": 5,
+            "retry_limit": 2,
         }
-        form = intake.build_intake_form(
-            mode="advanced",
-            profile=profile_seed,
-            inventory=inventory,
-            capabilities=caps,
-        )
-        k2n = form["key_to_number"]
-        reply = ", ".join([
-            f"{k2n['model_setup']} C",
-            f"{k2n['availability_windows']} D1 09:00-11:00 net",
-            f"{k2n['diagnostic']} C",
-            f"{k2n['strategy']} A",
-            f"{k2n['execution']} A",
-            f"{k2n['solution_depth']} C",
-            f"{k2n['answer_visibility']} C",
-            "rest defaults",
-        ])
-        parsed = intake.parse_intake_reply(form, reply, profile=profile_seed, capabilities=caps)
-        self.assertEqual(parsed["unresolved_required"], [])
-        self.assertEqual(parsed["conflicts"], [])
-
-        answers = parsed["answers"]
-        self.assertEqual(answers["model_setup"], "max_quality")
-        self.assertEqual(answers["diagnostic"], "self_scored")
-        self.assertEqual(answers["solution_depth"], "max")
-        self.assertEqual(answers["answer_visibility"], "hints_and_answers")
-
-        validated = intake.validate_model_and_consent(
-            {
-                "preset": answers["model_setup"],
-                "roles": parsed["role_selections"],
-                "strategy": answers["strategy"],
-                "execution": answers["execution"],
-                "solution_depth": answers["solution_depth"],
-                "answer_visibility": answers["answer_visibility"],
-                "diagnostic": answers["diagnostic"],
-                "max_workers": answers.get("max_workers", 5),
-                "retry_limit": answers.get("retry_limit", 2),
-            },
-            caps,
-            parsed["grants"],
-            consent=parsed["consent"],
-            has_exams=False,
-        )
-        self.assertTrue(validated["ok"], validated["blockers"])
-        effective = validated["effective_settings"]
 
         # 1. curriculum.plan_td_tp_solution_batches accepts intake solution_depth="max".
         course_map = {
@@ -290,6 +249,68 @@ class TestIntakeToDownstreamContracts(unittest.TestCase):
                 errors="replace",
             )
             self.assertEqual(verify_proc.returncode, 0, verify_proc.stdout + verify_proc.stderr)
+
+    def test_simplified_intake_one_message_flow_to_gates(self) -> None:
+        caps = make_base_capabilities()
+        inventory = {
+            "files": {
+                "course.md": {
+                    "source_id": "S1",
+                    "locator": "course.md",
+                    "role": "course",
+                    "file_type": "text",
+                    "status": "indexed",
+                },
+                "td1.md": {
+                    "source_id": "S2",
+                    "locator": "td1.md",
+                    "role": "td",
+                    "file_type": "text",
+                    "status": "indexed",
+                },
+            }
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "POO"
+            root.mkdir()
+            form = intake.build_intake_form({}, inventory, caps, root=root, persist=True)
+            self.assertEqual(form["inferred_module_name"], "POO")
+            self.assertEqual(
+                form["applicable_roles"],
+                ["course_reader", "td_tp_reader", "reviewer", "final_checker"],
+            )
+            reply = (
+                "accept suggestions, "
+                "reviewer Alpha Deep high, "
+                "strategy Excellence, "
+                "execution interactive, "
+                "language Arabic, "
+                "professor messages: Focus on inheritance, "
+                "exclusions: Serialization"
+            )
+            parsed = intake.parse_intake_reply(form, reply, {}, caps)
+            self.assertEqual(parsed["unresolved_required"], [])
+            self.assertEqual(parsed["conflicts"], [])
+
+            validated = intake.validate_model_and_consent(
+                {**parsed["answers"], "roles": parsed["role_selections"]},
+                caps,
+                parsed["grants"],
+                consent=parsed["consent"],
+                has_courses=form["has_courses"],
+                has_td_tp=form["has_td_tp"],
+                has_exams=bool(parsed["has_exams"]),
+                needs_visual_escalation=form["needs_visual_escalation"],
+                role_fallbacks=parsed["fallbacks"],
+            )
+            self.assertTrue(validated["ok"], validated["blockers"])
+            self.assertEqual(validated["effective_settings"]["module_name"], "POO")
+            self.assertEqual(validated["effective_settings"]["strategy"], "B")
+            self.assertEqual(validated["effective_settings"]["output_language"], "arabic")
+            self.assertEqual(validated["effective_settings"]["exclusions"], "Serialization")
+
+            intake.init_approval_gates(root, execution=parsed["answers"]["execution"], revision=1)
+            self.assertEqual(intake.get_gate_status(root)["current_gate"], "intake")
 
 
 class TestEvidenceToMockIsolationAuditContracts(unittest.TestCase):
