@@ -73,6 +73,15 @@ def bidi_isolate_ltr(text: str) -> str:
     return f"{LRI}{text}{PDI}"
 
 
+# Keep paired delimiters with their contents, and separators only between
+# LTR operands so punctuation belonging to Arabic prose stays outside.
+_LTR_WORD = r"[A-Za-z0-9À-ÖØ-öø-ÿ]+"
+_LTR_SEP = r"[ ._+/#–'’:,×÷^=−*-]+"
+_LTR_GROUP = rf"\({_LTR_WORD}(?:{_LTR_SEP}{_LTR_WORD})*(?:, ?(?:\.\.\.|…))?\)"
+_LTR_ATOM = rf"(?:{_LTR_WORD}|{_LTR_GROUP})"
+_LTR_EXPRESSION = re.compile(rf"{_LTR_ATOM}(?:{_LTR_SEP}{_LTR_ATOM})*[+#]*")
+
+
 def bidi_format_mixed(text: str, *, rtl: bool) -> str:
     """Isolate Latin/numeric tokens cleanly inside RTL prose without altering pure Arabic prose."""
     if not rtl or not text:
@@ -80,13 +89,16 @@ def bidi_format_mixed(text: str, *, rtl: bool) -> str:
     stripped = strip_bidi_controls(text)
     if has_arabic_text(stripped):
         # Leave the surrounding Arabic and punctuation in the paragraph direction.
-        return re.sub(
-            r"[A-Za-z0-9À-ÖØ-öø-ÿ]+(?:[ ._+/#–-]+[A-Za-z0-9À-ÖØ-öø-ÿ]+)*[+#]*",
-            lambda match: bidi_isolate_ltr(match.group()), stripped,
-        )
+        return _LTR_EXPRESSION.sub(lambda match: bidi_isolate_ltr(match.group()), stripped)
     if has_latin_text(stripped) or re.search(r"\d", stripped):
         return bidi_isolate_ltr(stripped)
     return text
+
+
+def bidi_numbered_heading(number: str | int, label: str, *, rtl: bool) -> str:
+    if rtl and has_arabic_text(label):
+        return f"{bidi_isolate_ltr(f'{number}.')} {bidi_format_mixed(label, rtl=True)}"
+    return bidi_format_mixed(f"{number}. {label}", rtl=rtl)
 
 
 def bidi_rtl_line(text: str) -> str:

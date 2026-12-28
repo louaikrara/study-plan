@@ -150,6 +150,8 @@ def _build_multilingual_fixture(
     language_mix_instructions: str | None = None,
     with_exams: bool = True,
     unusable_only: bool = False,
+    with_resit: bool = False,
+    missing_context: bool = False,
 ) -> tuple[dict, dict, dict]:
     course_file = "Courses/Course 03 [OOP] — محاضرة.pdf"
     td_file = "TD/TD 04 [Héritage].pdf"
@@ -248,6 +250,10 @@ def _build_multilingual_fixture(
             "statement_sources": [loc],
             "source_locator": loc,
         })
+        if missing_context:
+            del assessments[-1]["instructor"], assessments[-1]["syllabus_period"]
+        if with_resit and yr == 2025:
+            assessments[-1]["assessment_type"] = "resit"
         if yr in {2020, 2021, 2022, 2023, 2025}:
             questions.append({
                 "canonical_id": f"q-{yr}-ovr",
@@ -467,6 +473,7 @@ class TestMultilingualExamPatternsReport(unittest.TestCase):
             self.assertTrue(markdown_lint.lint_markdown(ar_report, doc_name="POO exam patterns.md", root=root)["ok"])
             _assert_balanced_bidi_isolates(self, ar_report, label="ar_report")
             self.assertIn("# \u200fأنماط امتحانات \u2066POO\u2069", ar_report)
+            self.assertIn("### \u200f\u20661. Method overriding\u2069", ar_report)
             self.assertIn("توجيهات الامتحان القادم", ar_report)
             self.assertIn("الأدلة التاريخية حسب الموضوع", ar_report)
             self.assertIn("أنواع الأسئلة", ar_report)
@@ -781,13 +788,52 @@ class TestMultilingualModulePublication(unittest.TestCase):
         self.assertFalse(res["ok"])
         self.assertTrue(any("bidi" in v.lower() for v in res["violations"]))
 
+    def test_cohorts_start_separate_paragraphs_in_markdown_and_lines_on_mobile(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            course, products, profile = _build_multilingual_fixture(root, with_resit=True)
+            plan = synthesis.build_study_plan(products, course_map=course, profile=profile)
+            outputs, _ = checklist.render_module_outputs(
+                module_name="POO", study_plan=plan, synthesis_products=products,
+                root=root, output_language="arabic")
+            for name, body in outputs.items():
+                with self.subTest(name=name):
+                    self.assertIn("\u2066final / Prof A / 2020-2025:\u2069", body)
+                    resit = "\u2066resit / Prof A / 2020-2025:\u2069"
+                    self.assertIn(resit, body)
+                    if "plan" in name:
+                        separator = "\n\n" if name.endswith(".md") else "\n"
+                        self.assertRegex(body, rf"4/5[^\n]*{separator}\u200f{resit}[^\n]*1/1")
+
+    def test_missing_cohort_context_limits_comparability_once_per_output(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for multiple in (False, True):
+                course, products, profile = _build_multilingual_fixture(
+                    root, missing_context=True, with_resit=multiple)
+                plan = synthesis.build_study_plan(products, course_map=course, profile=profile)
+                for language, phrase in (("english", "instructor or syllabus"),
+                                         ("french", "enseignant ou le programme"),
+                                         ("arabic", "الأستاذ أو المنهج")):
+                    outputs, _ = checklist.render_module_outputs(
+                        module_name="POO", study_plan=plan, synthesis_products=products,
+                        root=root, output_language=language)
+                    for name, body in outputs.items():
+                        with self.subTest(name=name, language=language, multiple=multiple):
+                            self.assertEqual(body.count(phrase), 1)
+                            self.assertNotIn("unknown", body)
+                            if multiple:
+                                self.assertIn("final:", body)
+                                self.assertIn("resit:", body)
+
     def test_mixed_arabic_runs_and_nonbreaking_counts_preserve_revision(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             course, products, profile = _build_multilingual_fixture(root)
-            course["topics"][0]["title"] = "شرح Java OOP بالعربية"
+            expressions = ("L'ordre des mots", "(Code: A × 20h + B)", "(List: AB, CD, ...)", "3^k × p")
+            course["topics"][0]["title"] = "شرح Java OOP بالعربية " + " ثم ".join(expressions) + " هنا"
             products["frequency_matrix"]["by_topic"]["inheritance"]["title"] = course["topics"][0]["title"]
-            products["topic_priorities"]["priorities"][0]["label"] = "تتبّع Java أثناء التنفيذ"
+            products["topic_priorities"]["priorities"][0]["label"] = "تتبّع Java أثناء التنفيذ " + " ثم ".join(expressions)
             plan = synthesis.build_study_plan(products, course_map=course, profile=profile)
             outputs, _ = checklist.render_module_outputs(
                 module_name="POO", study_plan=plan, synthesis_products=products,
@@ -796,6 +842,8 @@ class TestMultilingualModulePublication(unittest.TestCase):
                 with self.subTest(name=name):
                     self.assertIn("شرح \u2066Java OOP\u2069 بالعربية", body)
                     self.assertIn("تتبّع \u2066Java\u2069 أثناء التنفيذ", body)
+                    for expression in expressions:
+                        self.assertGreaterEqual(body.count(f"\u2066{expression}\u2069"), 2)
                     if "plan" in name:
                         self.assertEqual(body.splitlines()[1], "\u200f\u2066Revision: 12\u2069")
                         self.assertEqual(progress.parse_checklist_progress(body)["revision"], 12)

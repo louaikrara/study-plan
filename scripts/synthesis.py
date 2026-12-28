@@ -3223,6 +3223,21 @@ def exclusion_detail(reason: str, language: str) -> str:
     return reason
 
 
+def _cohort_context(cohort: dict[str, Any]) -> list[str]:
+    values = [str(cohort.get(key) or "").strip() for key in ("instructor", "syllabus_period")]
+    return [value if value.casefold() != "unknown" else "" for value in values]
+
+
+def comparability_note(freq: dict[str, Any], lang: str) -> str:
+    if all(all(_cohort_context(c)) for c in freq.get("cohort_membership", [])):
+        return ""
+    return {
+        "english": "Missing instructor or syllabus details limit comparisons across exams.",
+        "french": "Des informations manquantes sur l’enseignant ou le programme limitent la comparaison des examens.",
+        "arabic": "نقص المعلومات عن الأستاذ أو المنهج يحدّ من دقة المقارنة بين الامتحانات.",
+    }[lang]
+
+
 def _recurrence_rows(entry: dict[str, Any]) -> list[dict[str, Any]]:
     """Only comparable sittings share a ratio. Older products may only have totals."""
     cohorts = entry.get("cohorts") or []
@@ -3237,7 +3252,11 @@ def _recurrence_rows(entry: dict[str, Any]) -> list[dict[str, Any]]:
             "ratio": f"{present}/{readable}" if readable else INSUFFICIENT_EVIDENCE,
         }
         if len(cohorts) > 1:
-            row["cohort"] = " / ".join(str(cohort[key]) for key in ("assessment_type", "instructor", "syllabus_period"))
+            context = _cohort_context(cohort)
+            label = str(cohort["assessment_type"])
+            if any(context):
+                label += " / " + " / ".join(value or "—" for value in context)
+            row["cohort"] = label
         rows.append(row)
     return rows
 
@@ -3420,7 +3439,7 @@ def render_module_exam_patterns_md(
     def _ratios(entry: dict[str, Any], *, topic: bool):
         rtl, labels = (sum_rtl, tx_s) if topic else (base_rtl, tx)
         for row in _recurrence_rows(entry):
-            prefix = _tok(_sanitize_md_inline(row["cohort"]), rtl=rtl) + ": " if "cohort" in row else ""
+            prefix = _tok(_sanitize_md_inline(row["cohort"]) + ":", rtl=rtl) + " " if "cohort" in row else ""
             if not row["readable_sittings"]:
                 ratio = labels["ratio_insufficient"]
             elif rtl:
@@ -3430,6 +3449,9 @@ def render_module_exam_patterns_md(
             indet = row["indeterminate_sittings"]
             suffix = labels["indet_excl" if topic else "indet_paren"].format(indet=_tok(str(indet), rtl=rtl)) if indet else ""
             yield prefix + (f"**{ratio}**" if topic else ratio) + suffix
+
+    if note := comparability_note(freq, base_lang):
+        lines.extend([_line(note), ""])
 
     # Topic historical recurrence summary (union of distinct comparable sittings)
     if by_topic_freq:
@@ -3520,8 +3542,7 @@ def render_module_exam_patterns_md(
             or any(tid in g_emph_topics for tid in topic_ids)
         )
 
-        rank_tok = markdown_lint.bidi_isolate_ltr(f"{rank}.") if head_rtl else f"{rank}."
-        lines.append(_heading("###", f"{rank_tok} {_tok(raw_label, rtl=head_rtl)}"))
+        lines.append(_heading("###", markdown_lint.bidi_numbered_heading(rank, raw_label, rtl=head_rtl)))
         lines.append("")
         if topic_ids:
             lines.append(_bullet(tx["topic"].format(value=tx["sep"].join(_tok(_sanitize_md_inline(t)) for t in topic_ids))))

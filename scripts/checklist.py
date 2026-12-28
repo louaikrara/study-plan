@@ -1634,14 +1634,14 @@ def _format_topic_recurrence_line(
     if isinstance(rec, dict) and rec.get("cohorts"):
         lines = []
         for row in rec["cohorts"]:
-            label = markdown_lint.bidi_format_mixed(_sanitize_module_text(row["cohort"]), rtl=rtl)
+            label = markdown_lint.bidi_format_mixed(_sanitize_module_text(row["cohort"]) + ":", rtl=rtl)
             detail = _format_topic_recurrence_line(
                 {"recurrence": row, "question_types": row["question_types"]},
                 is_no_exam=False, is_unusable=is_unusable, bold=bold, lang=lang,
             )
-            line = f"{label}: {detail}"
+            line = f"{label} {detail}"
             lines.append(markdown_lint.bidi_rtl_line(line) if rtl else line)
-        return "\n".join(lines)
+        return ("\n\n" if bold else "\n").join(lines)
     if is_unusable or not isinstance(rec, dict) or int(rec.get("readable_sittings", 0)) <= 0:
         line = tx["rec_unusable"]
         return markdown_lint.bidi_rtl_line(line) if rtl else line
@@ -2025,13 +2025,14 @@ def render_module_outputs(
         notice = _base_line(tx["unusable_notice"].format(count=cnt_tok))
         plan_lines.extend([notice, ""])
         mobile_lines.extend([notice, ""])
+    elif note := synthesis.comparability_note(freq, base_lang):
+        plan_lines.extend([_base_line(note), ""])
+        mobile_lines.extend([_base_line(note), ""])
 
     def _emit_topics(topics: list[dict[str, Any]]) -> None:
         for idx, block in enumerate(topics, start=1):
             t_title = _sanitize_module_text(block.get("title") or block.get("topic_id") or f"Topic {idx}")
-            num_tok = markdown_lint.bidi_isolate_ltr(f"{idx}.") if head_rtl else f"{idx}."
-            t_disp = markdown_lint.bidi_format_mixed(t_title, rtl=head_rtl)
-            heading_text = _head_line(f"{num_tok} {t_disp}")
+            heading_text = _head_line(markdown_lint.bidi_numbered_heading(idx, t_title, rtl=head_rtl))
             rec_md = _format_topic_recurrence_line(
                 block, is_no_exam=is_no_exam, is_unusable=is_unusable, bold=True, lang=sum_lang
             )
