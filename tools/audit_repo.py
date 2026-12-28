@@ -28,6 +28,11 @@ FORBIDDEN_PATTERNS = [
 
 ALLOWED_PLACEHOLDER_WIN = re.compile(r"C:\\Users\\Student\\", re.I)
 
+STALE_LICENSE_PATTERNS = [
+    (re.compile(r"source-available", re.I), "Stale source-available license reference"),
+    (re.compile(r"No-Sale License", re.I), "Stale No-Sale License reference"),
+]
+
 PACKAGED_DIRS = ("scripts/", "references/", "assets/", "agents/")
 FORBIDDEN_WEB_PREFIXES = ("scripts/", "tests/", "tools/", ".github/")
 FORBIDDEN_WEB_DISPOSITIONS = {"runtime_helper", "development", "development_test", "release_tooling", "reference", "skill_core", "skill_metadata"}
@@ -579,8 +584,9 @@ def main(argv: list[str] | None = None) -> int:
         version = version_path.read_text(encoding="utf-8").strip().lstrip("v")
 
     tracked_files = git_ls_files(root, "--cached")
+    tracked_set = set(tracked_files)
     untracked_files = git_ls_files(root, "--others", "--exclude-standard")
-    files = sorted(set(tracked_files) | set(untracked_files))
+    files = sorted(tracked_set | set(untracked_files))
     manifest = (
         audit_manifest_and_installers(root, tracked_files, version, errors, untracked_files=untracked_files)
         if version
@@ -605,6 +611,7 @@ def main(argv: list[str] | None = None) -> int:
         if rel == "tools/audit_repo.py":
             continue
 
+        check_stale_license = p in tracked_set and rel != "CHANGELOG.md"
         for lineno, line in enumerate(text.splitlines(), start=1):
             for pattern, label in FORBIDDEN_PATTERNS:
                 if label is None:
@@ -613,6 +620,10 @@ def main(argv: list[str] | None = None) -> int:
                     if "Windows user path" in label and ALLOWED_PLACEHOLDER_WIN.search(line):
                         continue
                     errors.append(f"{rel}:{lineno}: {label}: {line.strip()[:120]}")
+            if check_stale_license:
+                for pattern, label in STALE_LICENSE_PATTERNS:
+                    if pattern.search(line):
+                        errors.append(f"{rel}:{lineno}: {label}: {line.strip()[:120]}")
 
     if version:
         audit_pinned_urls(root, files, manifest, version, errors)
@@ -648,23 +659,6 @@ def main(argv: list[str] | None = None) -> int:
         errors.append("README.md must reference the MIT License")
     if "npx " in readme_text.lower():
         errors.append("README.md contains unverified npx claim")
-
-    stale_license_patterns = [
-        (re.compile(r"source-available", re.I), "Stale source-available license reference"),
-        (re.compile(r"No-Sale License", re.I), "Stale No-Sale License reference"),
-    ]
-    for p in tracked_files:
-        rel = p.relative_to(root).as_posix()
-        if rel in {"CHANGELOG.md", "tools/audit_repo.py"}:
-            continue
-        try:
-            text = p.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError):
-            continue
-        for lineno, line in enumerate(text.splitlines(), start=1):
-            for pattern, label in stale_license_patterns:
-                if pattern.search(line):
-                    errors.append(f"{rel}:{lineno}: {label}: {line.strip()[:120]}")
 
     # Discovery metadata check
     openai_path = root / "agents" / "openai.yaml"
