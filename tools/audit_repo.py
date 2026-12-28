@@ -635,30 +635,36 @@ def main(argv: list[str] | None = None) -> int:
     else:
         license_text = " ".join(license_path.read_text(encoding="utf-8").split())
         for required_phrase in [
-            "louaikrara",
-            "https://github.com/louaikrara/study-plan",
-            "SOURCE-AVAILABLE",
-            "NOT an Open Source Initiative (OSI) approved Open Source license",
-            "USER OUTPUTS",
-            "GitHub's Terms of Service",
+            "MIT License",
+            "Copyright (c) 2026 louaikrara",
+            "Permission is hereby granted, free of charge",
+            'THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND',
         ]:
             if required_phrase not in license_text:
-                errors.append(f"LICENSE missing required clause/phrase: {required_phrase}")
-
-    notice_path = root / "NOTICE"
-    if not notice_path.is_file():
-        errors.append("Missing required repository file: NOTICE")
-    else:
-        notice_text = notice_path.read_text(encoding="utf-8")
-        for required_phrase in ["louaikrara", "https://github.com/louaikrara/study-plan", "LICENSE"]:
-            if required_phrase not in notice_text:
-                errors.append(f"NOTICE missing required attribution phrase: {required_phrase}")
+                errors.append(f"LICENSE missing required MIT clause/phrase: {required_phrase}")
 
     readme_text = (root / "README.md").read_text(encoding="utf-8") if (root / "README.md").is_file() else ""
-    if "source-available" not in readme_text.lower():
-        errors.append("README.md must clearly label the project as source-available")
+    if "mit license" not in readme_text.lower():
+        errors.append("README.md must reference the MIT License")
     if "npx " in readme_text.lower():
         errors.append("README.md contains unverified npx claim")
+
+    stale_license_patterns = [
+        (re.compile(r"source-available", re.I), "Stale source-available license reference"),
+        (re.compile(r"No-Sale License", re.I), "Stale No-Sale License reference"),
+    ]
+    for p in tracked_files:
+        rel = p.relative_to(root).as_posix()
+        if rel in {"CHANGELOG.md", "tools/audit_repo.py"}:
+            continue
+        try:
+            text = p.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        for lineno, line in enumerate(text.splitlines(), start=1):
+            for pattern, label in stale_license_patterns:
+                if pattern.search(line):
+                    errors.append(f"{rel}:{lineno}: {label}: {line.strip()[:120]}")
 
     # Discovery metadata check
     openai_path = root / "agents" / "openai.yaml"

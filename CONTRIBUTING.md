@@ -2,12 +2,11 @@
 
 Thank you for your interest in improving `study-plan`.
 
-## License Notice
+## License
 
-`study-plan` is **source-available** (not OSI open source) under the [Study-Plan Source-Available Attribution and No-Sale License (v1.0)](LICENSE).
+`study-plan` is open source under the [MIT License](LICENSE).
 
-- You may freely fork, modify, and share improvements at no charge with clear attribution to `louaikrara` and a link to `https://github.com/louaikrara/study-plan`.
-- By submitting a pull request to this repository, you agree that your contribution may be distributed under this repository's `LICENSE` while keeping your commit authorship intact in Git history.
+- By submitting a pull request to this repository, you agree that your contribution will be licensed under the repository's [MIT License](LICENSE) while keeping your commit authorship intact in Git history.
 - Do not include third-party copyrighted course notes, real exams, student data, personal contact details, or secrets in issues, examples, fixtures, or pull requests.
 
 ## Ways to Contribute

@@ -316,7 +316,6 @@ class TestValidationAndRelease(unittest.TestCase):
                     web_names,
                     [
                         "study-plan/LICENSE.txt",
-                        "study-plan/NOTICE.txt",
                         "study-plan/SKILL.md",
                     ],
                 )
@@ -329,7 +328,6 @@ class TestValidationAndRelease(unittest.TestCase):
                     (ROOT / "assets" / "web-skill" / "SKILL.md").read_bytes(),
                 )
                 self.assertEqual(zf.read("study-plan/LICENSE.txt"), (ROOT / "LICENSE").read_bytes())
-                self.assertEqual(zf.read("study-plan/NOTICE.txt"), (ROOT / "NOTICE").read_bytes())
             self.assertLess(a1["web_zip"].stat().st_size, 1_000_000)
 
             # Verify standalone release files match assets byte-for-byte
@@ -470,7 +468,7 @@ class TestValidationAndRelease(unittest.TestCase):
         guides = {
             "docs/gemini-web-guide.md": (),
             "docs/chatgpt-web-guide.md": (),
-            "docs/claude-web-guide.md": ("study-plan/SKILL.md", "study-plan/LICENSE.txt", "study-plan/NOTICE.txt"),
+            "docs/claude-web-guide.md": ("study-plan/SKILL.md", "study-plan/LICENSE.txt"),
             "docs/basic-chat-guide.md": (),
         }
         for rel, artifacts in guides.items():
