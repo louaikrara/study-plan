@@ -11,7 +11,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS = ROOT / "scripts"
-EXAMPLE = ROOT / "examples" / "synthetic-linear-algebra"
+EXAMPLE = ROOT / "tests" / "fixtures" / "v1.2.0-synthetic-linear-algebra"
 FROZEN_V11 = ROOT / "tests" / "fixtures" / "v1.1.0-synthetic-linear-algebra"
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))

@@ -899,6 +899,19 @@ class TestReviewFlowCLI(unittest.TestCase):
             encoding="utf-8",
         )
 
+    def test_final_checker_can_report_a_locator_defect_without_time_cuts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            route = review_flow.decide_final_check_route("always", draft_review_completed=True)
+            findings = {"checked_evidence": [{"target": "T01", "ref": "TD 1 p. 4", "check": "Exercise 3"}], "findings": [{
+                "id": "F1", "impact": "high", "location": "T01",
+                "evidence": "TD 1 exercise 3 starts on page 4", "smallest_fix": "Link page 4",
+            }]}
+            result = self._run("final-check-outcome", "--root", tmp, "--route", json.dumps(route),
+                               "--outcome", "findings_reported", "--findings", json.dumps(findings),
+                               "--budget-free", "--json")
+            self.assertEqual(result.returncode, 1, result.stderr + result.stdout)
+            self.assertEqual(json.loads(result.stdout)["status"], "adjudication_required")
+
     def test_cli_root_gate_route_and_unsafe_root_rejection(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "subj"

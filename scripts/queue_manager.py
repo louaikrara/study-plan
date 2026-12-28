@@ -24,6 +24,16 @@ MAX_BATCH_UNITS = 12.0
 MIN_TARGET_UNITS = 6.0
 MAX_BATCH_FILES = 5
 
+WORKER_ROLES: tuple[str, ...] = (
+    "course_reader",
+    "td_tp_reader",
+    "exam_reader",
+    "difficult_scan",
+)
+MATERIAL_WORKER_ROLES: frozenset[str] = frozenset({"course_reader", "td_tp_reader"})
+EXAM_WORKER_ROLES: frozenset[str] = frozenset({"exam_reader", "difficult_scan"})
+RETIRED_WORKER_ROLES: frozenset[str] = frozenset({"solution_specialist"})
+
 TEXT_UNIT_RATE = 1.0
 SCAN_UNIT_RATE = 2.0
 DENSE_UNIT_RATE = 3.0
@@ -77,6 +87,58 @@ def _item_base_rate(item: dict[str, Any]) -> float:
 
 def _item_is_correction(item: dict[str, Any]) -> bool:
     return bool(item.get("is_correction")) or str(item.get("role") or "").strip().casefold() == "correction"
+
+
+def _normalize_worker_role_name(raw: Any) -> str:
+    return str(raw or "").strip().casefold().replace("-", "_").replace(" ", "_")
+
+
+def _validate_worker_role(role: str, *, has_exams: bool | None = None, label: str = "batch") -> str:
+    norm = _normalize_worker_role_name(role)
+    if norm in RETIRED_WORKER_ROLES:
+        raise QueueStateError(f"Retired worker role {norm!r} cannot be dispatched ({label})")
+    if norm not in WORKER_ROLES:
+        raise ValueError(f"Unsupported worker role {role!r} ({label})")
+    if has_exams is False and norm in EXAM_WORKER_ROLES:
+        raise QueueStateError(
+            f"Exam worker role {norm!r} cannot be scheduled or dispatched when past papers are absent ({label})"
+        )
+    return norm
+
+
+def resolve_worker_role(item: dict[str, Any]) -> str:
+    """Resolve the canonical worker role for a source item."""
+    explicit = item.get("worker_role")
+    if explicit is not None and str(explicit).strip():
+        return _validate_worker_role(str(explicit), label=str(item.get("id") or item.get("locator") or "item"))
+    source_role = str(item.get("role") or "").strip().casefold()
+    if source_role == "course":
+        return "course_reader"
+    if source_role in {"td", "tp"}:
+        return "td_tp_reader"
+    if item.get("needs_visual_escalation") is True:
+        return "difficult_scan"
+    return "exam_reader"
+
+
+def _validate_role_assignments(role_assignments: dict[str, Any] | None) -> dict[str, dict[str, Any]]:
+    if not role_assignments:
+        return {}
+    if not isinstance(role_assignments, dict):
+        raise ValueError("role_assignments must be a dict mapping worker role to assignment dict")
+    cleaned: dict[str, dict[str, Any]] = {}
+    for raw_role, raw_cfg in role_assignments.items():
+        norm_role = _validate_worker_role(str(raw_role), label="role_assignments")
+        if not isinstance(raw_cfg, dict):
+            raise ValueError(f"Assignment for role {norm_role!r} must be a dict")
+        provider = raw_cfg.get("provider")
+        model_id = raw_cfg.get("model_id")
+        if not isinstance(provider, str) or not provider.strip():
+            raise ValueError(f"Assignment for role {norm_role!r} requires a non-empty provider")
+        if not isinstance(model_id, str) or not model_id.strip():
+            raise ValueError(f"Assignment for role {norm_role!r} requires a non-empty model_id")
+        cleaned[norm_role] = copy.deepcopy(raw_cfg)
+    return cleaned
 
 
 def _item_page_count(item: dict[str, Any]) -> float:
@@ -700,7 +762,9 @@ def _make_batch(batch_id: str, items: list[dict[str, Any]], *, enqueue_seq: int)
             ref = it["shared_context"].get("id")
         if ref is not None and str(ref) not in shared_refs:
             shared_refs.append(str(ref))
-    role = str(items[0].get("worker_role") or "exam_reader")
+    role = _validate_worker_role(resolve_worker_role(items[0]), label=batch_id)
+    for it in items:
+        it["worker_role"] = role
     years = [it["year"] for it in items if isinstance(it.get("year"), int) and not isinstance(it.get("year"), bool)]
     is_uncertain = any(
         bool(it.get("uncertain_scan") or it.get("needs_visual_escalation") or it.get("readability") == "uncertain")
@@ -727,52 +791,85 @@ def _make_batch(batch_id: str, items: list[dict[str, Any]], *, enqueue_seq: int)
     }
 
 
+def _split_cluster_by_worker_role(members: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
+    """Keep distinct worker roles separated while keeping escalated exam+correction pairs together."""
+    by_role: dict[str, list[dict[str, Any]]] = {}
+    for m in members:
+        role = resolve_worker_role(m)
+        rec = copy.deepcopy(m)
+        rec["worker_role"] = role
+        by_role.setdefault(role, []).append(rec)
+    if "exam_reader" in by_role and "difficult_scan" in by_role:
+        promoted = by_role.pop("exam_reader")
+        for rec in promoted:
+            rec["worker_role"] = "difficult_scan"
+        by_role["difficult_scan"].extend(promoted)
+    ordered_groups: list[list[dict[str, Any]]] = []
+    for role in WORKER_ROLES:
+        if role in by_role:
+            ordered_groups.append(by_role[role])
+    return ordered_groups
+
+
 def plan_batches(
     items: list[dict[str, Any]],
     groupings: list[Any] | None = None,
     exceptions: dict[str, Any] | None = None,
+    *,
+    has_exams: bool | None = None,
 ) -> list[dict[str, Any]]:
-    """Plan bounded reader/solution batches enforcing D04 limits, grouping, and priority."""
+    """Plan bounded reader batches enforcing D04 limits, role separation, grouping, and priority."""
+    filtered_items: list[dict[str, Any]] = []
+    for it in items:
+        role = resolve_worker_role(it)
+        if has_exams is False and role in EXAM_WORKER_ROLES:
+            continue
+        rec = copy.deepcopy(it)
+        rec["worker_role"] = role
+        filtered_items.append(rec)
+
     seen_context_ids: set[str] = set()
     raw_batches: list[dict[str, Any]] = []
     seq = 0
-    for members, is_strict, strict_id in _group_items(items, groupings):
-        if is_strict:
-            sliced_members: list[dict[str, Any]] = []
-            for m in members:
-                u = estimate_units(m, seen_context_ids=seen_context_ids)
-                rec = copy.deepcopy(m)
-                rec["id"] = str(m.get("id") or m.get("source_id") or m.get("locator"))
-                rec["units"] = u
-                rec["original_units"] = u
-                sliced_members.append(rec)
-            total_u = round(sum(float(x["units"]) for x in sliced_members), 6)
-            unique_files = {_item_file_key(x) for x in sliced_members}
-            if total_u > MAX_BATCH_UNITS or len(unique_files) > MAX_BATCH_FILES:
-                raw_exc = (exceptions or {}).get(strict_id or "") if strict_id else None
-                if raw_exc is None:
-                    for m in members:
-                        raw_exc = _lookup_exception(m, exceptions)
-                        if raw_exc is not None:
-                            break
-                exc = _validate_exception(raw_exc, label=strict_id or sliced_members[0]["id"])
-                sliced_members[0]["indivisible_exception"] = exc
-            seq += 1
-            raw_batches.append(_make_batch(f"B{seq:03d}", sliced_members, enqueue_seq=seq - 1))
-            continue
+    for cluster_members, is_strict, strict_id in _group_items(filtered_items, groupings):
+        role_groups = _split_cluster_by_worker_role(cluster_members)
+        for members in role_groups:
+            if is_strict:
+                sliced_members: list[dict[str, Any]] = []
+                for m in members:
+                    u = estimate_units(m, seen_context_ids=seen_context_ids)
+                    rec = copy.deepcopy(m)
+                    rec["id"] = str(m.get("id") or m.get("source_id") or m.get("locator"))
+                    rec["units"] = u
+                    rec["original_units"] = u
+                    sliced_members.append(rec)
+                total_u = round(sum(float(x["units"]) for x in sliced_members), 6)
+                unique_files = {_item_file_key(x) for x in sliced_members}
+                if total_u > MAX_BATCH_UNITS or len(unique_files) > MAX_BATCH_FILES:
+                    raw_exc = (exceptions or {}).get(strict_id or "") if strict_id else None
+                    if raw_exc is None:
+                        for m in members:
+                            raw_exc = _lookup_exception(m, exceptions)
+                            if raw_exc is not None:
+                                break
+                    exc = _validate_exception(raw_exc, label=strict_id or sliced_members[0]["id"])
+                    sliced_members[0]["indivisible_exception"] = exc
+                seq += 1
+                raw_batches.append(_make_batch(f"B{seq:03d}", sliced_members, enqueue_seq=seq - 1))
+                continue
 
-        group_slices: list[dict[str, Any]] = []
-        for member in members:
-            group_slices.extend(
-                _split_item_to_slices(
-                    member,
-                    seen_context_ids=seen_context_ids,
-                    exceptions=exceptions,
+            group_slices: list[dict[str, Any]] = []
+            for member in members:
+                group_slices.extend(
+                    _split_item_to_slices(
+                        member,
+                        seen_context_ids=seen_context_ids,
+                        exceptions=exceptions,
+                    )
                 )
-            )
-        for bucket in _pack_slices_into_groups(group_slices):
-            seq += 1
-            raw_batches.append(_make_batch(f"B{seq:03d}", bucket, enqueue_seq=seq - 1))
+            for bucket in _pack_slices_into_groups(group_slices):
+                seq += 1
+                raw_batches.append(_make_batch(f"B{seq:03d}", bucket, enqueue_seq=seq - 1))
 
     raw_batches.sort(key=_batch_priority_key)
     for idx, batch in enumerate(raw_batches, start=1):
@@ -876,6 +973,8 @@ class DispatchQueue:
         host_capacity: int = MAX_GLOBAL_SLOTS,
         resource_limit: int | None = None,
         delivery_mode: str = "event_driven",
+        role_assignments: dict[str, dict[str, Any]] | None = None,
+        has_exams: bool | None = None,
         owner_role: str = "parent",
         starvation_threshold: int = 3,
         run_id: str | None = None,
@@ -896,6 +995,8 @@ class DispatchQueue:
             min(MAX_GLOBAL_SLOTS, self.student_limit, self.host_capacity, self.resource_limit),
         )
         self.delivery_mode = delivery_mode
+        self.role_assignments = _validate_role_assignments(role_assignments)
+        self.has_exams = has_exams
         self.starvation_threshold = max(0, int(starvation_threshold))
         self.run_id = run_id or f"run-{uuid.uuid4().hex[:8]}"
 
@@ -927,7 +1028,11 @@ class DispatchQueue:
                 rec = copy.deepcopy(b)
                 bid = str(rec["batch_id"])
                 rec.setdefault("status", "pending")
-                rec.setdefault("role", "exam_reader")
+                rec["role"] = _validate_worker_role(
+                    str(rec.get("role") or "exam_reader"),
+                    has_exams=self.has_exams,
+                    label=bid,
+                )
                 rec.setdefault("skipped_count", 0)
                 rec.setdefault("attempt_count", 0)
                 rec.setdefault("enqueue_seq", len(self.batch_order))
@@ -960,6 +1065,8 @@ class DispatchQueue:
             min(MAX_GLOBAL_SLOTS, self.student_limit, self.host_capacity, self.resource_limit),
         )
         self.delivery_mode = str(data.get("delivery_mode") or self.delivery_mode)
+        self.role_assignments = _validate_role_assignments(data.get("role_assignments"))
+        self.has_exams = data.get("has_exams") if isinstance(data.get("has_exams"), bool) else None
         self.starvation_threshold = int(data.get("starvation_threshold", self.starvation_threshold))
         self.batches = dict(data.get("batches") or {})
         self.batch_order = list(data.get("batch_order") or list(self.batches.keys()))
@@ -1004,6 +1111,8 @@ class DispatchQueue:
             "effective_cap": self.effective_cap,
             "delivery_mode": self.delivery_mode,
             "execution_mode": self._execution_mode(),
+            "role_assignments": copy.deepcopy(self.role_assignments),
+            "has_exams": self.has_exams,
             "starvation_threshold": self.starvation_threshold,
             "peak_concurrency": self.peak_concurrency,
             "batch_order": list(self.batch_order),
@@ -1232,6 +1341,13 @@ class DispatchQueue:
                 self.batches[other_id]["skipped_count"] = self.batches[other_id].get("skipped_count", 0) + 1
 
         batch = self.batches[chosen_id]
+        role = _validate_worker_role(str(batch.get("role") or "exam_reader"), has_exams=self.has_exams, label=chosen_id)
+        assignment: dict[str, Any] | None = None
+        if self.role_assignments:
+            if role not in self.role_assignments:
+                raise QueueStateError(f"Missing configured assignment for worker role {role!r} (batch {chosen_id})")
+            assignment = copy.deepcopy(self.role_assignments[role])
+
         attempt_num = int(batch.get("attempt_count", 0)) + 1
         attempt_id = f"{chosen_id}-a{attempt_num}"
         key = idempotency_key or f"{self.run_id}:{attempt_id}:{uuid.uuid4().hex[:8]}"
@@ -1246,7 +1362,7 @@ class DispatchQueue:
         attempt: dict[str, Any] = {
             "attempt_id": attempt_id,
             "batch_id": chosen_id,
-            "role": batch.get("role", "exam_reader"),
+            "role": role,
             "status": "claimed",
             "idempotency_key": key,
             "group_id": group_id,
@@ -1257,6 +1373,8 @@ class DispatchQueue:
             "finished_at": None,
             "outcome": None,
         }
+        if assignment is not None:
+            attempt["assignment"] = assignment
         self.attempts[attempt_id] = attempt
         self.idempotency_keys.add(key)
         self.peak_concurrency = max(self.peak_concurrency, self.active_count)
@@ -1284,7 +1402,11 @@ class DispatchQueue:
         if units > MAX_BATCH_UNITS or file_count > MAX_BATCH_FILES:
             _validate_exception(rec.get("indivisible_exception"), label=bid)
         rec.setdefault("status", "pending")
-        rec.setdefault("role", "exam_reader")
+        rec["role"] = _validate_worker_role(
+            str(rec.get("role") or "exam_reader"),
+            has_exams=self.has_exams,
+            label=bid,
+        )
         rec.setdefault("skipped_count", 0)
         rec.setdefault("attempt_count", 0)
         rec.setdefault("enqueue_seq", len(self.batch_order))
@@ -1697,9 +1819,18 @@ class DispatchQueue:
         manual_required, manual_msg = self._manual_fallback_info()
         stop_reason, stop_detail = self._global_stop_blocker()
         pending_ids = self._waiting_batch_ids()
+        launched_attempts = [
+            att for att in self.attempts.values()
+            if att.get("reconcile_note") != "crash_before_launch"
+        ]
+        roles_dispatched = sorted({str(att.get("role")) for att in launched_attempts if att.get("role")})
+        exam_worker_dispatches = sum(
+            1 for att in launched_attempts if str(att.get("role")) in EXAM_WORKER_ROLES
+        )
         return {
             "run_id": self.run_id,
             "execution_mode": self._execution_mode(),
+            "has_exams": self.has_exams,
             "effective_cap": self.effective_cap,
             "peak_concurrency": self.peak_concurrency,
             "total_batches": len(self.batches),
@@ -1707,6 +1838,8 @@ class DispatchQueue:
             "pending_batch_ids": pending_ids,
             "status_counts": counts,
             "active_count": self.active_count,
+            "roles_dispatched": roles_dispatched,
+            "exam_worker_dispatches": exam_worker_dispatches,
             "pending_reconciliation": len([r for r in self.reconciliation_queue if r.get("status") == "pending"]),
             "idle_reasons": copy.deepcopy(self.idle_reasons),
             "stop_reason": stop_reason,
@@ -1760,6 +1893,14 @@ def check_run_integrity(
 
     for batch in batches:
         bid = str(batch.get("batch_id") or "unknown")
+        role_norm = _normalize_worker_role_name(batch.get("role"))
+        if role_norm in RETIRED_WORKER_ROLES:
+            violations.append({
+                "kind": "retired_worker_role",
+                "batch_id": bid,
+                "role": role_norm,
+                "detail": f"Batch {bid!r} uses retired worker role {role_norm!r}",
+            })
         units = float(batch.get("units", 0.0))
         items = batch.get("items") or []
         if items:
@@ -1874,6 +2015,8 @@ def main(argv: list[str] | None = None) -> int:
     p_plan.add_argument("--host-capacity", type=int, default=MAX_GLOBAL_SLOTS)
     p_plan.add_argument("--resource-limit", type=int, default=None)
     p_plan.add_argument("--delivery-mode", choices=["event_driven", "group_only"], default="event_driven")
+    p_plan.add_argument("--role-assignments", default=None, help="Optional JSON file mapping worker role to assignment.")
+    p_plan.add_argument("--no-exams", action="store_true", help="Skip exam_reader and difficult_scan batches.")
     p_plan.add_argument("--json", action="store_true", dest="as_json")
 
     p_status = sub.add_parser("status", help="Show persisted queue status.")
@@ -1913,7 +2056,9 @@ def main(argv: list[str] | None = None) -> int:
                 raise ValueError("plan --input must be a JSON list of items")
             groupings = _load_json_file(args.groupings) if args.groupings else None
             exceptions = _load_json_file(args.exceptions) if args.exceptions else None
-            batches = plan_batches(items, groupings=groupings, exceptions=exceptions)
+            role_assignments = _load_json_file(args.role_assignments) if args.role_assignments else None
+            has_exams = False if args.no_exams else None
+            batches = plan_batches(items, groupings=groupings, exceptions=exceptions, has_exams=has_exams)
             queue = DispatchQueue(
                 root,
                 batches=batches,
@@ -1921,6 +2066,8 @@ def main(argv: list[str] | None = None) -> int:
                 host_capacity=args.host_capacity,
                 resource_limit=args.resource_limit,
                 delivery_mode=args.delivery_mode,
+                role_assignments=role_assignments,
+                has_exams=has_exams,
             )
             payload = {
                 "ok": True,

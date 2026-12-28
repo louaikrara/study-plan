@@ -1,4 +1,4 @@
-"""Numbered Quick/Advanced intake, model-setup routing, and approval gates."""
+"""Single-message intake, per-role model routing, and approval gates."""
 from __future__ import annotations
 
 import argparse
@@ -15,14 +15,30 @@ except ImportError:
     import subject_state
 
 INTAKE_MAP_FILENAME = "intake-map.json"
-PRESETS: tuple[str, ...] = ("economy", "balanced", "max_quality", "manual")
 ROLES: tuple[str, ...] = (
+    "course_reader",
+    "td_tp_reader",
     "exam_reader",
     "difficult_scan",
-    "solution_specialist",
     "reviewer",
     "final_checker",
 )
+ROLE_LABELS: dict[str, str] = {
+    "course_reader": "Course reader",
+    "td_tp_reader": "TD/TP reader",
+    "exam_reader": "Exam reader",
+    "difficult_scan": "Difficult scan reader",
+    "reviewer": "Independent reviewer",
+    "final_checker": "Final checker",
+}
+ROLE_DESCRIPTIONS: dict[str, str] = {
+    "course_reader": "Reads course materials to map topics, prerequisites, explanations, and page ranges.",
+    "td_tp_reader": "Reads TD and TP sheets to map exercises, subparts, targeted skills, and locators.",
+    "exam_reader": "Reads past exams and corrections to extract question types, variants, and citations.",
+    "difficult_scan": "Reads difficult or handwritten exam scans that need visual support.",
+    "reviewer": "Independently reviews the draft study plan, priorities, recurrence, and references.",
+    "final_checker": "Runs the final verification check on staged deliverables.",
+}
 APPROVAL_STAGES: tuple[str, ...] = (
     "intake",
     "course_map",
@@ -33,6 +49,24 @@ APPROVAL_STAGES: tuple[str, ...] = (
 )
 _COST_TIER_ORDER: dict[str, int] = {"low": 0, "medium": 1, "high": 2}
 _EXAM_ROLES = frozenset({"exam", "correction"})
+_TD_TP_ROLES = frozenset({"td", "tp"})
+_GENERIC_FOLDER_NAMES = frozenset({
+    "tmp",
+    "temp",
+    "test",
+    "subject",
+    "module",
+    "course",
+    "courses",
+    "files",
+    "materials",
+    "exam",
+    "exams",
+    "desktop",
+    "downloads",
+    "documents",
+    "study-plan",
+})
 _LETTERS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
 
 
@@ -58,20 +92,116 @@ def save_intake_map(root: str | Path, form: dict[str, Any]) -> Path:
     return target
 
 
-def _inventory_exam_status(inventory: dict[str, Any] | None, profile: dict[str, Any]) -> tuple[bool, bool]:
-    """Return (has_exams, needs_visual_escalation)."""
-    if profile.get("has_exams") is False or profile.get("no_previous_exams") is True:
-        return (False, False)
+def _norm_name(value: Any) -> str:
+    return value.strip().casefold() if isinstance(value, str) else ""
+
+
+def _clean_text(value: Any) -> str | None:
+    if not isinstance(value, str):
+        return None
+    stripped = value.strip()
+    return stripped or None
+
+
+def infer_module_name(
+    root: str | Path | None,
+    profile: dict[str, Any] | None,
+    inventory: dict[str, Any] | None = None,
+    saved_state: dict[str, Any] | None = None,
+) -> tuple[str | None, str | None, list[str]]:
+    """Infer module name from profile, saved state, folder name, or inventory metadata.
+
+    Returns (inferred_name, source, conflict_candidates).
+    """
+    prof = profile or {}
+    state = saved_state or {}
+
+    prof_module = _clean_text(prof.get("module_name"))
+    prof_subject = _clean_text(prof.get("subject"))
+    state_name = _clean_text(state.get("subject_name"))
+
+    distinct_named: list[str] = []
+    seen_norm: set[str] = set()
+    for cand in (prof_module, prof_subject, state_name):
+        if cand is None:
+            continue
+        norm = _norm_name(cand)
+        if norm not in seen_norm:
+            seen_norm.add(norm)
+            distinct_named.append(cand)
+
+    if len(distinct_named) > 1:
+        return (None, "conflict", distinct_named)
+
+    if prof_module is not None:
+        return (prof_module, "profile", [])
+    if prof_subject is not None:
+        return (prof_subject, "profile", [])
+    if state_name is not None:
+        return (state_name, "saved_state", [])
+
+    if root is not None:
+        folder_name = Path(root).resolve(strict=False).name.strip()
+        if folder_name and _norm_name(folder_name) not in _GENERIC_FOLDER_NAMES:
+            return (folder_name, "folder", [])
+
+    inv_files = (inventory or {}).get("files") if isinstance(inventory, dict) else None
+    if isinstance(inv_files, dict):
+        meta_names: list[str] = []
+        meta_seen: set[str] = set()
+        for entry in inv_files.values():
+            if not isinstance(entry, dict):
+                continue
+            cand = _clean_text(entry.get("module_name") or entry.get("course_title"))
+            if cand is None:
+                continue
+            norm = _norm_name(cand)
+            if norm not in meta_seen:
+                meta_seen.add(norm)
+                meta_names.append(cand)
+        if len(meta_names) == 1:
+            return (meta_names[0], "metadata", [])
+        if len(meta_names) > 1:
+            return (None, "conflict", meta_names)
+
+    return (None, None, [])
+
+
+def _inventory_role_status(
+    inventory: dict[str, Any] | None,
+    profile: dict[str, Any],
+) -> tuple[bool, bool, bool, bool]:
+    """Return (has_courses, has_td_tp, has_exams, needs_visual_escalation)."""
+    explicit_no_exams = profile.get("has_exams") is False or profile.get("no_previous_exams") is True
     files = (inventory or {}).get("files") if isinstance(inventory, dict) else None
-    if not isinstance(files, dict):
-        return (bool(profile.get("has_exams", False)), bool(profile.get("needs_visual_escalation", False)))
-    exam_entries = [
-        entry
-        for entry in files.values()
-        if isinstance(entry, dict) and entry.get("role") in _EXAM_ROLES
-    ]
-    if not exam_entries:
-        return (False, False)
+    if not isinstance(files, dict) or not files:
+        has_exams = False if explicit_no_exams else bool(profile.get("has_exams", False))
+        needs_visual = False if not has_exams else bool(profile.get("needs_visual_escalation", False))
+        return (True, True, has_exams, needs_visual)
+
+    has_course_file = False
+    has_td_tp_file = False
+    has_ambiguous = False
+    exam_entries: list[dict[str, Any]] = []
+    for entry in files.values():
+        if not isinstance(entry, dict):
+            continue
+        role = entry.get("role")
+        if role == "course":
+            has_course_file = True
+        elif role in _TD_TP_ROLES:
+            has_td_tp_file = True
+        elif role in _EXAM_ROLES:
+            exam_entries.append(entry)
+        elif role == "ambiguous" or entry.get("role_ambiguous") is True:
+            has_ambiguous = True
+
+    has_courses = has_course_file or has_ambiguous
+    has_td_tp = has_td_tp_file or has_ambiguous
+
+    if explicit_no_exams or not exam_entries:
+        return (has_courses, has_td_tp, False, False)
+
     needs_visual = False
     for entry in exam_entries:
         if entry.get("needs_visual_escalation") is True:
@@ -82,23 +212,45 @@ def _inventory_exam_status(inventory: dict[str, Any] | None, profile: dict[str, 
         if entry.get("file_type") == "image":
             needs_visual = True
             break
-    return (True, needs_visual)
+    return (has_courses, has_td_tp, True, needs_visual)
+
+
+def _applicable_roles(
+    *,
+    has_courses: bool,
+    has_td_tp: bool,
+    has_exams: bool,
+    needs_visual: bool,
+) -> list[str]:
+    roles: list[str] = []
+    if has_courses:
+        roles.append("course_reader")
+    if has_td_tp:
+        roles.append("td_tp_reader")
+    if has_exams:
+        roles.append("exam_reader")
+        if needs_visual:
+            roles.append("difficult_scan")
+    roles.append("reviewer")
+    roles.append("final_checker")
+    return roles
 
 
 def _build_model_catalog(capabilities: dict[str, Any]) -> list[dict[str, Any]]:
     main = capabilities.get("main_agent") or {}
     main_provider = main.get("provider")
     catalog: list[dict[str, Any]] = []
-    for idx, raw in enumerate(capabilities.get("providers") or [], start=1):
+    for raw in capabilities.get("providers") or []:
         if not isinstance(raw, dict):
             continue
         provider = str(raw.get("provider", ""))
-        efforts = list(raw.get("supported_efforts") or [])
+        efforts = [str(e) for e in (raw.get("supported_efforts") or [])]
+        model_id = str(raw.get("model_id", ""))
+        display_name = str(raw.get("display_name") or model_id)
         catalog.append({
-            "code": f"M{idx}",
             "provider": provider,
-            "model_id": str(raw.get("model_id", "")),
-            "display_name": str(raw.get("display_name") or raw.get("model_id") or ""),
+            "model_id": model_id,
+            "display_name": display_name,
             "supported_efforts": efforts,
             "vision": raw.get("vision"),
             "cost_tier": raw.get("cost_tier"),
@@ -135,7 +287,6 @@ def _format_role_pair(entry: dict[str, Any] | None, effort: str | None) -> dict[
     if entry is None:
         return None
     return {
-        "code": entry["code"],
         "provider": entry["provider"],
         "model_id": entry["model_id"],
         "display_name": entry["display_name"],
@@ -168,77 +319,45 @@ def _select_candidate(
     return min(enumerate(candidates), key=sort_key)[1]
 
 
-def _build_presets(catalog: list[dict[str, Any]], *, has_exams: bool, needs_visual: bool) -> dict[str, dict[str, Any]]:
-    # Economy: lowest known cost_tier, minimal effort, same provider first.
-    econ_reader = _select_candidate(catalog, high_first=False) if has_exams else None
-    econ_scan = _select_candidate(catalog, high_first=False, require_vision=True) if (has_exams and needs_visual) else None
-    econ_solver = _select_candidate(catalog, high_first=False)
-    econ_reviewer = _select_candidate(
-        catalog,
-        high_first=False,
-        prefer_different_from=econ_solver["model_id"] if econ_solver else None,
-    )
+def _suggest_roles(
+    catalog: list[dict[str, Any]],
+    applicable_roles: list[str],
+) -> tuple[dict[str, dict[str, Any] | None], list[str]]:
+    """Suggest an independent supported model name and effort for each applicable role."""
+    suggestions: dict[str, dict[str, Any] | None] = {}
+    extra_limits: list[str] = []
 
-    # Balanced: fast reader, vision-capable scan, stronger solver, distinct capable reviewer.
-    bal_reader = _select_candidate(catalog, high_first=False) if has_exams else None
-    bal_scan = _select_candidate(catalog, high_first=False, require_vision=True) if (has_exams and needs_visual) else None
-    bal_solver = _select_candidate(catalog, high_first=True)
-    bal_reviewer = _select_candidate(
-        catalog,
-        high_first=True,
-        prefer_different_from=bal_solver["model_id"] if bal_solver else None,
-    )
+    reader_choice = _select_candidate(catalog, high_first=False)
+    for reader_role in ("course_reader", "td_tp_reader", "exam_reader"):
+        if reader_role in applicable_roles:
+            suggestions[reader_role] = _format_role_pair(reader_choice, _pick_effort(reader_choice, "low"))
 
-    # Maximum quality: highest known tier/capability and effort within available catalog.
-    max_reader = _select_candidate(catalog, high_first=True) if has_exams else None
-    max_scan = _select_candidate(catalog, high_first=True, require_vision=True) if (has_exams and needs_visual) else None
-    max_solver = _select_candidate(catalog, high_first=True)
-    max_reviewer = _select_candidate(
+    if "difficult_scan" in applicable_roles:
+        scan_choice = _select_candidate(catalog, high_first=False, require_vision=True)
+        suggestions["difficult_scan"] = _format_role_pair(scan_choice, _pick_effort(scan_choice, "medium"))
+        if scan_choice is None:
+            extra_limits.append("no_vision_model_available")
+
+    reviewer_choice = _select_candidate(
         catalog,
         high_first=True,
-        prefer_different_from=max_solver["model_id"] if max_solver else None,
+        prefer_different_from=reader_choice["model_id"] if reader_choice else None,
     )
+    if "reviewer" in applicable_roles:
+        suggestions["reviewer"] = _format_role_pair(reviewer_choice, _pick_effort(reviewer_choice, "medium"))
+    if "final_checker" in applicable_roles:
+        suggestions["final_checker"] = _format_role_pair(reviewer_choice, _pick_effort(reviewer_choice, "medium"))
 
-    return {
-        "economy": {
-            "label": "Economy",
-            "final_check_policy": "automatic",
-            "roles": {
-                "exam_reader": _format_role_pair(econ_reader, _pick_effort(econ_reader, "low")),
-                "difficult_scan": _format_role_pair(econ_scan, _pick_effort(econ_scan, "medium")),
-                "solution_specialist": _format_role_pair(econ_solver, _pick_effort(econ_solver, "low")),
-                "reviewer": _format_role_pair(econ_reviewer, _pick_effort(econ_reviewer, "medium")),
-                "final_checker": _format_role_pair(econ_reviewer, _pick_effort(econ_reviewer, "medium")),
-            },
-        },
-        "balanced": {
-            "label": "Balanced",
-            "final_check_policy": "automatic",
-            "roles": {
-                "exam_reader": _format_role_pair(bal_reader, _pick_effort(bal_reader, "low")),
-                "difficult_scan": _format_role_pair(bal_scan, _pick_effort(bal_scan, "medium")),
-                "solution_specialist": _format_role_pair(bal_solver, _pick_effort(bal_solver, "medium")),
-                "reviewer": _format_role_pair(bal_reviewer, _pick_effort(bal_reviewer, "medium")),
-                "final_checker": _format_role_pair(bal_reviewer, _pick_effort(bal_reviewer, "medium")),
-            },
-        },
-        "max_quality": {
-            "label": "Maximum quality",
-            "final_check_policy": "always",
-            "roles": {
-                "exam_reader": _format_role_pair(max_reader, _pick_effort(max_reader, "high")),
-                "difficult_scan": _format_role_pair(max_scan, _pick_effort(max_scan, "high")),
-                "solution_specialist": _format_role_pair(max_solver, _pick_effort(max_solver, "high")),
-                "reviewer": _format_role_pair(max_reviewer, _pick_effort(max_reviewer, "high")),
-                "final_checker": _format_role_pair(max_reviewer, _pick_effort(max_reviewer, "high")),
-            },
-        },
-        "manual": {
-            "label": "Manual",
-            "final_check_policy": "automatic",
-            "roles": {role: None for role in ROLES},
-        },
-    }
+    return (suggestions, extra_limits)
+
+
+def _format_pair_display(pair: dict[str, Any] | None) -> str:
+    if not isinstance(pair, dict):
+        return "none available"
+    name = pair.get("display_name") or pair.get("model_id") or "unknown"
+    effort = pair.get("effort")
+    effort_text = str(effort) if effort else "provider default"
+    return f"{name} {effort_text}"
 
 
 def _build_read_only_roles(capabilities: dict[str, Any]) -> tuple[list[dict[str, Any]], list[str]]:
@@ -349,8 +468,7 @@ def _make_question(
     required: bool = False,
     consent_sensitive: bool = False,
     role: str | None = None,
-    view: str = "advanced",
-    covers_net_gross: bool = False,
+    description: str | None = None,
     meta: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     q: dict[str, Any] = {
@@ -362,12 +480,11 @@ def _make_question(
         "default": default,
         "required": required,
         "consent_sensitive": consent_sensitive,
-        "view": view,
     }
     if role is not None:
         q["role"] = role
-    if covers_net_gross:
-        q["covers_net_gross"] = True
+    if description is not None:
+        q["description"] = description
     if meta:
         q["meta"] = dict(meta)
     return q
@@ -403,70 +520,135 @@ def _ambiguous_sources(inventory: dict[str, Any] | None) -> list[dict[str, Any]]
     return result
 
 
-def _additional_providers(catalog: list[dict[str, Any]], *, only_used_by: set[str] | None = None) -> list[str]:
+def _additional_providers(catalog: list[dict[str, Any]]) -> list[str]:
     providers: list[str] = []
     for entry in catalog:
         if entry["requires_sharing_consent"]:
             prov = entry["provider"]
-            if only_used_by is not None and prov not in only_used_by:
-                continue
             if prov not in providers:
                 providers.append(prov)
     return providers
 
 
-def _preset_providers_used(preset: dict[str, Any]) -> set[str]:
-    used: set[str] = set()
-    for role_cfg in (preset.get("roles") or {}).values():
-        if isinstance(role_cfg, dict) and role_cfg.get("provider"):
-            used.add(str(role_cfg["provider"]))
-    return used
-
-
-def _build_question_pool(
-    mode: str,
-    profile: dict[str, Any],
+def build_intake_form(
+    profile: dict[str, Any] | None,
     inventory: dict[str, Any] | None,
     capabilities: dict[str, Any],
-    catalog: list[dict[str, Any]],
-    presets: dict[str, dict[str, Any]],
-    conflicts: list[dict[str, str]] | None,
+    conflicts: list[dict[str, str]] | None = None,
     *,
-    has_exams: bool,
-    needs_visual: bool,
-    prior_covers_net_gross: bool,
-    ambiguous_net_gross: bool,
-    force_include_net_gross: bool,
-) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
-    suppressed: list[dict[str, str]] = []
-    questions: list[dict[str, Any]] = []
+    root: str | Path | None = None,
+    saved_state: dict[str, Any] | None = None,
+    persist: bool = False,
+) -> dict[str, Any]:
+    """Build the single numbered intake form with stable key-to-number map."""
+    prof = dict(profile or {})
+    state = saved_state
+    if state is None and root is not None:
+        state = _load_json(
+            subject_state.resolve_subject_root(root) / subject_state.STATE_DIR_NAME / "state.json"
+        )
+
+    inferred_name, name_source, name_conflict_candidates = infer_module_name(
+        root, prof, inventory, saved_state=state
+    )
+    has_courses, has_td_tp, has_exams, needs_visual = _inventory_role_status(inventory, prof)
+    applicable_roles = _applicable_roles(
+        has_courses=has_courses,
+        has_td_tp=has_td_tp,
+        has_exams=has_exams,
+        needs_visual=needs_visual,
+    )
+    promised_future_exams = bool(prof.get("promised_future_exams", False))
+    catalog = _build_model_catalog(capabilities)
+    suggested_roles, sugg_limits = _suggest_roles(catalog, applicable_roles)
+    read_only_roles, base_limits = _build_read_only_roles(capabilities)
+    limitations = _host_limitations(capabilities, [*base_limits, *sugg_limits])
+
     host_cap = int(capabilities.get("concurrency_cap", 5))
     effective_cap = min(5, max(0, host_cap))
-    grants = profile.get("grants") if isinstance(profile.get("grants"), dict) else {}
+    grants = prof.get("grants") if isinstance(prof.get("grants"), dict) else {}
+
+    questions: list[dict[str, Any]] = []
+    suppressed: list[dict[str, str]] = []
 
     def record_suppressed(key: str, reason: str) -> None:
         suppressed.append({"key": key, "reason": reason})
 
-    # Always-visible clarifications (never hidden behind collapsed sections).
+    reused_keys: list[str] = []
+    settled_roles = prof.get("role_selections")
+    if not isinstance(settled_roles, dict):
+        settled_roles = prof.get("roles") if isinstance(prof.get("roles"), dict) else {}
+
+    def is_settled(key: str) -> bool:
+        if key == "output_language":
+            val = prof.get("output_language")
+            if val is None or val == "":
+                return False
+            if val == "custom" and not _clean_text(prof.get("language_mix_instructions")):
+                return False
+            return True
+        if key in prof and prof[key] is not None:
+            if isinstance(prof[key], str) and not prof[key].strip():
+                return False
+            return True
+        return False
+
+    def record_reused(key: str) -> None:
+        reused_keys.append(key)
+        record_suppressed(key, "already_settled")
+
+    # Clarifications (always surfaced together in the same numbered form).
     if conflicts:
         questions.append(_make_question(
             key="destination_conflict",
             section="Clarifications",
-            prompt=(
-                "Existing unrelated plan or deliverable found at destination. "
-                "How should we proceed?"
-            ),
+            prompt="Existing unrelated plan or deliverable found at destination. How should we proceed?",
             kind="single_choice",
             options=_choice_options([
-                ("A", "Use a separate subject directory", "separate_dir"),
+                ("A", "Use a separate module directory", "separate_dir"),
                 ("B", "Preserve existing files and stop", "abort"),
                 ("C", "Explicitly adopt this directory after review", "confirm_existing"),
             ]),
             default=None,
             required=True,
             consent_sensitive=True,
-            view="clarification",
             meta={"conflicts": list(conflicts)},
+        ))
+
+    if name_conflict_candidates:
+        opts = [
+            (_LETTERS[idx], cand, cand)
+            for idx, cand in enumerate(name_conflict_candidates[:len(_LETTERS)])
+        ]
+        questions.append(_make_question(
+            key="module_name",
+            section="Clarifications",
+            prompt="Conflicting module names found. Which module name should we use?",
+            kind="single_choice",
+            options=_choice_options(opts),
+            default=None,
+            required=True,
+            meta={"conflict_candidates": list(name_conflict_candidates)},
+        ))
+    elif name_source == "profile" and inferred_name is not None:
+        record_reused("module_name")
+    elif inferred_name is not None:
+        questions.append(_make_question(
+            key="module_name",
+            section="Clarifications",
+            prompt=f"Module name (inferred from {name_source}: {inferred_name})?",
+            kind="text",
+            default=inferred_name,
+            required=False,
+        ))
+    else:
+        questions.append(_make_question(
+            key="module_name",
+            section="Clarifications",
+            prompt="What is the module name?",
+            kind="text",
+            default=None,
+            required=True,
         ))
 
     for src in _ambiguous_sources(inventory):
@@ -487,7 +669,6 @@ def _build_question_pool(
             ]),
             default=None,
             required=True,
-            view="clarification",
             meta={"source_id": sid, "locator": loc},
         ))
 
@@ -495,9 +676,7 @@ def _build_question_pool(
         questions.append(_make_question(
             key="session_inheritance_route",
             section="Clarifications",
-            prompt=(
-                "Host cannot guarantee a matching fresh planner. Choose how to proceed?"
-            ),
+            prompt="Host cannot guarantee a matching fresh planner. Choose how to proceed?",
             kind="single_choice",
             options=_choice_options([
                 ("A", "Switch to guided manual workflow", "manual_workflow"),
@@ -505,7 +684,6 @@ def _build_question_pool(
             ]),
             default=None,
             required=True,
-            view="clarification",
         ))
 
     if effective_cap == 0:
@@ -520,555 +698,233 @@ def _build_question_pool(
             ]),
             default=None,
             required=True,
-            view="clarification",
         ))
 
-    # Helper builders for Quick vs Advanced shared keys.
-    model_setup_q = _make_question(
-        key="model_setup",
-        section="Models and runtime",
-        prompt="Model setup?",
-        kind="single_choice",
-        options=_choice_options([
-            ("A", "Economy", "economy"),
-            ("B", "Balanced", "balanced"),
-            ("C", "Maximum quality", "max_quality"),
-            ("D", "Manual", "manual"),
-        ], default_value="balanced"),
-        default="balanced",
-        required=False,
-        view="quick",
-    )
-    availability_q = _make_question(
-        key="availability_windows",
-        section="Exam and materials",
-        prompt=(
-            "Available study windows before the exam? Include breaks or say \"net\"."
-            if mode == "quick"
-            else "Which study windows are available on each day?"
-        ),
-        kind="windows",
-        default=None,
-        required=True,
-        view="quick",
-        covers_net_gross=(mode == "quick" or prior_covers_net_gross),
-    )
-    scope_q = _make_question(
-        key="scope_topics",
-        section="Exam and materials",
-        prompt="Which topics are included or excluded?",
-        kind="text",
-        default="confirmed_syllabus",
-        required=False,
-        view="quick",
-    )
-    level_q = _make_question(
-        key="current_level",
-        section="Student and outputs",
-        prompt="Current level?",
-        kind="single_choice",
-        options=_choice_options([
-            ("A", "Zero", "zero"),
-            ("B", "Beginner", "beginner"),
-            ("C", "Intermediate", "intermediate"),
-            ("D", "Advanced", "advanced"),
-            ("E", "Unknown", "unknown"),
-        ], default_value="unknown"),
-        default="unknown",
-        required=False,
-        view="quick",
-    )
-    strategy_q = _make_question(
-        key="strategy",
-        section="Student and outputs",
-        prompt="Study strategy?",
-        kind="single_choice",
-        options=_choice_options([
-            ("A", "Strict 80/20", "A"),
-            ("B", "Excellence", "B"),
-        ]),
-        default=None,
-        required=True,
-        view="quick",
-    )
-    execution_q = _make_question(
-        key="execution",
-        section="Student and outputs",
-        prompt="Execution?",
-        kind="single_choice",
-        options=_choice_options([
-            ("A", "Autonomous", "autonomous"),
-            ("B", "Approve each stage", "interactive"),
-        ]),
-        default=None,
-        required=True,
-        view="quick",
-    )
-    diagnostic_q = _make_question(
-        key="diagnostic",
-        section="Student and outputs",
-        prompt="Diagnostic?",
-        kind="single_choice",
-        options=_choice_options([
-            ("A", "No", "none"),
-            ("B", "Live after course mapping", "live"),
-            ("C", "Self-scored first task", "self_scored"),
-        ], default_value="none"),
-        default="none",
-        required=False,
-        consent_sensitive=True,
-        view="quick",
-    )
-
-    if mode == "quick":
-        if not profile.get("subject"):
-            questions.append(_make_question(
-                key="subject",
-                section="Exam and materials",
-                prompt="What subject are you preparing for?",
-                kind="text",
-                default=None,
-                required=True,
-                view="quick",
-            ))
-        questions.append(model_setup_q)
-        used_provs = _preset_providers_used(presets.get("balanced") or {})
-        for prov in _additional_providers(catalog, only_used_by=used_provs):
-            if prov not in grants:
-                questions.append(_make_question(
-                    key=f"provider_grant:{prov}",
-                    section="Models and runtime",
-                    prompt=f"May provider '{prov}' receive the listed material for the proposed role?",
-                    kind="consent",
-                    options=_choice_options([("A", "No", False), ("B", "Yes", True)], default_value=False),
-                    default=False,
-                    consent_sensitive=True,
-                    view="clarification",
-                    meta={"provider": prov},
-                ))
-        questions.extend([availability_q, scope_q, level_q, strategy_q, execution_q, diagnostic_q])
-        if not has_exams:
-            record_suppressed("role_exam_reader", "no_previous_exams")
-            record_suppressed("role_difficult_scan", "no_previous_exams")
-        elif not needs_visual:
-            record_suppressed("role_difficult_scan", "no_visual_escalation")
-        return (questions, suppressed)
-
-    # Advanced mode full canonical ordering.
-    questions.append(model_setup_q)
-
-    if has_exams:
+    # Agent roles: explain each applicable role and suggest a supported model + effort.
+    for role in ROLES:
+        if role not in applicable_roles:
+            if role in {"exam_reader", "difficult_scan"}:
+                reason = "no_previous_exams" if not has_exams else "no_visual_escalation"
+            elif role == "course_reader":
+                reason = "no_course_materials"
+            else:
+                reason = "no_td_tp_materials"
+            record_suppressed(f"role_{role}", reason)
+            continue
+        if isinstance(settled_roles.get(role), dict):
+            record_reused(f"role_{role}")
+            continue
+        sugg = suggested_roles.get(role)
+        sugg_display = _format_pair_display(sugg) if sugg is not None else None
         questions.append(_make_question(
-            key="role_exam_reader",
-            section="Models and runtime",
-            prompt="Which model and effort should read past assessments?",
+            key=f"role_{role}",
+            section="Agent roles",
+            prompt=f"{ROLE_LABELS[role]} — {ROLE_DESCRIPTIONS[role]}",
             kind="model_effort",
-            default=(presets["balanced"]["roles"]["exam_reader"] or {}).get("code"),
-            role="exam_reader",
+            default=sugg_display,
+            required=(sugg is None),
+            role=role,
+            description=ROLE_DESCRIPTIONS[role],
         ))
-        if needs_visual:
-            questions.append(_make_question(
-                key="role_difficult_scan",
-                section="Models and runtime",
-                prompt="Which model and effort should handle difficult exam scans?",
-                kind="model_effort",
-                default=(presets["balanced"]["roles"]["difficult_scan"] or {}).get("code"),
-                role="difficult_scan",
-            ))
-        else:
-            record_suppressed("role_difficult_scan", "no_visual_escalation")
-    else:
-        record_suppressed("role_exam_reader", "no_previous_exams")
-        record_suppressed("role_difficult_scan", "no_previous_exams")
 
-    questions.append(_make_question(
-        key="role_solution_specialist",
-        section="Models and runtime",
-        prompt="Which model and effort should solve or audit questions?",
-        kind="model_effort",
-        default=(presets["balanced"]["roles"]["solution_specialist"] or {}).get("code"),
-        role="solution_specialist",
-    ))
-    questions.append(_make_question(
-        key="role_reviewer",
-        section="Models and runtime",
-        prompt="Which model and effort should independently review the draft?",
-        kind="model_effort",
-        default=(presets["balanced"]["roles"]["reviewer"] or {}).get("code"),
-        role="reviewer",
-    ))
-    questions.append(_make_question(
-        key="final_check_policy",
-        section="Models and runtime",
-        prompt="How should the final check run?",
-        kind="single_choice",
-        options=_choice_options([
-            ("A", "Automatic", "automatic"),
-            ("B", "Always", "always"),
-            ("C", "Scripts only", "scripts_only"),
-        ], default_value="automatic"),
-        default="automatic",
-    ))
-    questions.append(_make_question(
-        key="role_final_checker",
-        section="Models and runtime",
-        prompt="Which model and effort should run the extra check?",
-        kind="model_effort",
-        default="reuse_reviewer",
-        role="final_checker",
-    ))
     if effective_cap >= 1:
-        questions.append(_make_question(
-            key="max_workers",
-            section="Models and runtime",
-            prompt=f"How many delegated workers may run at once? (1-{effective_cap})",
-            kind="integer",
-            default=effective_cap,
-            meta={"min": 1, "max": effective_cap},
-        ))
+        if is_settled("max_workers"):
+            record_reused("max_workers")
+        else:
+            questions.append(_make_question(
+                key="max_workers",
+                section="Agent roles",
+                prompt=f"How many delegated workers may run at once? (1-{effective_cap})",
+                kind="integer",
+                default=effective_cap,
+                meta={"min": 1, "max": effective_cap},
+            ))
     else:
         record_suppressed("max_workers", "zero_delegation_slots")
-    questions.append(_make_question(
-        key="fallbacks",
-        section="Models and runtime",
-        prompt="Which fallbacks are allowed for each role? List ordered pairs by role.",
-        kind="fallbacks",
-        default={},
-    ))
-    questions.append(_make_question(
-        key="retry_limit",
-        section="Models and runtime",
-        prompt="How many replacement attempts per failed batch?",
-        kind="integer",
-        default=2,
-        meta={"min": 0, "max": 5},
-    ))
+
+    if is_settled("fallbacks"):
+        record_reused("fallbacks")
+    else:
+        questions.append(_make_question(
+            key="fallbacks",
+            section="Agent roles",
+            prompt="Which fallbacks are allowed for each role? List ordered pairs by role name.",
+            kind="fallbacks",
+            default={},
+        ))
+    if is_settled("retry_limit"):
+        record_reused("retry_limit")
+    else:
+        questions.append(_make_question(
+            key="retry_limit",
+            section="Agent roles",
+            prompt="How many replacement attempts per failed batch?",
+            kind="integer",
+            default=2,
+            meta={"min": 0, "max": 5},
+        ))
+    if is_settled("final_check_policy"):
+        record_reused("final_check_policy")
+    else:
+        questions.append(_make_question(
+            key="final_check_policy",
+            section="Agent roles",
+            prompt="How should the final check run?",
+            kind="single_choice",
+            options=_choice_options([
+                ("A", "Automatic", "automatic"),
+                ("B", "Always", "always"),
+                ("C", "Scripts only", "scripts_only"),
+            ], default_value="automatic"),
+            default="automatic",
+        ))
+
     for prov in _additional_providers(catalog):
+        if prov in grants and grants[prov] in {True, False, "granted", "denied"}:
+            record_reused(f"provider_grant:{prov}")
+            continue
         questions.append(_make_question(
             key=f"provider_grant:{prov}",
-            section="Models and runtime",
-            prompt=f"May provider '{prov}' receive the listed material for the listed role?",
+            section="Agent roles",
+            prompt=f"May provider '{prov}' receive the listed material for assigned roles?",
             kind="consent",
             options=_choice_options([("A", "No", False), ("B", "Yes", True)], default_value=False),
             default=False,
             consent_sensitive=True,
             meta={"provider": prov},
         ))
-    questions.append(_make_question(
-        key="runtime_limit",
-        section="Models and runtime",
-        prompt="What limit applies to the AI run's elapsed time?",
-        kind="text",
-        default="host_limits",
-    ))
-    questions.append(_make_question(
-        key="spending_limit",
-        section="Models and runtime",
-        prompt="What spending limit applies?",
-        kind="single_choice",
-        options=_choice_options([
-            ("A", "Existing authorized access only", "existing_only"),
-            ("B", "Allow approved new paid access", "new_paid_approved"),
-        ], default_value="existing_only"),
-        default="existing_only",
-        consent_sensitive=True,
-    ))
 
-    # Exam and materials
-    if not profile.get("subject"):
-        questions.append(_make_question(
-            key="subject",
-            section="Exam and materials",
-            prompt="What subject are you preparing for?",
-            kind="text",
-            default=None,
-            required=True,
-        ))
+    if is_settled("spending_limit"):
+        record_reused("spending_limit")
     else:
-        record_suppressed("subject", "already_settled")
-    questions.append(_make_question(
-        key="exam_date",
-        section="Exam and materials",
-        prompt="When is the exam, including time zone if relevant?",
-        kind="text",
-        default="unknown",
-    ))
-    questions.append(availability_q)
-    include_net_gross = force_include_net_gross or not prior_covers_net_gross or ambiguous_net_gross
-    if include_net_gross:
         questions.append(_make_question(
-            key="availability_net_gross",
-            section="Exam and materials",
-            prompt="Does availability already exclude breaks and interruptions?",
+            key="spending_limit",
+            section="Agent roles",
+            prompt="What spending limit applies?",
             kind="single_choice",
             options=_choice_options([
-                ("A", "Net", "net"),
-                ("B", "Gross", "gross"),
+                ("A", "Existing authorized access only", "existing_only"),
+                ("B", "Allow approved new paid access", "new_paid_approved"),
+            ], default_value="existing_only"),
+            default="existing_only",
+            consent_sensitive=True,
+        ))
+
+    # Study preferences and exam guidance.
+    if is_settled("strategy"):
+        record_reused("strategy")
+    else:
+        questions.append(_make_question(
+            key="strategy",
+            section="Study preferences and exam guidance",
+            prompt="Study strategy?",
+            kind="single_choice",
+            options=_choice_options([
+                ("A", "80/20", "A"),
+                ("B", "Excellence", "B"),
             ]),
             default=None,
             required=True,
         ))
+    if is_settled("execution"):
+        record_reused("execution")
     else:
-        record_suppressed("availability_net_gross", "combined_in_quick")
-
-    questions.append(_make_question(
-        key="target_mark",
-        section="Exam and materials",
-        prompt="What mark are you aiming for, on what scale?",
-        kind="text",
-        default="none",
-    ))
-    questions.append(_make_question(
-        key="exam_format",
-        section="Exam and materials",
-        prompt="What is the exam format?",
-        kind="single_choice",
-        options=_choice_options([
-            ("A", "Written", "written"),
-            ("B", "Practical", "practical"),
-            ("C", "Oral", "oral"),
-            ("D", "Mixed", "mixed"),
-            ("E", "Unknown", "unknown"),
-        ], default_value="unknown"),
-        default="unknown",
-    ))
-    questions.append(_make_question(
-        key="exam_duration",
-        section="Exam and materials",
-        prompt="How long is the exam?",
-        kind="text",
-        default="unknown",
-    ))
-    questions.append(_make_question(
-        key="exam_difficulty",
-        section="Exam and materials",
-        prompt="How difficult do you expect it to be?",
-        kind="single_choice",
-        options=_choice_options([
-            ("A", "Standard", "standard"),
-            ("B", "Difficult", "difficult"),
-            ("C", "Extremely difficult", "extremely_difficult"),
-            ("D", "Unknown", "unknown"),
-        ], default_value="unknown"),
-        default="unknown",
-    ))
-    questions.append(scope_q)
-    questions.append(_make_question(
-        key="materials_allowed",
-        section="Exam and materials",
-        prompt="Which materials can we use?",
-        kind="multi_choice",
-        options=_choice_options([
-            ("A", "Courses", "courses"),
-            ("B", "TDs", "tds"),
-            ("C", "TPs", "tps"),
-            ("D", "Past papers", "past_papers"),
-            ("E", "Corrections", "corrections"),
-            ("F", "Other", "other"),
-        ]),
-        default="confirmed_roles",
-    ))
-    if has_exams:
         questions.append(_make_question(
-            key="instructor_continuity",
-            section="Exam and materials",
-            prompt="Which papers share your current instructor or syllabus?",
+            key="execution",
+            section="Study preferences and exam guidance",
+            prompt="Execution mode?",
+            kind="single_choice",
+            options=_choice_options([
+                ("A", "Autonomous", "autonomous"),
+                ("B", "Interactive (approve each stage)", "interactive"),
+            ]),
+            default=None,
+            required=True,
+        ))
+    if is_settled("output_language"):
+        record_reused("output_language")
+    else:
+        questions.append(_make_question(
+            key="output_language",
+            section="Study preferences and exam guidance",
+            prompt="Output language? (If D, include mixing instructions.)",
+            kind="single_choice",
+            options=_choice_options([
+                ("A", "Arabic", "arabic"),
+                ("B", "English", "english"),
+                ("C", "French", "french"),
+                ("D", "Custom mix", "custom"),
+            ]),
+            default=None,
+            required=True,
+        ))
+    if is_settled("professor_messages"):
+        record_reused("professor_messages")
+    else:
+        questions.append(_make_question(
+            key="professor_messages",
+            section="Study preferences and exam guidance",
+            prompt="Optional professor messages, announcements, or exam hints?",
             kind="text",
+            default="none",
+        ))
+    if is_settled("scope_topics"):
+        record_reused("scope_topics")
+    else:
+        questions.append(_make_question(
+            key="scope_topics",
+            section="Study preferences and exam guidance",
+            prompt="Exam scope or chapters included?",
+            kind="text",
+            default="confirmed_syllabus",
+        ))
+    if is_settled("exclusions"):
+        record_reused("exclusions")
+    else:
+        questions.append(_make_question(
+            key="exclusions",
+            section="Study preferences and exam guidance",
+            prompt="Excluded topics or chapters?",
+            kind="text",
+            default="none",
+        ))
+    if is_settled("exam_format"):
+        record_reused("exam_format")
+    else:
+        questions.append(_make_question(
+            key="exam_format",
+            section="Study preferences and exam guidance",
+            prompt="Upcoming exam format?",
+            kind="single_choice",
+            options=_choice_options([
+                ("A", "Written", "written"),
+                ("B", "Practical", "practical"),
+                ("C", "Oral", "oral"),
+                ("D", "Mixed", "mixed"),
+                ("E", "Unknown", "unknown"),
+            ], default_value="unknown"),
             default="unknown",
         ))
+    if has_exams:
+        if is_settled("instructor_continuity"):
+            record_reused("instructor_continuity")
+        else:
+            questions.append(_make_question(
+                key="instructor_continuity",
+                section="Study preferences and exam guidance",
+                prompt="Which past exams share your current instructor or syllabus?",
+                kind="text",
+                default="unknown",
+            ))
     else:
         record_suppressed("instructor_continuity", "no_previous_exams")
-    questions.append(_make_question(
-        key="instructor_announcements",
-        section="Exam and materials",
-        prompt="What has the instructor announced or emphasized?",
-        kind="text",
-        default="none",
-    ))
-    questions.append(_make_question(
-        key="language_terms",
-        section="Exam and materials",
-        prompt="Which language and technical terminology do you prefer?",
-        kind="text",
-        default="conversation_language",
-    ))
-
-    # Student and outputs
-    questions.append(level_q)
-    questions.append(_make_question(
-        key="topic_mastery",
-        section="Student and outputs",
-        prompt="Which topics are mastered, shaky or untouched?",
-        kind="text",
-        default="no_additional_evidence",
-    ))
-    if has_exams:
-        questions.append(_make_question(
-            key="seen_exposure",
-            section="Student and outputs",
-            prompt="Which papers or questions have you already seen?",
-            kind="text",
-            default="unknown",
-        ))
-    else:
-        record_suppressed("seen_exposure", "no_previous_exams")
-    questions.append(diagnostic_q)
-    questions.append(strategy_q)
-    questions.append(execution_q)
-    questions.append(_make_question(
-        key="solution_depth",
-        section="Student and outputs",
-        prompt="How deeply should solutions be checked or developed?",
-        kind="single_choice",
-        options=_choice_options([
-            ("A", "Economy", "economy"),
-            ("B", "Balanced", "balanced"),
-            ("C", "Maximum", "max"),
-        ], default_value="balanced"),
-        default="balanced",
-    ))
-    questions.append(_make_question(
-        key="answer_visibility",
-        section="Student and outputs",
-        prompt="How much answer material should I give you?",
-        kind="single_choice",
-        options=_choice_options([
-            ("A", "None", "none"),
-            ("B", "Hints", "hints"),
-            ("C", "Hints and final answers", "hints_and_answers"),
-            ("D", "Fully worked", "full"),
-        ], default_value="hints"),
-        default="hints",
-    ))
-    questions.append(_make_question(
-        key="pattern_report",
-        section="Student and outputs",
-        prompt="Would you like a separate pattern report?",
-        kind="single_choice",
-        options=_choice_options([
-            ("A", "No", False),
-            ("B", "Yes", True),
-        ], default_value=False),
-        default=False,
-    ))
-    questions.append(_make_question(
-        key="phone_layout",
-        section="Student and outputs",
-        prompt="Which phone layout do you prefer?",
-        kind="single_choice",
-        options=_choice_options([
-            ("A", "Detailed", "detailed"),
-            ("B", "Compact", "compact"),
-        ], default_value="detailed"),
-        default="detailed",
-    ))
-    questions.append(_make_question(
-        key="render_retention",
-        section="Student and outputs",
-        prompt="What should happen to disposable renders after validation?",
-        kind="single_choice",
-        options=_choice_options([
-            ("A", "Remove", "remove"),
-            ("B", "Keep locally for debugging", "keep"),
-        ], default_value="remove"),
-        default="remove",
-    ))
-    return (questions, suppressed)
-
-
-def build_intake_form(
-    mode: str,
-    profile: dict[str, Any] | None,
-    inventory: dict[str, Any] | None,
-    capabilities: dict[str, Any],
-    conflicts: list[dict[str, str]] | None = None,
-    *,
-    prior_form: dict[str, Any] | None = None,
-    root: str | Path | None = None,
-    persist: bool = False,
-    ambiguous_net_gross: bool = False,
-) -> dict[str, Any]:
-    """Build Quick or Advanced numbered intake form with stable key-to-number map."""
-    norm_mode = mode.strip().lower()
-    if norm_mode not in {"quick", "advanced"}:
-        raise ValueError(f"Intake mode must be 'quick' or 'advanced' (got {mode!r})")
-
-    prof = dict(profile or {})
-    has_exams, needs_visual = _inventory_exam_status(inventory, prof)
-    promised_future_exams = bool(prof.get("promised_future_exams", False))
-    catalog = _build_model_catalog(capabilities)
-    presets = _build_presets(catalog, has_exams=has_exams, needs_visual=needs_visual)
-    read_only_roles, base_limits = _build_read_only_roles(capabilities)
-    limitations = _host_limitations(capabilities, base_limits)
-
-    prior_questions: list[dict[str, Any]] = []
-    if prior_form and isinstance(prior_form.get("questions"), list):
-        prior_questions = [dict(q) for q in prior_form["questions"] if isinstance(q, dict)]
-    prior_covers_net_gross = any(
-        q.get("key") == "availability_windows" and q.get("covers_net_gross")
-        for q in prior_questions
-    )
-
-    pool, suppressed = _build_question_pool(
-        norm_mode,
-        prof,
-        inventory,
-        capabilities,
-        catalog,
-        presets,
-        conflicts,
-        has_exams=has_exams,
-        needs_visual=needs_visual,
-        prior_covers_net_gross=prior_covers_net_gross,
-        ambiguous_net_gross=ambiguous_net_gross,
-        force_include_net_gross=False,
-    )
-    pool_by_key = {q["key"]: q for q in pool}
 
     ordered: list[dict[str, Any]] = []
-    seen_keys: set[str] = set()
-    next_number = 1
-
-    # Preserve prior numbers verbatim when expanding Quick -> Advanced.
-    if prior_questions:
-        prior_sorted = sorted(prior_questions, key=lambda item: int(item["number"]))
-        for pq in prior_sorted:
-            key = str(pq["key"])
-            if key in seen_keys:
-                continue
-            num = int(pq["number"])
-            merged = dict(pq)
-            merged["number"] = num
-            ordered.append(merged)
-            seen_keys.add(key)
-            next_number = max(next_number, num + 1)
-
-    # Append new questions without renumbering earlier items.
-    deferred_followup: list[dict[str, Any]] = []
-    for q in pool:
-        key = q["key"]
-        if key in seen_keys:
-            continue
-        if key == "availability_net_gross" and prior_covers_net_gross and ambiguous_net_gross:
-            deferred_followup.append(q)
-            continue
+    for num, q in enumerate(questions, start=1):
         item = dict(q)
-        item["number"] = next_number
+        item["number"] = num
         ordered.append(item)
-        seen_keys.add(key)
-        next_number += 1
 
-    for q in deferred_followup:
-        key = q["key"]
-        if key in seen_keys:
-            continue
-        item = dict(q)
-        item["number"] = next_number
-        ordered.append(item)
-        seen_keys.add(key)
-        next_number += 1
-
-    # Ensure if a prior Quick question was suppressed on later check we keep key_to_number accurate.
     key_to_number = {q["key"]: q["number"] for q in ordered}
     number_to_key = {str(q["number"]): q["key"] for q in ordered}
     defaults_summary = [
@@ -1079,25 +935,31 @@ def build_intake_form(
 
     conditional_exam_settings: list[str] = []
     if not has_exams and promised_future_exams:
-        conditional_exam_settings = ["role_exam_reader", "role_difficult_scan", "instructor_continuity", "seen_exposure"]
+        conditional_exam_settings = ["role_exam_reader", "role_difficult_scan", "instructor_continuity"]
 
     form: dict[str, Any] = {
         "schema_version": subject_state.SCHEMA_VERSION,
-        "mode": norm_mode,
+        "inferred_module_name": inferred_name,
+        "module_name_source": name_source,
+        "name_conflict_candidates": name_conflict_candidates,
+        "has_courses": has_courses,
+        "has_td_tp": has_td_tp,
         "has_exams": has_exams,
         "needs_visual_escalation": needs_visual,
         "promised_future_exams": promised_future_exams,
         "conditional_exam_settings": conditional_exam_settings,
+        "applicable_roles": applicable_roles,
+        "suggested_roles": suggested_roles,
         "read_only_roles": read_only_roles,
         "model_catalog": catalog,
-        "presets": presets,
         "questions": ordered,
         "key_to_number": key_to_number,
         "number_to_key": number_to_key,
         "suppressed_keys": suppressed,
+        "reused_keys": reused_keys,
+        "follow_up_required": bool(ordered),
         "defaults_summary": defaults_summary,
         "limitations": limitations,
-        "pool_keys": list(pool_by_key.keys()),
     }
 
     if persist and root is not None:
@@ -1106,8 +968,12 @@ def build_intake_form(
 
 
 def render_intake_form(form: dict[str, Any]) -> str:
-    """Render numbered intake form as clean Markdown with unnumbered section labels."""
+    """Render the single numbered intake form with names-and-efforts-only model table."""
     lines: list[str] = []
+    if form.get("inferred_module_name"):
+        lines.append(
+            f"**Module** — {form['inferred_module_name']} (inferred from {form.get('module_name_source') or 'metadata'})"
+        )
     for role in form.get("read_only_roles") or []:
         if role["role"] == "main_agent":
             effort = role.get("observed_effort") or "unreported"
@@ -1121,15 +987,14 @@ def render_intake_form(form: dict[str, Any]) -> str:
             if role.get("disclosed_limitation"):
                 lines.append(f"  Limitation: {role['disclosed_limitation']}")
 
-    if form.get("model_catalog"):
+    available_models = [entry for entry in (form.get("model_catalog") or []) if entry.get("available")]
+    if available_models:
         lines.append("")
-        codes = []
-        for entry in form["model_catalog"]:
-            efforts = "/".join(entry["supported_efforts"]) if entry["supported_efforts"] else "provider default"
-            status = "available" if entry["available"] else "unavailable"
-            vision = "vision" if entry["vision"] is True else ("no-vision" if entry["vision"] is False else "vision unknown")
-            codes.append(f"{entry['code']}={entry['display_name']} ({entry['provider']}, {efforts}, {vision}, {status})")
-        lines.append("Models: " + " · ".join(codes))
+        lines.append("| Model | Supported efforts |")
+        lines.append("| --- | --- |")
+        for entry in available_models:
+            efforts = ", ".join(entry["supported_efforts"]) if entry.get("supported_efforts") else "provider default"
+            lines.append(f"| {entry['display_name']} | {efforts} |")
 
     current_section: str | None = None
     for q in form.get("questions") or []:
@@ -1148,7 +1013,7 @@ def render_intake_form(form: dict[str, Any]) -> str:
         else:
             default_note = ""
             if q.get("default") is not None:
-                default_note = f" Default: {q['default']}."
+                default_note = f" Suggested: {q['default']}." if q.get("kind") == "model_effort" else f" Default: {q['default']}."
             elif q.get("required"):
                 default_note = " (required)"
             lines.append(f"**{q['number']}. {q['prompt']}**{default_note}")
@@ -1160,11 +1025,18 @@ def render_intake_form(form: dict[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
-_DEFAULTS_PHRASE_RE = re.compile(
-    r"\b(?:rest\s+(?:are\s+)?defaults?|defaults?\s+for\s+(?:the\s+)?rest|remaining\s+defaults?|accept\s+defaults?)\b",
+_ACCEPT_PHRASE_RE = re.compile(
+    r"\b(?:"
+    r"rest\s+(?:are\s+)?defaults?|defaults?\s+for\s+(?:the\s+)?rest|remaining\s+defaults?|"
+    r"accept\s+(?:all|defaults?|suggestions?|suggested(?:\s+roles?)?)|"
+    r"(?:use|keep)\s+suggestions?|suggestions?\s+ok"
+    r")\b",
     re.I,
 )
-_ACCEPT_EXCEPT_RE = re.compile(r"\baccept\s+defaults?\s+except\s+", re.I)
+_ACCEPT_EXCEPT_RE = re.compile(
+    r"\baccept\s+(?:defaults?|suggestions?|suggested(?:\s+roles?)?)\s+except\s+",
+    re.I,
+)
 _NO_EXAMS_RE = re.compile(
     r"\b(?:no\s+(?:previous|past)\s+(?:exams?|papers?)|no\s+exams?(?:\s+yet)?|without\s+(?:previous\s+|past\s+)?exams?)\b",
     re.I,
@@ -1173,24 +1045,26 @@ _PROMISED_EXAM_RE = re.compile(
     r"\b(?:will\s+upload|promise[sd]?|plan\s+to\s+upload|upload\s+later|exams?\s+later|papers?\s+later|later\s+(?:past\s+)?(?:papers?|exams?))\b",
     re.I,
 )
-_NET_CUE_RE = re.compile(r"\b(?:net|exclud(?:e|es|ing)\s+breaks?)\b", re.I)
-_GROSS_CUE_RE = re.compile(r"\b(?:gross|includ(?:e|es|ing)\s+breaks?)\b", re.I)
 _NUMBERED_CLAUSE_RE = re.compile(r"^(\d+)\s*[.):]?\s+(.+)$")
-_MODEL_TOKEN_RE = re.compile(r"^(M\d+|[A-Za-z0-9._-]+/[A-Za-z0-9._-]+|[A-Za-z0-9._-]+)(?:\s+([A-Za-z0-9_-]+))?$", re.I)
 _ROLE_NAME_ALIASES: dict[str, str] = {
+    "course_reader": "course_reader",
+    "course reader": "course_reader",
+    "course": "course_reader",
+    "td_tp_reader": "td_tp_reader",
+    "td/tp reader": "td_tp_reader",
+    "td tp reader": "td_tp_reader",
+    "tdtp reader": "td_tp_reader",
+    "td/tp": "td_tp_reader",
+    "td reader": "td_tp_reader",
+    "tp reader": "td_tp_reader",
     "exam_reader": "exam_reader",
     "exam reader": "exam_reader",
-    "reader": "exam_reader",
-    "readers": "exam_reader",
     "difficult_scan": "difficult_scan",
     "difficult scan": "difficult_scan",
+    "scan reader": "difficult_scan",
     "scan": "difficult_scan",
-    "scan specialist": "difficult_scan",
-    "solution_specialist": "solution_specialist",
-    "solution specialist": "solution_specialist",
-    "solution": "solution_specialist",
-    "solver": "solution_specialist",
     "reviewer": "reviewer",
+    "independent reviewer": "reviewer",
     "final_checker": "final_checker",
     "final checker": "final_checker",
     "checker": "final_checker",
@@ -1198,55 +1072,92 @@ _ROLE_NAME_ALIASES: dict[str, str] = {
 _CLAUSE_PREFIX_RE = (
     r"(?:"
     r"\d+\s*(?:[.):]|\s)|"
-    r"rest\s+(?:are\s+)?defaults?|defaults?\s+for\s+(?:the\s+)?rest|remaining\s+defaults?|accept\s+defaults?|"
+    r"rest\s+(?:are\s+)?defaults?|defaults?\s+for\s+(?:the\s+)?rest|remaining\s+defaults?|"
+    r"accept\s+(?:all|defaults?|suggestions?|suggested(?:\s+roles?)?)|(?:use|keep)\s+suggestions?|suggestions?\s+ok|"
     r"no\s+(?:previous|past)\s+(?:exams?|papers?)|no\s+exams?|without\s+(?:previous\s+|past\s+)?exams?|"
     r"will\s+upload|promise[sd]?|plan\s+to\s+upload|"
-    r"exam\s+date|deadline|windows?|availability|strategy|execution|level|current\s+level|"
-    r"diagnostic|solution\s+depth|answer(?:s|\s+visibility)|pattern\s+report|phone\s+layout|"
-    r"render\s+retention|subject|scope|topics|"
-    r"override\s+|exam[_\s]reader|difficult[_\s]scan|solution[_\s]specialist|solver|reviewer|final[_\s]checker|checker|"
-    r"fallbacks?|retries|retry\s+limit|workers?|max[_\s]workers|spending"
+    r"module(?:\s+name)?|subject|strategy|execution|output\s+language|language|mix(?:ing)?|"
+    r"professor(?:\s+messages?)?|instructor(?:\s+messages?)?|announcements?|hints?|"
+    r"scope(?:\s+topics?)?|topics?|exclusions?|exclud(?:e|ed)|exam\s+format|format|continuity|"
+    r"override\s+|"
+    r"course[_\s]reader|td[/_\s]?tp[_\s]reader|td[/\s]tp|td[_\s]reader|tp[_\s]reader|"
+    r"exam[_\s]reader|difficult[_\s]scan|scan[_\s]reader|independent\s+reviewer|reviewer|final[_\s]checker|checker|"
+    r"fallbacks?|retries|retry\s+limit|workers?|max[_\s]workers|final\s+check(?:\s+policy)?|spending(?:\s+limit)?"
     r")"
 )
 _COMMA_SPLIT_RE = re.compile(rf",\s*(?={_CLAUSE_PREFIX_RE})", re.I)
 
 
-def _lookup_catalog_entry(token: str, catalog: list[dict[str, Any]]) -> dict[str, Any] | None:
-    norm = token.strip().lower()
-    for entry in catalog:
-        if entry["code"].lower() == norm:
-            return entry
-        if entry["model_id"].lower() == norm:
-            return entry
-        if f"{entry['provider']}/{entry['model_id']}".lower() == norm:
-            return entry
-    return None
+def _lookup_catalog_matches(token: str, catalog: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    norm = token.strip().casefold()
+    exact_full = [e for e in catalog if f"{e['provider']}/{e['model_id']}".casefold() == norm]
+    if exact_full:
+        return exact_full
+    exact_id = [e for e in catalog if e["model_id"].casefold() == norm]
+    if exact_id:
+        return exact_id
+    return [e for e in catalog if e["display_name"].casefold() == norm]
+
+
+def _entry_to_selection(entry: dict[str, Any], effort: str | None) -> dict[str, Any]:
+    return {
+        "provider": entry["provider"],
+        "model_id": entry["model_id"],
+        "display_name": entry["display_name"],
+        "effort": effort,
+        "requires_sharing_consent": entry["requires_sharing_consent"],
+    }
 
 
 def _parse_model_effort(raw: str, catalog: list[dict[str, Any]]) -> Any:
     text = raw.strip()
-    low = text.lower()
+    low = text.casefold()
     if low in {"none", "skip"}:
         return None
     if low.startswith("reuse "):
         target = low[6:].strip()
         return {"reuse_from": _ROLE_NAME_ALIASES.get(target, target)}
-    if low == "reuse_reviewer":
-        return {"reuse_from": "reviewer"}
-    match = _MODEL_TOKEN_RE.match(text)
+    if low.startswith("reuse_"):
+        target = low[6:].strip()
+        return {"reuse_from": _ROLE_NAME_ALIASES.get(target, target)}
+
+    # Match catalog display names (longest first) with optional trailing effort token.
+    ordered_catalog = sorted(catalog, key=lambda e: len(e.get("display_name") or ""), reverse=True)
+    for entry in ordered_catalog:
+        dname = str(entry.get("display_name") or "")
+        if not dname:
+            continue
+        pat = re.compile(rf"^{re.escape(dname)}(?:\s+([A-Za-z0-9_-]+))?$", re.I)
+        match = pat.match(text)
+        if match:
+            effort = match.group(1).lower() if match.group(1) else None
+            matches = [e for e in catalog if e["display_name"].casefold() == dname.casefold()]
+            if len(matches) > 1:
+                return {
+                    "display_name": dname,
+                    "effort": effort,
+                    "ambiguous_matches": [
+                        {"provider": m["provider"], "model_id": m["model_id"]} for m in matches
+                    ],
+                }
+            return _entry_to_selection(matches[0], effort)
+
+    # Match provider/model_id or single model_id token (never M1/M2 codes).
+    match = re.match(r"^([A-Za-z0-9._-]+/[A-Za-z0-9._-]+|[A-Za-z0-9._-]+)(?:\s+([A-Za-z0-9_-]+))?$", text)
     if not match:
-        return text
-    model_tok, effort_tok = match.group(1), match.group(2)
-    entry = _lookup_catalog_entry(model_tok, catalog)
-    effort = effort_tok.lower() if effort_tok else None
-    if entry is not None:
+        return {"model_id": text, "effort": None}
+    model_tok = match.group(1)
+    effort = match.group(2).lower() if match.group(2) else None
+    matches = _lookup_catalog_matches(model_tok, catalog)
+    if len(matches) == 1:
+        return _entry_to_selection(matches[0], effort)
+    if len(matches) > 1:
         return {
-            "code": entry["code"],
-            "provider": entry["provider"],
-            "model_id": entry["model_id"],
-            "display_name": entry["display_name"],
+            "model_id": model_tok,
             "effort": effort,
-            "requires_sharing_consent": entry["requires_sharing_consent"],
+            "ambiguous_matches": [
+                {"provider": m["provider"], "model_id": m["model_id"]} for m in matches
+            ],
         }
     if "/" in model_tok:
         prov, mod = model_tok.split("/", 1)
@@ -1254,32 +1165,40 @@ def _parse_model_effort(raw: str, catalog: list[dict[str, Any]]) -> Any:
     return {"model_id": model_tok, "effort": effort}
 
 
+def _parse_language(raw: str) -> tuple[str, str | None]:
+    text = raw.strip()
+    low = text.casefold()
+    if low in {"a", "arabic", "ar", "العربية"}:
+        return ("arabic", None)
+    if low in {"b", "english", "en"}:
+        return ("english", None)
+    if low in {"c", "french", "fr", "français", "francais"}:
+        return ("french", None)
+    if low in {"d", "custom", "custom mix", "mix", "mixed"}:
+        return ("custom", None)
+    m_custom = re.match(r"^(?:d|custom(?:\s+mix)?|mix(?:ed)?)\s*[:\-]?\s+(.+)$", text, re.I)
+    if m_custom:
+        instr = m_custom.group(1).strip()
+        return ("custom", instr or None)
+    return ("custom", text or None)
+
+
 def _parse_option_value(q: dict[str, Any], raw: str) -> Any:
     text = raw.strip()
-    low = text.lower()
+    low = text.casefold()
     for opt in q.get("options") or []:
-        if opt["code"].lower() == low:
+        if opt["code"].casefold() == low:
             return opt["value"]
-        if str(opt["label"]).lower() == low:
+        if str(opt["label"]).casefold() == low:
             return opt["value"]
-        if isinstance(opt["value"], str) and opt["value"].lower() == low:
+        if isinstance(opt["value"], str) and opt["value"].casefold() == low:
             return opt["value"]
     return text
 
 
-def _parse_multi_choice(q: dict[str, Any], raw: str) -> list[Any]:
-    tokens = [t for t in re.split(r"[\s,+]+", raw.strip()) if t]
-    values: list[Any] = []
-    for tok in tokens:
-        val = _parse_option_value(q, tok)
-        if val not in values:
-            values.append(val)
-    return values
-
-
 def _parse_fallbacks(raw: str, catalog: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
     text = raw.strip()
-    if text.lower() in {"none", "{}", "no", "default"}:
+    if text.casefold() in {"none", "{}", "no", "default"}:
         return {}
     result: dict[str, list[dict[str, Any]]] = {}
     for segment in re.split(r";", text):
@@ -1287,7 +1206,7 @@ def _parse_fallbacks(raw: str, catalog: list[dict[str, Any]]) -> dict[str, list[
         if not seg or ":" not in seg:
             continue
         role_raw, pairs_raw = seg.split(":", 1)
-        role_key = _ROLE_NAME_ALIASES.get(role_raw.strip().lower(), role_raw.strip().lower())
+        role_key = _ROLE_NAME_ALIASES.get(role_raw.strip().casefold(), role_raw.strip().casefold())
         pairs: list[dict[str, Any]] = []
         for item in pairs_raw.split(","):
             parsed = _parse_model_effort(item, catalog)
@@ -1299,11 +1218,12 @@ def _parse_fallbacks(raw: str, catalog: list[dict[str, Any]]) -> dict[str, list[
 
 
 def _parse_value_for_question(q: dict[str, Any], raw: str, catalog: list[dict[str, Any]]) -> Any:
+    key = q.get("key")
     kind = q.get("kind")
+    if key == "output_language":
+        return _parse_language(raw)
     if kind in {"single_choice", "consent"}:
         return _parse_option_value(q, raw)
-    if kind == "multi_choice":
-        return _parse_multi_choice(q, raw)
     if kind == "integer":
         match = re.search(r"-?\d+", raw)
         return int(match.group(0)) if match else raw.strip()
@@ -1330,7 +1250,7 @@ def _split_reply_clauses(reply_text: str) -> tuple[list[str], bool]:
             part = piece.strip()
             if not part:
                 continue
-            if _DEFAULTS_PHRASE_RE.fullmatch(part):
+            if _ACCEPT_PHRASE_RE.fullmatch(part):
                 apply_defaults = True
                 continue
             clauses.append(part)
@@ -1339,35 +1259,68 @@ def _split_reply_clauses(reply_text: str) -> tuple[list[str], bool]:
 
 def _match_natural_language(clause: str, catalog: list[dict[str, Any]]) -> list[tuple[str, Any]]:
     pairs: list[tuple[str, Any]] = []
-    low = clause.lower().strip()
 
-    # Role override: "[override] <role> [to] <model_spec>"
     m_role = re.match(
-        r"^(?:override\s+)?(exam[_\s]reader|difficult[_\s]scan|solution[_\s]specialist|solver|reviewer|final[_\s]checker|checker)\s+(?:to\s+)?(.+)$",
+        r"^(?:override\s+)?(course[_\s]reader|td[/_\s]?tp[_\s]reader|td[/\s]tp|td[_\s]reader|tp[_\s]reader|"
+        r"exam[_\s]reader|difficult[_\s]scan|scan[_\s]reader|independent\s+reviewer|reviewer|final[_\s]checker|checker)"
+        r"(?:\s*[:=]\s*|\s+)(?:to\s+)?(.+)$",
         clause,
         re.I,
     )
     if m_role:
-        role_name = _ROLE_NAME_ALIASES[m_role.group(1).lower()]
+        role_name = _ROLE_NAME_ALIASES[m_role.group(1).casefold()]
         pairs.append((f"role_{role_name}", _parse_model_effort(m_role.group(2), catalog)))
         return pairs
 
-    nl_patterns: list[tuple[str, str]] = [
-        (r"^(?:exam\s+date|deadline)\s*[:=]?\s*(.+)$", "exam_date"),
-        (r"^(?:study\s+)?(?:windows?|availability)\s*[:=]?\s*(.+)$", "availability_windows"),
-        (r"^subject\s*[:=]?\s*(.+)$", "subject"),
-        (r"^(?:scope|topics?)\s*[:=]?\s*(.+)$", "scope_topics"),
-    ]
-    for pattern, key in nl_patterns:
-        match = re.match(pattern, clause, re.I)
-        if match:
-            pairs.append((key, match.group(1).strip()))
-            return pairs
+    m_lang = re.match(r"^(?:output\s+)?language\s*[:=]?\s*(.+)$", clause, re.I)
+    if m_lang:
+        lang_code, mix_instr = _parse_language(m_lang.group(1))
+        pairs.append(("output_language", lang_code))
+        if mix_instr is not None:
+            pairs.append(("language_mix_instructions", mix_instr))
+        return pairs
+
+    m_mix = re.match(r"^(?:language\s+)?mix(?:ing)?(?:\s+instructions?)?\s*[:=]?\s*(.+)$", clause, re.I)
+    if m_mix:
+        pairs.append(("language_mix_instructions", m_mix.group(1).strip()))
+        return pairs
+
+    m_cont = re.match(r"^(?:instructor\s+)?continuity\s*[:=]?\s*(.+)$", clause, re.I)
+    if m_cont:
+        pairs.append(("instructor_continuity", m_cont.group(1).strip()))
+        return pairs
+
+    m_prof = re.match(r"^(?:professor(?:\s+messages?)?|instructor(?:\s+messages?)?|announcements?|hints?)\s*[:=]?\s*(.+)$", clause, re.I)
+    if m_prof:
+        pairs.append(("professor_messages", m_prof.group(1).strip()))
+        return pairs
+
+    m_excl = re.match(r"^(?:exclusions?|exclud(?:e|ed))\s*[:=]?\s*(.+)$", clause, re.I)
+    if m_excl:
+        pairs.append(("exclusions", m_excl.group(1).strip()))
+        return pairs
+
+    m_fmt = re.match(r"^(?:exam\s+)?format\s*[:=]?\s*(.+)$", clause, re.I)
+    if m_fmt:
+        val = m_fmt.group(1).strip().casefold()
+        mapping = {"a": "written", "b": "practical", "c": "oral", "d": "mixed", "e": "unknown"}
+        pairs.append(("exam_format", mapping.get(val, val)))
+        return pairs
+
+    m_mod = re.match(r"^(?:module(?:\s+name)?|subject)\s*[:=]?\s*(.+)$", clause, re.I)
+    if m_mod:
+        pairs.append(("module_name", m_mod.group(1).strip()))
+        return pairs
+
+    m_scope = re.match(r"^(?:scope(?:\s+topics?)?|topics?)\s*[:=]?\s*(.+)$", clause, re.I)
+    if m_scope:
+        pairs.append(("scope_topics", m_scope.group(1).strip()))
+        return pairs
 
     m_strat = re.match(r"^strategy\s*[:=]?\s*(.+)$", clause, re.I)
     if m_strat:
-        val = m_strat.group(1).strip().lower()
-        if val in {"a", "strict 80/20", "80/20", "triage"}:
+        val = m_strat.group(1).strip().casefold()
+        if val in {"a", "80/20", "strict 80/20", "triage"}:
             pairs.append(("strategy", "A"))
         elif val in {"b", "excellence"}:
             pairs.append(("strategy", "B"))
@@ -1377,7 +1330,7 @@ def _match_natural_language(clause: str, catalog: list[dict[str, Any]]) -> list[
 
     m_exec = re.match(r"^execution\s*[:=]?\s*(.+)$", clause, re.I)
     if m_exec:
-        val = m_exec.group(1).strip().lower()
+        val = m_exec.group(1).strip().casefold()
         if val in {"a", "autonomous"}:
             pairs.append(("execution", "autonomous"))
         elif val in {"b", "interactive", "approve each stage", "approve"}:
@@ -1386,73 +1339,32 @@ def _match_natural_language(clause: str, catalog: list[dict[str, Any]]) -> list[
             pairs.append(("execution", m_exec.group(1).strip()))
         return pairs
 
-    m_level = re.match(r"^(?:current\s+)?level\s*[:=]?\s*(.+)$", clause, re.I)
-    if m_level:
-        val = m_level.group(1).strip().lower()
-        mapping = {"a": "zero", "b": "beginner", "c": "intermediate", "d": "advanced", "e": "unknown"}
-        pairs.append(("current_level", mapping.get(val, val)))
+    m_fc = re.match(r"^final\s+check(?:\s+policy)?\s*[:=]?\s*(.+)$", clause, re.I)
+    if m_fc:
+        val = m_fc.group(1).strip().casefold()
+        mapping = {"a": "automatic", "b": "always", "c": "scripts_only", "scripts only": "scripts_only"}
+        pairs.append(("final_check_policy", mapping.get(val, val)))
         return pairs
 
-    m_diag = re.match(r"^diagnostic\s*[:=]?\s*(.+)$", clause, re.I)
-    if m_diag:
-        val = m_diag.group(1).strip().lower()
-        if val in {"a", "no", "none"}:
-            pairs.append(("diagnostic", "none"))
-        elif val in {"b", "live", "live after course mapping"}:
-            pairs.append(("diagnostic", "live"))
-        elif val in {"c", "self_scored", "self-scored", "self scored", "self-scored first task"}:
-            pairs.append(("diagnostic", "self_scored"))
-        else:
-            pairs.append(("diagnostic", val))
-        return pairs
-
-    m_depth = re.match(r"^solution\s+depth\s*[:=]?\s*(.+)$", clause, re.I)
-    if m_depth:
-        val = m_depth.group(1).strip().lower()
-        mapping = {"a": "economy", "b": "balanced", "c": "max", "maximum": "max"}
-        pairs.append(("solution_depth", mapping.get(val, val)))
-        return pairs
-
-    m_vis = re.match(r"^answer(?:\s+visibility|s)?\s*[:=]?\s*(.+)$", clause, re.I)
-    if m_vis:
-        val = m_vis.group(1).strip().lower()
+    m_spend = re.match(r"^spending(?:\s+limit)?\s*[:=]?\s*(.+)$", clause, re.I)
+    if m_spend:
+        val = m_spend.group(1).strip().casefold()
         mapping = {
-            "a": "none",
-            "none": "none",
-            "b": "hints",
-            "hints": "hints",
-            "c": "hints_and_answers",
-            "hints_answers": "hints_and_answers",
-            "hints and final answers": "hints_and_answers",
-            "d": "full",
-            "full": "full",
-            "fully worked": "full",
+            "a": "existing_only",
+            "existing only": "existing_only",
+            "existing authorized access only": "existing_only",
+            "b": "new_paid_approved",
+            "allow approved new paid access": "new_paid_approved",
         }
-        pairs.append(("answer_visibility", mapping.get(val, val)))
+        pairs.append(("spending_limit", mapping.get(val, val)))
         return pairs
 
-    m_pat = re.match(r"^pattern\s+report\s*[:=]?\s*(.+)$", clause, re.I)
-    if m_pat:
-        val = m_pat.group(1).strip().lower()
-        if val in {"a", "no", "false"}:
-            pairs.append(("pattern_report", False))
-        elif val in {"b", "yes", "true"}:
-            pairs.append(("pattern_report", True))
-        return pairs
-
-    m_layout = re.match(r"^phone\s+layout\s*[:=]?\s*(.+)$", clause, re.I)
-    if m_layout:
-        val = m_layout.group(1).strip().lower()
-        mapping = {"a": "detailed", "b": "compact"}
-        pairs.append(("phone_layout", mapping.get(val, val)))
-        return pairs
-
-    m_workers = re.match(r"^(?:max[_\s]workers|workers?)\s*[:=]?\s*(\d+)$", low)
+    m_workers = re.match(r"^(?:max[_\s]workers|workers?)\s*[:=]?\s*(\d+)$", clause, re.I)
     if m_workers:
         pairs.append(("max_workers", int(m_workers.group(1))))
         return pairs
 
-    m_retry = re.match(r"^(?:retry[_\s]limit|retries)\s*[:=]?\s*(\d+)$", low)
+    m_retry = re.match(r"^(?:retry[_\s]limit|retries)\s*[:=]?\s*(\d+)$", clause, re.I)
     if m_retry:
         pairs.append(("retry_limit", int(m_retry.group(1))))
         return pairs
@@ -1466,7 +1378,7 @@ def parse_intake_reply(
     profile: dict[str, Any] | None = None,
     capabilities: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Parse numbered, natural-language, partial, and 'rest defaults' replies."""
+    """Parse one-message replies supporting bulk acceptance, named overrides, and resume."""
     prof = dict(profile or {})
     catalog = list(form.get("model_catalog") or [])
     if not catalog and isinstance(capabilities, dict):
@@ -1477,7 +1389,7 @@ def parse_intake_reply(
     key_to_num = dict(form.get("key_to_number") or {})
 
     clauses, apply_defaults = _split_reply_clauses(reply_text or "")
-    has_exams: bool | None = form.get("has_exams")
+    has_exams: bool = bool(form.get("has_exams", False))
     if prof.get("has_exams") is False or prof.get("no_previous_exams") is True:
         has_exams = False
     promised_future_exams = bool(prof.get("promised_future_exams", False))
@@ -1497,8 +1409,6 @@ def parse_intake_reply(
             promised_future_exams = True
             if clause not in promised_future_uploads:
                 promised_future_uploads.append(clause)
-            if _NO_EXAMS_RE.search(clause):
-                continue
             continue
 
         num_match = _NUMBERED_CLAUSE_RE.match(clause)
@@ -1506,7 +1416,13 @@ def parse_intake_reply(
             key = num_to_key[num_match.group(1)]
             q = q_by_key[key]
             val = _parse_value_for_question(q, num_match.group(2), catalog)
-            record_explicit(key, val)
+            if key == "output_language" and isinstance(val, tuple):
+                lang_code, mix_instr = val
+                record_explicit("output_language", lang_code)
+                if mix_instr is not None:
+                    record_explicit("language_mix_instructions", mix_instr)
+            else:
+                record_explicit(key, val)
             continue
 
         for nl_key, nl_val in _match_natural_language(clause, catalog):
@@ -1535,92 +1451,59 @@ def parse_intake_reply(
             answers[key] = unique_vals[0]
             explicit_keys.append(key)
 
-    # Derive net/gross from combined availability_windows reply when supplied.
-    net_gross_ambiguous = False
-    follow_ups_needed: list[str] = []
-    if "availability_windows" in answers and "availability_net_gross" not in answers and "availability_net_gross" not in conflict_keys:
-        win_text = str(answers["availability_windows"])
-        has_net = bool(_NET_CUE_RE.search(win_text))
-        has_gross = bool(_GROSS_CUE_RE.search(win_text))
-        if has_net and has_gross:
-            net_gross_ambiguous = True
-            follow_ups_needed.append("availability_net_gross")
-        elif has_net:
-            answers["availability_net_gross"] = "net"
-        elif has_gross:
-            answers["availability_net_gross"] = "gross"
-        else:
-            prof_ng = prof.get("availability_net_gross")
-            if prof_ng in {"net", "gross"}:
-                answers["availability_net_gross"] = prof_ng
-            else:
-                net_gross_ambiguous = True
-                follow_ups_needed.append("availability_net_gross")
-
     # Reuse settled profile values for keys not explicitly overridden or conflicted.
     reused_keys: list[str] = []
-    skip_profile_keys = {"grants", "promised_future_uploads", "promised_future_exams", "has_exams", "no_previous_exams"}
+    skip_profile_keys = {
+        "grants",
+        "promised_future_uploads",
+        "promised_future_exams",
+        "has_exams",
+        "no_previous_exams",
+        "role_selections",
+        "roles",
+    }
     for key, val in prof.items():
         if key in skip_profile_keys or key in answers or key in conflict_keys:
             continue
         answers[key] = copy.deepcopy(val)
         reused_keys.append(key)
 
-    # Apply defaults for non-required, non-conflicted unanswered questions.
+    # Apply defaults for non-required, non-conflicted unanswered questions when bulk accepted.
     defaulted_keys: list[str] = []
     if apply_defaults:
         for q in questions:
             key = q["key"]
-            if key in answers or key in conflict_keys or q.get("required"):
+            if key in answers or key in conflict_keys or q.get("required") or key.startswith("role_"):
                 continue
             if q.get("default") is not None:
                 answers[key] = copy.deepcopy(q["default"])
                 defaulted_keys.append(key)
 
-    # Track unresolved required questions.
-    unresolved_required: list[dict[str, Any]] = []
-    for q in questions:
-        if q.get("required") and q["key"] not in answers and q["key"] not in conflict_keys:
-            unresolved_required.append({
-                "key": q["key"],
-                "number": q["number"],
-                "prompt": q["prompt"],
-            })
+    # Ensure inferred module name is available when not conflicting.
+    if "module_name" not in answers and "module_name" not in conflict_keys:
+        if form.get("inferred_module_name") and not form.get("name_conflict_candidates") and apply_defaults:
+            answers["module_name"] = form["inferred_module_name"]
+            if "module_name" not in defaulted_keys:
+                defaulted_keys.append("module_name")
 
-    # Build per-provider grant status: "granted" | "denied" | "default_denied".
-    grants: dict[str, str] = {}
-    prof_grants = prof.get("grants") if isinstance(prof.get("grants"), dict) else {}
-    for prov, status in prof_grants.items():
-        if status is True or status == "granted":
-            grants[str(prov)] = "granted"
-        elif status is False or status == "denied":
-            grants[str(prov)] = "denied"
-        elif status == "default_denied":
-            grants[str(prov)] = "default_denied"
-
-    for q in questions:
-        key = q["key"]
-        if not key.startswith("provider_grant:"):
-            continue
-        prov = key.split(":", 1)[1]
-        if key in explicit_keys:
-            grants[prov] = "granted" if answers[key] is True else "denied"
-        elif prov not in grants:
-            grants[prov] = "default_denied"
-
-    # Also ensure every additional catalog provider has an explicit default_denied status if absent.
-    for entry in catalog:
-        if entry.get("requires_sharing_consent") and entry["provider"] not in grants:
-            grants[entry["provider"]] = "default_denied"
-
-    # Assemble role_selections starting from preset, overlaying explicit per-role overrides.
-    selected_preset = answers.get("model_setup")
-    presets = form.get("presets") or {}
+    # Assemble role_selections: settled roles -> suggested roles (on bulk accept) -> explicit overrides.
     role_selections: dict[str, Any] = {}
-    if isinstance(selected_preset, str) and selected_preset in presets and selected_preset != "manual":
-        for rname, rcfg in (presets[selected_preset].get("roles") or {}).items():
-            if rcfg is not None:
+    settled_roles = prof.get("role_selections")
+    if not isinstance(settled_roles, dict):
+        settled_roles = prof.get("roles") if isinstance(prof.get("roles"), dict) else {}
+    for rname, rcfg in settled_roles.items():
+        if rname in ROLES and isinstance(rcfg, dict):
+            role_selections[rname] = copy.deepcopy(rcfg)
+            if f"role_{rname}" not in reused_keys:
+                reused_keys.append(f"role_{rname}")
+
+    suggested_roles = form.get("suggested_roles") or {}
+    if apply_defaults:
+        for rname, rcfg in suggested_roles.items():
+            if rname not in role_selections and isinstance(rcfg, dict):
                 role_selections[rname] = copy.deepcopy(rcfg)
+                if f"role_{rname}" not in defaulted_keys:
+                    defaulted_keys.append(f"role_{rname}")
 
     ignored_stale_roles: list[str] = []
     for rname in ROLES:
@@ -1632,7 +1515,7 @@ def parse_intake_reply(
             else:
                 role_selections.pop(rname, None)
 
-    if has_exams is False:
+    if not has_exams:
         for stale in ("exam_reader", "difficult_scan"):
             if stale in role_selections:
                 role_selections.pop(stale, None)
@@ -1647,11 +1530,63 @@ def parse_intake_reply(
                 resolved_copy["reuse_from"] = target_role
                 role_selections[rname] = resolved_copy
 
+    # Track unresolved required questions (including missing custom language mix instructions).
+    unresolved_required: list[dict[str, Any]] = []
+    for q in questions:
+        key = q["key"]
+        if not q.get("required") or key in conflict_keys:
+            continue
+        if key.startswith("role_"):
+            rname = key.split("role_", 1)[1]
+            if not has_exams and rname in {"exam_reader", "difficult_scan"}:
+                continue
+            if rname in role_selections:
+                continue
+        elif key in answers:
+            continue
+        unresolved_required.append({
+            "key": key,
+            "number": q["number"],
+            "prompt": q["prompt"],
+        })
+
+    if (
+        answers.get("output_language") == "custom"
+        and not _clean_text(answers.get("language_mix_instructions"))
+        and "language_mix_instructions" not in conflict_keys
+    ):
+        unresolved_required.append({
+            "key": "language_mix_instructions",
+            "number": key_to_num.get("output_language"),
+            "prompt": "Provide custom language mixing instructions.",
+        })
+
+    follow_ups_needed = [item["key"] for item in unresolved_required]
+
+    # Build per-provider grant status: "granted" | "denied" | "default_denied".
+    grants: dict[str, str] = {}
+    prof_grants = prof.get("grants") if isinstance(prof.get("grants"), dict) else {}
+    for prov, status in prof_grants.items():
+        if status is True or status == "granted":
+            grants[str(prov)] = "granted"
+        elif status is False or status == "denied":
+            grants[str(prov)] = "denied"
+        elif status == "default_denied":
+            grants[str(prov)] = "default_denied"
+    for q in questions:
+        key = q["key"]
+        if not key.startswith("provider_grant:"):
+            continue
+        prov = key.split(":", 1)[1]
+        if key in explicit_keys:
+            grants[prov] = "granted" if answers[key] is True else "denied"
+        elif prov not in grants:
+            grants[prov] = "default_denied"
+    for entry in catalog:
+        if entry.get("requires_sharing_consent") and entry["provider"] not in grants:
+            grants[entry["provider"]] = "default_denied"
+
     consent = {
-        "diagnostic": (
-            answers.get("diagnostic") in {"live", "self_scored"}
-            and ("diagnostic" in explicit_keys or prof.get("diagnostic_consented") is True)
-        ),
         "new_spending": (
             answers.get("spending_limit") == "new_paid_approved"
             and ("spending_limit" in explicit_keys or prof.get("new_spending_consented") is True)
@@ -1667,7 +1602,6 @@ def parse_intake_reply(
         "unresolved_required": unresolved_required,
         "conflicts": conflicts,
         "follow_ups_needed": follow_ups_needed,
-        "net_gross_ambiguous": net_gross_ambiguous,
         "has_exams": has_exams,
         "promised_future_exams": promised_future_exams,
         "promised_future_uploads": promised_future_uploads,
@@ -1704,9 +1638,9 @@ def _compatible_alternatives(
         if main_provider and prov != main_provider and grants.get(prov) != "granted":
             continue
         alts.append({
-            "code": entry["code"],
             "provider": prov,
             "model_id": entry["model_id"],
+            "display_name": entry["display_name"],
             "supported_efforts": list(entry["supported_efforts"]),
         })
     return alts
@@ -1724,6 +1658,23 @@ def _check_pair(
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any] | None]:
     blockers: list[dict[str, Any]] = []
     clarifications: list[dict[str, Any]] = []
+
+    if pair.get("ambiguous_matches"):
+        blockers.append({
+            "code": "ambiguous_model_name",
+            "role": role,
+            "provider": None,
+            "model_id": pair.get("model_id") or pair.get("display_name"),
+            "effort": pair.get("effort"),
+            "is_fallback": is_fallback,
+            "detail": (
+                f"Model name '{pair.get('display_name') or pair.get('model_id')}' for role '{role}' "
+                "matches multiple providers; specify provider/model_id."
+            ),
+            "alternatives": list(pair["ambiguous_matches"]),
+        })
+        return (blockers, clarifications, None)
+
     provider = str(pair.get("provider") or "")
     model_id = str(pair.get("model_id") or "")
     effort = pair.get("effort")
@@ -1749,7 +1700,21 @@ def _check_pair(
         return (blockers, clarifications, None)
 
     supported = list(entry["supported_efforts"])
-    if effort is not None and supported and effort not in supported:
+    if effort is None and supported:
+        blockers.append({
+            "code": "missing_effort",
+            "role": role,
+            "provider": provider,
+            "model_id": model_id,
+            "effort": None,
+            "is_fallback": is_fallback,
+            "detail": (
+                f"Role '{role}' using '{entry['display_name']}' requires a supported effort "
+                f"(supported: {supported})."
+            ),
+            "alternatives": list(supported),
+        })
+    elif effort is not None and supported and effort not in supported:
         blockers.append({
             "code": "unsupported_effort",
             "role": role,
@@ -1758,10 +1723,10 @@ def _check_pair(
             "effort": effort,
             "is_fallback": is_fallback,
             "detail": (
-                f"Effort '{effort}' is not supported by '{provider}/{model_id}' "
+                f"Effort '{effort}' is not supported by '{entry['display_name']}' "
                 f"for role '{role}' (supported: {supported})."
             ),
-            "alternatives": [*supported, "provider_default"],
+            "alternatives": list(supported),
         })
 
     if role == "difficult_scan" and entry.get("vision") is False:
@@ -1773,8 +1738,8 @@ def _check_pair(
             "effort": effort,
             "is_fallback": is_fallback,
             "detail": (
-                f"Model '{provider}/{model_id}' lacks visual support for difficult_scan; "
-                "pick a visually capable pair or leave unreadable pages flagged."
+                f"Model '{entry['display_name']}' lacks visual support for difficult_scan; "
+                "pick a visually capable model or leave unreadable pages flagged."
             ),
             "alternatives": _compatible_alternatives(
                 catalog, main_provider=main_provider, grants=grants, require_vision=True
@@ -1843,7 +1808,6 @@ def _check_pair(
             "effort": effort,
         },
         "resolved": {
-            "code": entry["code"],
             "provider": provider,
             "model_id": model_id,
             "display_name": entry["display_name"],
@@ -1866,10 +1830,13 @@ def validate_model_and_consent(
     *,
     main_provider: str | None = None,
     consent: dict[str, Any] | None = None,
+    has_courses: bool = True,
+    has_td_tp: bool = True,
     has_exams: bool = True,
+    needs_visual_escalation: bool | None = None,
     role_fallbacks: dict[str, list[dict[str, Any]]] | None = None,
 ) -> dict[str, Any]:
-    """Validate model routing, inheritance, fallbacks, and consent before dispatch."""
+    """Validate per-role model assignments, inheritance, fallbacks, and consent without presets."""
     catalog = _build_model_catalog(capabilities)
     catalog_by_key = {(e["provider"], e["model_id"]): e for e in catalog}
     read_only_roles, base_limits = _build_read_only_roles(capabilities)
@@ -1891,7 +1858,6 @@ def validate_model_and_consent(
             seen_clarifications.add(dedup_key)
             clarifications.append(item)
 
-    # Check session inheritance for fresh planner.
     planner_row = next(r for r in read_only_roles if r["role"] == "fresh_planner")
     if planner_row["inheritance_mode"] == "unavailable":
         offer_manual_workflow = True
@@ -1905,7 +1871,6 @@ def validate_model_and_consent(
             "alternatives": ["guided_manual_workflow"],
         })
 
-    # Check delegation slot cap.
     host_cap = int(capabilities.get("concurrency_cap", 5))
     if host_cap == 0:
         offer_manual_workflow = True
@@ -1919,7 +1884,6 @@ def validate_model_and_consent(
             "alternatives": ["guided_manual_workflow"],
         })
 
-    # Non-inferred consent boundaries.
     consent_map = consent or {}
     if selections.get("new_spending_required") and consent_map.get("new_spending") is not True:
         blockers.append({
@@ -1941,38 +1905,18 @@ def validate_model_and_consent(
             "detail": "Destructive actions require explicit student approval.",
             "alternatives": ["abort_destructive_action"],
         })
-    if (
-        consent is not None
-        and "diagnostic" in consent_map
-        and consent_map.get("diagnostic") is not True
-        and selections.get("diagnostic") in {"live", "self_scored"}
-    ):
-        blockers.append({
-            "code": "missing_diagnostic_consent",
-            "role": "consent",
-            "provider": None,
-            "model_id": None,
-            "effort": None,
-            "detail": "Diagnostic requires explicit student consent.",
-            "alternatives": ["none"],
-        })
 
     roles_input = dict(selections.get("roles") or {})
-    raw_preset = selections.get("preset") or selections.get("model_setup")
-    if isinstance(raw_preset, str):
-        preset_norm = raw_preset.strip().lower().replace("-", "_").replace(" ", "_")
-        preset: Any = "max_quality" if preset_norm == "maximum_quality" else preset_norm
-    else:
-        preset = raw_preset
-    if has_exams:
-        active_roles: list[str] = list(ROLES)
-        if selections.get("needs_visual_escalation") is False:
-            active_roles.remove("difficult_scan")
-    else:
-        active_roles = ["solution_specialist", "reviewer", "final_checker"]
-        for stale in ("exam_reader", "difficult_scan"):
-            if stale in roles_input and roles_input[stale] is not None:
-                ignored_stale_roles.append(stale)
+    needs_visual = has_exams if needs_visual_escalation is None else bool(has_exams and needs_visual_escalation)
+    active_roles = _applicable_roles(
+        has_courses=has_courses,
+        has_td_tp=has_td_tp,
+        has_exams=has_exams,
+        needs_visual=needs_visual,
+    )
+    for stale in ROLES:
+        if stale not in active_roles and stale in roles_input and roles_input[stale] is not None:
+            ignored_stale_roles.append(stale)
 
     for role in active_roles:
         raw_pair = roles_input.get(role)
@@ -1981,21 +1925,20 @@ def validate_model_and_consent(
             if target in roles_input and isinstance(roles_input[target], dict):
                 raw_pair = copy.deepcopy(roles_input[target])
         if raw_pair is None:
-            if preset == "manual":
-                blockers.append({
-                    "code": "missing_manual_role",
-                    "role": role,
-                    "provider": None,
-                    "model_id": None,
-                    "effort": None,
-                    "detail": f"Manual setup requires a valid pair or explicit reuse for role '{role}'.",
-                    "alternatives": _compatible_alternatives(
-                        catalog,
-                        main_provider=resolved_main_provider,
-                        grants=norm_grants,
-                        require_vision=(role == "difficult_scan"),
-                    ),
-                })
+            blockers.append({
+                "code": "missing_role",
+                "role": role,
+                "provider": None,
+                "model_id": None,
+                "effort": None,
+                "detail": f"Role '{role}' requires a supported model and effort assignment.",
+                "alternatives": _compatible_alternatives(
+                    catalog,
+                    main_provider=resolved_main_provider,
+                    grants=norm_grants,
+                    require_vision=(role == "difficult_scan"),
+                ),
+            })
             continue
         r_blockers, r_clars, r_info = _check_pair(
             role,
@@ -2012,10 +1955,9 @@ def validate_model_and_consent(
         if r_info is not None:
             resolved_roles[role] = r_info
 
-    # Validate role-scoped fallbacks (reject cross-role fallbacks and unauthorized providers).
     fb_map = role_fallbacks if role_fallbacks is not None else (selections.get("fallbacks") or {})
     for role, entries in fb_map.items():
-        if not has_exams and role in {"exam_reader", "difficult_scan"}:
+        if role not in active_roles:
             continue
         for fb in entries or []:
             if not isinstance(fb, dict):
@@ -2064,18 +2006,23 @@ def validate_model_and_consent(
         effective_workers = max(0, min(requested_workers, effective_cap))
 
     effective_settings = {
-        "preset": preset,
+        "module_name": selections.get("module_name") or selections.get("subject"),
         "strategy": selections.get("strategy"),
         "execution": selections.get("execution"),
-        "solution_depth": selections.get("solution_depth", "balanced"),
-        "answer_visibility": selections.get("answer_visibility", "hints"),
-        "diagnostic": selections.get("diagnostic", "none"),
+        "output_language": selections.get("output_language"),
+        "language_mix_instructions": selections.get("language_mix_instructions"),
+        "professor_messages": selections.get("professor_messages", "none"),
+        "scope_topics": selections.get("scope_topics", "confirmed_syllabus"),
+        "exclusions": selections.get("exclusions", "none"),
+        "exam_format": selections.get("exam_format", "unknown"),
         "final_check_policy": selections.get("final_check_policy", "automatic"),
         "max_workers": effective_workers,
         "retry_limit": selections.get("retry_limit", 2),
         "spending_limit": selections.get("spending_limit", "existing_only"),
-        "render_retention": selections.get("render_retention", "remove"),
     }
+
+    if has_exams:
+        effective_settings["instructor_continuity"] = selections.get("instructor_continuity", "unknown")
 
     return {
         "ok": len(blockers) == 0,
@@ -2150,7 +2097,7 @@ def select_compatible_fallback(
 
 
 class GateBlockedError(RuntimeError):
-    """Raised when a gated stage runs without required approval or pending diagnostic."""
+    """Raised when a gated stage runs without required approval."""
 
     def __init__(self, stage: str, reason: str) -> None:
         self.stage = stage
@@ -2175,16 +2122,12 @@ def init_approval_gates(
     root: str | Path,
     *,
     execution: str,
-    diagnostic: str = "none",
-    has_curriculum: bool = True,
     revision: int = 1,
     owner_role: str = "parent",
 ) -> dict[str, Any]:
-    """Initialize persisted approval gates and diagnostic pause state in state.json."""
+    """Initialize persisted interactive or autonomous approval gates in state.json."""
     if execution not in {"autonomous", "interactive"}:
         raise ValueError(f"execution must be 'autonomous' or 'interactive' (got {execution!r})")
-    if diagnostic not in {"none", "live", "self_scored"}:
-        raise ValueError(f"diagnostic must be 'none', 'live', or 'self_scored' (got {diagnostic!r})")
     manifest, state = _load_or_init_manifest(root, owner_role=owner_role)
 
     approvals: dict[str, dict[str, Any]] = {}
@@ -2205,26 +2148,16 @@ def init_approval_gates(
             }
         current_gate = None
 
-    if diagnostic == "live":
-        diagnostic_status = "pending_after_course_map" if has_curriculum else "unavailable"
-    elif diagnostic == "self_scored":
-        diagnostic_status = "self_scored_embedded"
-    else:
-        diagnostic_status = "declined"
-
     state["execution"] = execution
     state["approvals"] = approvals
     state["gate_revision"] = revision
     state["current_gate"] = current_gate
-    state["diagnostic_mode"] = diagnostic
-    state["diagnostic_status"] = diagnostic_status
-    state["diagnostic_pause_stage"] = "after_course_map" if diagnostic_status == "pending_after_course_map" else None
     state["phase"] = current_gate or state.get("phase") or "intake"
     return manifest.save(state)
 
 
 def get_gate_status(root: str | Path) -> dict[str, Any]:
-    """Return persisted gate and diagnostic status from state.json."""
+    """Return persisted approval gate status from state.json."""
     manifest = subject_state.StateManifest(root, owner_role="parent")
     state = manifest.load()
     return {
@@ -2232,9 +2165,6 @@ def get_gate_status(root: str | Path) -> dict[str, Any]:
         "gate_revision": state.get("gate_revision", 1),
         "current_gate": state.get("current_gate"),
         "approvals": copy.deepcopy(state.get("approvals") or {}),
-        "diagnostic_mode": state.get("diagnostic_mode", "none"),
-        "diagnostic_status": state.get("diagnostic_status", "declined"),
-        "diagnostic_pause_stage": state.get("diagnostic_pause_stage"),
     }
 
 
@@ -2295,28 +2225,12 @@ def reject_gate(
     approvals = dict(state.get("approvals") or {})
     approvals[stage] = {"revision": revision, "status": "rejected", "note": note}
     for downstream in APPROVAL_STAGES[idx + 1:]:
-        prev_note = ""
-        approvals[downstream] = {"revision": revision, "status": "invalidated", "note": prev_note}
+        approvals[downstream] = {"revision": revision, "status": "invalidated", "note": ""}
     state["approvals"] = approvals
     state["current_gate"] = stage
     state["gate_revision"] = revision
     state["phase"] = stage
     return manifest.save(state)
-
-
-def complete_live_diagnostic(
-    root: str | Path,
-    *,
-    summary: str = "",
-    owner_role: str = "parent",
-) -> dict[str, Any]:
-    """Mark an opted-in live diagnostic complete so autonomous runs resume."""
-    manifest = subject_state.StateManifest(root, owner_role=owner_role)
-    return manifest.update(
-        diagnostic_status="completed",
-        diagnostic_summary=summary,
-        diagnostic_pause_stage=None,
-    )
 
 
 def assert_gate_approved(
@@ -2326,16 +2240,8 @@ def assert_gate_approved(
     revision: int | None = None,
 ) -> None:
     """Raise GateBlockedError unless stage is cleared for the requested revision."""
-    idx = _validate_stage(stage)
+    _validate_stage(stage)
     status = get_gate_status(root)
-    if (
-        idx >= _validate_stage("evidence_synthesis")
-        and status["diagnostic_status"] == "pending_after_course_map"
-    ):
-        raise GateBlockedError(
-            stage,
-            "opted-in live diagnostic must complete after course_map before proceeding",
-        )
     if status["execution"] == "autonomous":
         return
     entry = (status["approvals"] or {}).get(stage)
@@ -2376,19 +2282,16 @@ def _emit(payload: dict[str, Any], *, as_json: bool, text: str | None = None) ->
 def main(argv: list[str] | None = None) -> int:
     _configure_stdio()
     parser = argparse.ArgumentParser(
-        description="Build/parse numbered Quick/Advanced intake forms and manage approval gates."
+        description="Build/parse the single numbered intake form and manage approval gates."
     )
     parser.add_argument("--root", default=None, help="Explicit subject root directory.")
-    parser.add_argument("--mode", choices=["quick", "advanced"], default="quick", help="Intake view mode.")
-    parser.add_argument("--expand", action="store_true", help="Expand existing persisted intake-map.json without renumbering.")
-    parser.add_argument("--ambiguous-net-gross", action="store_true", help="Append one net/gross follow-up when expanding.")
     parser.add_argument("--profile", default=None, help="Path to profile JSON file.")
     parser.add_argument("--inventory", default=None, help="Path to inventory JSON file (defaults to .exam-prep/inventory.json).")
+    parser.add_argument("--saved-state", default=None, help="Path to saved state.json (defaults to .exam-prep/state.json).")
     parser.add_argument("--capabilities", default=None, help="Path to runtime capabilities JSON file.")
     parser.add_argument("--reply", default=None, help="Reply text to parse against persisted or built intake form.")
+    parser.add_argument("--validate", action="store_true", help="Validate parsed role assignments and consent.")
     parser.add_argument("--init-gates", choices=["interactive", "autonomous"], default=None, help="Initialize approval gates.")
-    parser.add_argument("--diagnostic", choices=["none", "live", "self_scored"], default="none", help="Diagnostic mode when initializing gates.")
-    parser.add_argument("--no-curriculum", action="store_true", help="Mark curriculum unavailable when initializing gates.")
     parser.add_argument("--approve-gate", choices=list(APPROVAL_STAGES), default=None, help="Approve an interactive gate stage.")
     parser.add_argument("--reject-gate", choices=list(APPROVAL_STAGES), default=None, help="Reject a gate stage and invalidate downstream.")
     parser.add_argument("--gate-status", action="store_true", help="Print persisted gate status.")
@@ -2407,13 +2310,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     if args.init_gates:
-        state = init_approval_gates(
-            root,
-            execution=args.init_gates,
-            diagnostic=args.diagnostic,
-            has_curriculum=not args.no_curriculum,
-            revision=args.gate_revision,
-        )
+        state = init_approval_gates(root, execution=args.init_gates, revision=args.gate_revision)
         _emit(state, as_json=args.as_json)
         return 0
     if args.approve_gate:
@@ -2435,30 +2332,48 @@ def main(argv: list[str] | None = None) -> int:
     inventory = _load_optional_json_file(args.inventory)
     if inventory is None:
         inventory = _load_json(root / subject_state.STATE_DIR_NAME / "inventory.json")
+    saved_state = _load_optional_json_file(args.saved_state)
+    if saved_state is None:
+        saved_state = _load_json(root / subject_state.STATE_DIR_NAME / "state.json")
     capabilities = _load_optional_json_file(args.capabilities) or {"providers": [], "main_agent": {}}
 
     if args.reply is not None:
         form = load_intake_map(root)
         if form is None:
-            form = build_intake_form(args.mode, profile, inventory, capabilities, root=root, persist=True)
+            form = build_intake_form(
+                profile, inventory, capabilities, root=root, saved_state=saved_state, persist=True
+            )
         parsed = parse_intake_reply(form, args.reply, profile, capabilities)
+        if args.validate:
+            validation = validate_model_and_consent(
+                {**parsed["answers"], "roles": parsed["role_selections"]},
+                capabilities,
+                parsed["grants"],
+                consent=parsed["consent"],
+                has_courses=form.get("has_courses", True),
+                has_td_tp=form.get("has_td_tp", True),
+                has_exams=bool(parsed["has_exams"]),
+                needs_visual_escalation=form.get("needs_visual_escalation"),
+                role_fallbacks=parsed["fallbacks"],
+            )
+            parsed["validation"] = validation
         _emit(parsed, as_json=args.as_json)
         return 0
 
-    prior_form = load_intake_map(root) if args.expand else None
-    conflicts = subject_state.detect_destination_conflict(
-        root, expected_subject_name=profile.get("subject") if isinstance(profile.get("subject"), str) else None
+    expected_name = (
+        profile.get("module_name") or profile.get("subject")
+        if isinstance(profile.get("module_name") or profile.get("subject"), str)
+        else None
     )
+    conflicts = subject_state.detect_destination_conflict(root, expected_subject_name=expected_name)
     form = build_intake_form(
-        args.mode,
         profile,
         inventory,
         capabilities,
         conflicts=conflicts or None,
-        prior_form=prior_form,
         root=root,
+        saved_state=saved_state,
         persist=True,
-        ambiguous_net_gross=args.ambiguous_net_gross,
     )
     _emit(form, as_json=args.as_json, text=render_intake_form(form))
     return 0

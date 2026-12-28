@@ -1,4 +1,4 @@
-"""Build and audit two checklists from .exam-prep/tasks.json."""
+"""Publish and verify module outputs, synchronize progress and support legacy checklists."""
 from __future__ import annotations
 
 import argparse
@@ -13,13 +13,13 @@ from typing import Any
 from urllib.parse import unquote
 
 try:
-    from scripts import markdown_lint, mock_isolation, progress, schedule, subject_state
+    from scripts import markdown_lint, progress, review_flow, subject_state, synthesis
 except ImportError:
     import markdown_lint
-    import mock_isolation
     import progress
-    import schedule
+    import review_flow
     import subject_state
+    import synthesis
 
 BASE = Path(subject_state.STATE_DIR_NAME)
 PLAN = Path("STUDY_PLAN.md")
@@ -29,7 +29,7 @@ SOURCE_LABELS_FILENAME = "source-labels.json"
 PHONE_LAYOUTS: frozenset[str] = frozenset({"detailed", "compact"})
 _LABEL_NUM_RE = re.compile(r"^R([1-9]\d*)$")
 ID = r"[A-Za-z0-9][A-Za-z0-9._-]*"
-ROW = re.compile(r"^(?:- )?\[([xX ])\] (" + ID + r") ", re.M)
+ROW = re.compile(r"^(?:- )?\[([xX ])\] [\u200e\u200f\u2066-\u2069]*(" + ID + r")[\u200e\u200f\u2066-\u2069]* ", re.M)
 _MD_TASK_RE = re.compile(r"^- \[([xX ])\] (" + ID + r") \((\d+) min\) (.+)$")
 _TXT_TASK_RE = re.compile(r"^\[([xX ])\] (" + ID + r") \((\d+) min\) (.+)$")
 _REV_LINE_RE = re.compile(r"^Revision: ([1-9]\d*)$")
@@ -67,7 +67,12 @@ def save(path: Path, data: str) -> None:
 
 
 def checked(*, root: Path | None = None) -> set[str]:
-    _, _, md_path, txt_path = _paths(root)
+    base, _, md_path, txt_path = _paths(root)
+    if root and (base / "planning" / "study-plan.json").is_file():
+        profile = _read_optional("student-profile.json", base=base) or {}
+        name = profile.get("module_name") or profile.get("subject")
+        if name:
+            return _collect_module_checked_ids(root, base, module_names=subject_state.module_output_names(name))
     return {
         i
         for p in [md_path, txt_path]
@@ -809,6 +814,11 @@ def _render_and_check_refs(
     used_source_labels: list[tuple[str, str]] | None = None,
     used_marking_labels: list[tuple[str, str]] | None = None,
 ) -> None:
+    if __package__:
+        from . import mock_isolation
+    else:
+        import mock_isolation
+
     i, n, kind = t["id"], t["min"], t["kind"]
     act, gate = plain(t["action"]), plain(t["done"])
     sig = (act.casefold(), json.dumps(t["refs"], sort_keys=True))
@@ -1037,6 +1047,11 @@ def _make_v12(
     phone_layout: str | None = None,
     out_meta: dict[str, Any] | None = None,
 ) -> tuple[dict[Path, str], dict[str, Any]]:
+    if __package__:
+        from . import mock_isolation, schedule
+    else:
+        import mock_isolation, schedule
+
     held = set(profile.get("held", []))
     aliases = profile.get("aliases", {})
     require(not set(aliases).intersection(aliases.values()), "flatten question aliases first")
@@ -1282,6 +1297,11 @@ def make(
     phone_layout: str | None = None,
     out_meta: dict[str, Any] | None = None,
 ) -> tuple[dict[Path, str], dict[str, Any]]:
+    if __package__:
+        from . import schedule
+    else:
+        import schedule
+
     base, plan_path, md_path, txt_path = _paths(root)
     profile = read("student-profile.json", base=base)
     files = read("inventory.json", base=base)["files"]
@@ -1508,14 +1528,861 @@ def _record_exported(root: Path, base: Path, stats: dict[str, Any]) -> None:
         progress.write_notes_archive(base, notes_by_id, task_order)
 
 
+def _sanitize_module_text(text: Any) -> str:
+    cleaned = str(text or "").replace("\r\n", "\n").replace("\r", "\n")
+    cleaned = cleaned.replace("$", "").replace("***", "**").replace("___", "__")
+    cleaned = re.sub(r"<[^>]+>", "", cleaned)
+    cleaned = cleaned.replace("\\", "")
+    return " ".join(cleaned.split()).strip()
+
+
+_MODULE_TEXT: dict[str, dict[str, str]] = {
+    "english": {
+        "title": "{module} Study Plan ({strategy})",
+        "mix_note": "Language mix: {instructions}",
+        "no_exam_notice": "No past exams available; recurrence is unavailable and priorities follow curriculum emphasis.",
+        "unusable_notice": "Past papers were found ({count} assessment(s)), but none are readable and comparable enough to establish a denominator; recurrence is unavailable.",
+        "rec_no_exam": "Recurrence unavailable (no past exams)",
+        "rec_unusable": "Recurrence unavailable (unreadable papers; no comparable denominator)",
+        "rec_exams": "{present}/{readable} exams",
+        "verb_read": "Read",
+        "verb_solve": "Solve",
+        "year_exam": "{year} exam",
+        "h_optional": "Optional work",
+        "h_excluded": "Excluded by exam guidance",
+        "h_gaps": "Evidence gaps",
+        "note": "Note",
+        "hist_suffix": " (historical: {present}/{readable} exams)",
+    },
+    "french": {
+        "title": "Plan d'étude {module} ({strategy})",
+        "mix_note": "Mélange linguistique : {instructions}",
+        "no_exam_notice": "Aucun examen antérieur disponible ; la récurrence est indisponible et les priorités suivent l'accent du programme.",
+        "unusable_notice": "Des sujets antérieurs ont été trouvés ({count} épreuve(s)), mais aucun n'est suffisamment lisible et comparable pour établir un dénominateur ; la récurrence est indisponible.",
+        "rec_no_exam": "Récurrence indisponible (aucun examen antérieur)",
+        "rec_unusable": "Récurrence indisponible (sujets illisibles ; aucun dénominateur comparable)",
+        "rec_exams": "{present}/{readable} examens",
+        "verb_read": "Lire",
+        "verb_solve": "Résoudre",
+        "year_exam": "examen {year}",
+        "h_optional": "Travail optionnel",
+        "h_excluded": "Exclu selon les consignes d'examen",
+        "h_gaps": "Lacunes de preuves",
+        "note": "Remarque",
+        "hist_suffix": " (historique : {present}/{readable} examens)",
+    },
+    "arabic": {
+        "title": "خطة دراسة {module} ({strategy})",
+        "mix_note": "مزيج اللغة: {instructions}",
+        "no_exam_notice": "لا توجد امتحانات سابقة متاحة؛ التكرار غير متاح والأولويات تتبع تركيز المنهج.",
+        "unusable_notice": "تم العثور على أوراق امتحانات سابقة ({count})، لكن لا توجد أوراق مقروءة وقابلة للمقارنة بما يكفي لتحديد مقام؛ التكرار غير متاح.",
+        "rec_no_exam": "التكرار غير متاح (لا توجد امتحانات سابقة)",
+        "rec_unusable": "التكرار غير متاح (أوراق غير مقروءة؛ لا يوجد مقام قابل للمقارنة)",
+        "rec_exams": "{present}/{readable} امتحانات",
+        "verb_read": "اقرأ",
+        "verb_solve": "حلّ",
+        "year_exam": "امتحان {year}",
+        "h_optional": "عمل اختياري",
+        "h_excluded": "مستبعد وفق توجيهات الامتحان",
+        "h_gaps": "فجوات في الأدلة",
+        "note": "ملاحظة",
+        "hist_suffix": " (تاريخيًا: {present}/{readable} امتحانات)",
+    },
+}
+
+
+def _has_unbalanced_bidi(text: str) -> str | None:
+    for lineno, line in enumerate(text.splitlines(), start=1):
+        depth = 0
+        for ch in line:
+            if ch in (markdown_lint.LRI, markdown_lint.RLI, markdown_lint.FSI):
+                depth += 1
+            elif ch == markdown_lint.PDI:
+                depth -= 1
+                if depth < 0:
+                    return f"line {lineno}: unexpected bidi isolate close (U+2069)"
+        if depth != 0:
+            return f"line {lineno}: unclosed bidi isolate control"
+    return None
+
+
+def _friendly_source_label(task: dict[str, Any], locator: str, *, lang: str = "english") -> str:
+    tx = _MODULE_TEXT.get(lang, _MODULE_TEXT["english"])
+    if task.get("kind") == "exam_practice" and task.get("year"):
+        yr_str = str(task["year"])
+        yr_tok = markdown_lint.bidi_isolate_ltr(yr_str) if lang == "arabic" else yr_str
+        return tx["year_exam"].format(year=yr_tok)
+    if locator:
+        return Path(locator).stem
+    return _sanitize_module_text(task.get("title") or "source")
+
+
+def _format_topic_recurrence_line(
+    topic_block: dict[str, Any],
+    *,
+    is_no_exam: bool,
+    is_unusable: bool,
+    bold: bool = True,
+    lang: str = "english",
+) -> str:
+    tx = _MODULE_TEXT.get(lang, _MODULE_TEXT["english"])
+    rtl = lang == "arabic"
+    if is_no_exam:
+        line = tx["rec_no_exam"]
+        return markdown_lint.bidi_rtl_line(line) if rtl else line
+    rec = topic_block.get("recurrence")
+    if isinstance(rec, dict) and rec.get("cohorts"):
+        lines = []
+        for row in rec["cohorts"]:
+            label = markdown_lint.bidi_format_mixed(_sanitize_module_text(row["cohort"]) + ":", rtl=rtl)
+            detail = _format_topic_recurrence_line(
+                {"recurrence": row, "question_types": row["question_types"]},
+                is_no_exam=False, is_unusable=is_unusable, bold=bold, lang=lang,
+            )
+            line = f"{label} {detail}"
+            lines.append(markdown_lint.bidi_rtl_line(line) if rtl else line)
+        return ("\n\n" if bold else "\n").join(lines)
+    if is_unusable or not isinstance(rec, dict) or int(rec.get("readable_sittings", 0)) <= 0:
+        line = tx["rec_unusable"]
+        return markdown_lint.bidi_rtl_line(line) if rtl else line
+    present = int(rec.get("present_sittings", 0))
+    readable = int(rec.get("readable_sittings", 0))
+    if rtl:
+        ratio_tok = markdown_lint.bidi_isolate_ltr(f"{present}/{readable}")
+        core = f"{ratio_tok} امتحانات"
+    else:
+        core = tx["rec_exams"].format(present=present, readable=readable)
+    head = f"**{core}**" if bold else core
+    parts = [head]
+    for qt in (topic_block.get("question_types") or ()):
+        if isinstance(qt, dict):
+            q_label = _sanitize_module_text(qt.get("label") or qt.get("family_id") or "")
+            q_pres = int(qt.get("present_sittings", 0))
+            if q_label:
+                if rtl:
+                    label = markdown_lint.bidi_format_mixed(q_label, rtl=True)
+                    count = markdown_lint.bidi_isolate_ltr(f"{q_pres}\u2060×")
+                    parts.append(f"{label} {count}")
+                else:
+                    parts.append(f"{q_label} {q_pres}×")
+    joined = " · ".join(parts)
+    return markdown_lint.bidi_rtl_line(joined) if rtl else joined
+
+
+def _format_module_task_row(
+    task: dict[str, Any],
+    *,
+    checked: bool,
+    root: Path | None,
+    lang: str = "english",
+) -> tuple[str, str]:
+    tid = str(task.get("id") or "").strip()
+    require(re.fullmatch(ID, tid), f"invalid task ID {tid!r}")
+    tx = _MODULE_TEXT.get(lang, _MODULE_TEXT["english"])
+    rtl = lang == "arabic"
+    mark = "x" if checked else " "
+    verb = tx["verb_read"] if task.get("kind") == "read" else tx["verb_solve"]
+    locator = str(task.get("source_locator") or "").strip()
+    label = _friendly_source_label(task, locator, lang=lang)
+    pages = task.get("pages")
+    exercise = task.get("exercise")
+    subpart = task.get("subpart")
+    md_ref = markdown_lint.format_source_ref_md(
+        locator,
+        label=label,
+        pages=pages,
+        exercise=exercise,
+        subpart=subpart,
+        root=root,
+        bold=True,
+        lang=lang,
+    )
+    txt_ref = markdown_lint.format_source_ref_plain(
+        locator,
+        label=label,
+        pages=pages,
+        exercise=exercise,
+        subpart=subpart,
+        root=root,
+        lang=lang,
+    )
+    if rtl:
+        tid_disp = f"{markdown_lint.RLM}{markdown_lint.bidi_isolate_ltr(tid)}"
+        return (f"- [{mark}] {tid_disp} {verb} {md_ref}", f"[{mark}] {tid_disp} {verb} {txt_ref}")
+    return (f"- [{mark}] {tid} {verb} {md_ref}", f"[{mark}] {tid} {verb} {txt_ref}")
+
+
+def _extract_module_structure(text: str, *, is_md: bool) -> tuple[str, int | None, list[str], list[tuple[bool, str]]]:
+    lines = text.splitlines()
+    title = ""
+    revision: int | None = None
+    if lines:
+        raw_title = lines[0][2:].strip() if (is_md and lines[0].startswith("# ")) else lines[0].strip()
+        title = markdown_lint.strip_bidi_controls(raw_title)
+    if len(lines) >= 2:
+        rev_m = _REV_LINE_RE.match(markdown_lint.strip_bidi_controls(lines[1]).strip())
+        if rev_m:
+            revision = int(rev_m.group(1))
+    headings: list[str] = []
+    tasks: list[tuple[bool, str]] = []
+    task_pat = _MD_TASK_RE if is_md else _TXT_TASK_RE
+    alt_pat = re.compile(r"^(?:- )?\[([xX ])\] (" + ID + r") ")
+    for line in lines[2:]:
+        clean_line = markdown_lint.strip_bidi_controls(line)
+        if is_md and line.startswith("### "):
+            headings.append(clean_line[4:].strip())
+            continue
+        if not is_md and re.match(r"^\d+\.\s+", clean_line):
+            headings.append(clean_line.strip())
+            continue
+        tm = task_pat.match(clean_line) or alt_pat.match(clean_line)
+        if tm and (not is_md or line.startswith("- [")):
+            if is_md or line.startswith("["):
+                tasks.append((tm.group(1).strip() != "", tm.group(2)))
+    return title, revision, headings, tasks
+
+
+def validate_module_parity(
+    plan_md: str,
+    mobile_txt: str,
+    *,
+    raise_on_error: bool = False,
+) -> dict[str, Any]:
+    """Verify title, revision, topic order, task IDs, order, completion status, bidi balance, and plain-text mobile rules."""
+    violations: list[str] = []
+    if "](" in mobile_txt:
+        violations.append("mobile checklist must not contain Markdown links")
+    for name, body in (("plan", plan_md), ("mobile", mobile_txt)):
+        if ".exam-prep/" in body:
+            violations.append(f"{name} output must not expose internal .exam-prep/ paths")
+        bidi_err = _has_unbalanced_bidi(body)
+        if bidi_err:
+            violations.append(f"{name} unbalanced bidi isolate ({bidi_err})")
+
+    md_title, md_rev, md_headings, md_tasks = _extract_module_structure(plan_md, is_md=True)
+    txt_title, txt_rev, txt_headings, txt_tasks = _extract_module_structure(mobile_txt, is_md=False)
+
+    if md_title != txt_title:
+        violations.append(f"title mismatch: plan={md_title!r} mobile={txt_title!r}")
+    if md_rev != txt_rev:
+        violations.append(f"revision mismatch: plan={md_rev!r} mobile={txt_rev!r}")
+    if md_headings != txt_headings:
+        violations.append(f"topic headings mismatch: plan={md_headings!r} mobile={txt_headings!r}")
+    if md_tasks != txt_tasks:
+        violations.append(f"task order/status mismatch: plan={md_tasks!r} mobile={txt_tasks!r}")
+
+    if raise_on_error and violations:
+        raise ValueError("Module checklist parity failed: " + "; ".join(violations))
+    return {
+        "ok": not violations,
+        "count": len(md_tasks),
+        "revision": md_rev,
+        "violations": violations,
+    }
+
+
+def _collect_module_progress(
+    root: Path,
+    base: Path,
+    *,
+    module_names: dict[str, str],
+    study_plan: dict[str, Any] | None = None,
+    explicit_completed: set[str] | None = None,
+    confirm_conflicts: bool = False,
+) -> dict[str, Any]:
+    completed: set[str] = set(explicit_completed or ())
+    notes_by_id: dict[str, list[str]] = {}
+
+    def _merge_notes(tid: str, items: Any) -> None:
+        if not tid or not isinstance(items, list):
+            return
+        bucket = notes_by_id.setdefault(tid, [])
+        for raw in items:
+            cleaned = " ".join(str(raw).split()).strip()
+            if cleaned and cleaned not in bucket:
+                bucket.append(cleaned)
+
+    prog_doc = progress.load_progress(base)
+    previous = prog_doc.get("task_id_map") or {}
+    active = [task for key in ("tasks", "optional_tasks") for task in (study_plan or {}).get(key, [])]
+    labels = progress.legacy_task_labels(base)
+    matches = progress.match_legacy_tasks(labels, active)
+    ambiguous = {
+        task["id"] for task in active if task["id"] in labels
+        and matches.get(task.get("task_key")) != task["id"]
+        and (labels[task["id"]] or previous.get(task.get("task_key")) != task["id"])
+    }
+
+    def legacy_id(tid: str) -> str:
+        return f"legacy-{tid}" if tid in ambiguous else tid
+
+    matched_ids = {task["id"] for task in active if previous.get(task.get("task_key")) == task["id"]}
+
+    def saved_id(tid: str) -> str:
+        return tid if tid in matched_ids else legacy_id(tid)
+
+    profile = _read_optional("student-profile.json", base=base) or {}
+    for x in profile.get("completed") or ():
+        if isinstance(x, str) and x.strip():
+            completed.add(legacy_id(x.strip()))
+    for rec in profile.get("completed_records") or ():
+        if isinstance(rec, dict) and isinstance(rec.get("id"), str) and rec["id"].strip():
+            completed.add(legacy_id(rec["id"].strip()))
+    tasks_doc = _read_optional("tasks.json", base=base) or {}
+    for t in tasks_doc.get("tasks") or ():
+        if isinstance(t, dict) and isinstance(t.get("id"), str):
+            tid = legacy_id(t["id"].strip())
+            if t.get("checked") is True:
+                completed.add(tid)
+            _merge_notes(tid, t.get("notes"))
+    if isinstance(study_plan, dict):
+        for list_key in ("tasks", "optional_tasks"):
+            for t in study_plan.get(list_key) or ():
+                if isinstance(t, dict) and isinstance(t.get("id"), str):
+                    tid = t["id"].strip()
+                    if t.get("checked") is True:
+                        completed.add(tid)
+                    _merge_notes(tid, t.get("notes"))
+    completed.update(saved_id(tid) for tid in prog_doc["exported_checked"])
+    for tid, nlist in (prog_doc.get("notes") or {}).items():
+        _merge_notes(saved_id(tid), nlist)
+    undo_revs = {saved_id(tid): rev for tid, rev in prog_doc["undo_revisions"].items()}
+
+    candidate_files = [
+        root / "STUDY_CHECKLIST.md",
+        root / "STUDY_CHECKLIST_MOBILE.txt",
+        root / module_names["plan"],
+        root / module_names["mobile"],
+    ]
+    parsed_imports: list[dict[str, Any]] = []
+    for path in candidate_files:
+        if path.is_file():
+            try:
+                raw = path.read_text(encoding="utf-8-sig")
+            except OSError:
+                continue
+            parsed = progress.parse_checklist_progress(raw)
+            parsed["source"] = path.name
+            translate = legacy_id if path.name in {"STUDY_CHECKLIST.md", "STUDY_CHECKLIST_MOBILE.txt"} else saved_id
+            parsed["checked"] = [translate(tid) for tid in parsed["checked"]]
+            parsed_imports.append(parsed)
+            for tid, nlist in (parsed.get("notes") or {}).items():
+                _merge_notes(translate(tid), nlist)
+    conflicts: list[dict[str, Any]] = []
+    ignored_stale_undo: list[str] = []
+    if parsed_imports:
+        merge_res = progress.merge_progress(
+            parsed_imports,
+            base_checked=completed,
+            undo_revisions=undo_revs,
+            confirm_conflicts=confirm_conflicts,
+        )
+        completed = set(merge_res["merged_checked"])
+        conflicts = list(merge_res.get("conflicts") or ())
+        ignored_stale_undo = list(merge_res.get("ignored_stale_undo") or ())
+    elif undo_revs:
+        completed -= set(undo_revs.keys())
+    return {
+        "checked": completed,
+        "notes": {k: v for k, v in notes_by_id.items() if v},
+        "conflicts": conflicts,
+        "ignored_stale_undo": ignored_stale_undo,
+    }
+
+
+def _collect_module_checked_ids(
+    root: Path,
+    base: Path,
+    *,
+    module_names: dict[str, str],
+    explicit_completed: set[str] | None = None,
+) -> set[str]:
+    return set(
+        _collect_module_progress(
+            root,
+            base,
+            module_names=module_names,
+            explicit_completed=explicit_completed,
+        )["checked"]
+    )
+
+
+def _is_obsolete_simplified_locator(locator: str, *, suppress_report_name: str | None = None) -> bool:
+    if locator in subject_state.OBSOLETE_SIMPLIFIED_FIXED_NAMES:
+        return True
+    if subject_state.MOCK_FILE_RE.match(locator) or subject_state.MARKING_FILE_RE.match(locator):
+        return True
+    if suppress_report_name and locator == suppress_report_name:
+        return True
+    return False
+
+
+def _has_exam_report(study_plan: dict, products: dict) -> bool:
+    assessments = (products.get("question_bank") or {}).get("assessments") or ()
+    return any(isinstance(a, dict) for a in assessments) and not any(
+        doc.get("is_no_exam") for doc in (
+            study_plan, products.get("topic_priorities") or {}, products.get("frequency_matrix") or {}
+        )
+    )
+
+
+def render_module_outputs(
+    *,
+    module_name: str,
+    study_plan: dict[str, Any],
+    synthesis_products: dict[str, dict[str, Any]],
+    exam_guidance: dict[str, Any] | None = None,
+    root: Path | None = None,
+    checked_ids: set[str] | frozenset[str] | None = None,
+    notes_by_id: dict[str, list[str]] | None = None,
+    revision: int = 1,
+    output_language: str | None = None,
+    language_mix_instructions: str | None = None,
+) -> tuple[dict[str, str], dict[str, Any]]:
+    """Render exact module-named plan, mobile checklist, and optional exam patterns report (#23, #24)."""
+    tp = synthesis_products.get("topic_priorities") or {}
+    freq = synthesis_products.get("frequency_matrix") or {}
+    qb = synthesis_products.get("question_bank") or {}
+    assessments = [a for a in (qb.get("assessments") or ()) if isinstance(a, dict)]
+    is_no_exam = not _has_exam_report(study_plan, synthesis_products)
+    by_family_freq = freq.get("by_family") or {}
+    any_readable = any(int((e or {}).get("total_readable_sittings", 0)) > 0 for e in by_family_freq.values())
+    is_unusable = (not is_no_exam) and (not any_readable)
+    include_report = not is_no_exam
+
+    eff_lang_raw = output_language if output_language is not None else study_plan.get("output_language")
+    eff_mix_raw = (
+        language_mix_instructions
+        if language_mix_instructions is not None
+        else study_plan.get("language_mix_instructions")
+    )
+    lang_cfg = markdown_lint.resolve_language_config(eff_lang_raw, eff_mix_raw)
+    base_lang = lang_cfg["base"]
+    head_lang = lang_cfg["headings"]
+    sum_lang = lang_cfg["summaries"]
+    base_rtl = base_lang == "arabic"
+    head_rtl = head_lang == "arabic"
+    tx = _MODULE_TEXT[base_lang]
+    tx_h = _MODULE_TEXT[head_lang]
+
+    def _base_line(text: str) -> str:
+        return markdown_lint.bidi_rtl_line(text) if base_rtl else text
+
+    def _head_line(text: str) -> str:
+        return markdown_lint.bidi_rtl_line(text) if head_rtl else text
+
+    names = subject_state.module_output_names(module_name, include_report=include_report)
+    clean_module = " ".join(module_name.split()).strip()
+    done_set = set(checked_ids or ())
+    notes_map: dict[str, list[str]] = {
+        str(k).strip(): [str(x).strip() for x in v if str(x).strip()]
+        for k, v in (notes_by_id or {}).items()
+        if isinstance(v, list)
+    }
+    canonical_root = Path(root).resolve() if root is not None else None
+
+    def _append_task_with_notes(task: dict[str, Any]) -> None:
+        tid = str(task.get("id") or "").strip()
+        md_row, txt_row = _format_module_task_row(
+            task,
+            checked=(tid in done_set),
+            root=canonical_root,
+            lang=base_lang,
+        )
+        plan_lines.append(md_row)
+        mobile_lines.append(txt_row)
+        task_notes: list[str] = []
+        for raw_note in list(task.get("notes") or ()) + list(notes_map.get(tid) or ()):
+            clean_note = _sanitize_module_text(raw_note)
+            if clean_note and clean_note not in task_notes:
+                task_notes.append(clean_note)
+        for note in task_notes:
+            note_disp = markdown_lint.bidi_format_mixed(note, rtl=base_rtl)
+            note_body = _base_line(f"{tx['note']} — {note_disp}")
+            plan_lines.append(f"  - {note_body}")
+            mobile_lines.append(f"  {note_body}")
+    strategy_label = _sanitize_module_text(study_plan.get("strategy") or "80/20")
+    mod_disp = markdown_lint.bidi_format_mixed(clean_module, rtl=base_rtl)
+    strat_disp = markdown_lint.bidi_format_mixed(strategy_label, rtl=base_rtl)
+    title = _base_line(tx["title"].format(module=mod_disp, strategy=strat_disp))
+
+    revision_line = _base_line(markdown_lint.bidi_format_mixed(f"Revision: {revision}", rtl=base_rtl))
+    plan_lines: list[str] = [f"# {title}", revision_line, ""]
+    mobile_lines: list[str] = [title, revision_line, ""]
+
+    if lang_cfg["mode"] == "custom" and lang_cfg["mix_instructions"]:
+        mix_disp = markdown_lint.bidi_format_mixed(_sanitize_module_text(lang_cfg["mix_instructions"]), rtl=base_rtl)
+        mix_line = _base_line(tx["mix_note"].format(instructions=mix_disp))
+        plan_lines.extend([mix_line, ""])
+        mobile_lines.extend([mix_line, ""])
+
+    if is_no_exam:
+        notice = _base_line(tx["no_exam_notice"])
+        plan_lines.extend([notice, ""])
+        mobile_lines.extend([notice, ""])
+    elif is_unusable:
+        cnt_tok = markdown_lint.bidi_isolate_ltr(str(len(assessments))) if base_rtl else str(len(assessments))
+        notice = _base_line(tx["unusable_notice"].format(count=cnt_tok))
+        plan_lines.extend([notice, ""])
+        mobile_lines.extend([notice, ""])
+    elif note := synthesis.comparability_note(freq, base_lang):
+        plan_lines.extend([_base_line(note), ""])
+        mobile_lines.extend([_base_line(note), ""])
+
+    def _emit_topics(topics: list[dict[str, Any]]) -> None:
+        for idx, block in enumerate(topics, start=1):
+            t_title = _sanitize_module_text(block.get("title") or block.get("topic_id") or f"Topic {idx}")
+            heading_text = _head_line(markdown_lint.bidi_numbered_heading(idx, t_title, rtl=head_rtl))
+            rec_md = _format_topic_recurrence_line(
+                block, is_no_exam=is_no_exam, is_unusable=is_unusable, bold=True, lang=sum_lang
+            )
+            rec_txt = _format_topic_recurrence_line(
+                block, is_no_exam=is_no_exam, is_unusable=is_unusable, bold=False, lang=sum_lang
+            )
+            plan_lines.extend([f"### {heading_text}", "", rec_md, ""])
+            mobile_lines.extend([heading_text, rec_txt, ""])
+            for task in (block.get("tasks") or ()):
+                if not isinstance(task, dict):
+                    continue
+                _append_task_with_notes(task)
+            plan_lines.append("")
+            mobile_lines.append("")
+
+    core_topics = [t for t in (study_plan.get("core_topics") or ()) if isinstance(t, dict)]
+    opt_topics = [t for t in (study_plan.get("optional_topics") or ()) if isinstance(t, dict)]
+    _emit_topics(core_topics)
+
+    opt_tasks_flat = [t for t in (study_plan.get("optional_tasks") or ()) if isinstance(t, dict)]
+    assigned_opt_ids = {
+        str(t.get("id") or "")
+        for block in opt_topics
+        for t in (block.get("tasks") or ())
+        if isinstance(t, dict)
+    }
+    extra_opt_tasks = [t for t in opt_tasks_flat if str(t.get("id") or "") not in assigned_opt_ids]
+    if opt_topics or extra_opt_tasks:
+        h_opt = _head_line(tx_h["h_optional"])
+        plan_lines.extend([f"## {h_opt}", ""])
+        mobile_lines.extend([h_opt, ""])
+        if opt_topics:
+            _emit_topics(opt_topics)
+        if extra_opt_tasks:
+            for task in extra_opt_tasks:
+                _append_task_with_notes(task)
+            plan_lines.append("")
+            mobile_lines.append("")
+
+    excluded = [e for e in (study_plan.get("excluded") or ()) if isinstance(e, dict)]
+    if excluded:
+        h_excl = _head_line(tx_h["h_excluded"])
+        plan_lines.extend([f"## {h_excl}", ""])
+        mobile_lines.extend([h_excl, ""])
+        for ex in excluded:
+            ex_title = markdown_lint.bidi_format_mixed(
+                _sanitize_module_text(ex.get("title") or ex.get("topic_id") or ""),
+                rtl=base_rtl,
+            )
+            ex_reason = markdown_lint.bidi_format_mixed(
+                _sanitize_module_text(synthesis.exclusion_detail(str(ex.get("reason") or ""), base_lang)),
+                rtl=base_rtl,
+            )
+            hist = ex.get("historical_recurrence")
+            hist_txt = ""
+            if isinstance(hist, dict):
+                for row in hist.get("cohorts", [hist]):
+                    if not row.get("readable_sittings"):
+                        continue
+                    if "cohort" in row:
+                        hist_txt += " " + markdown_lint.bidi_format_mixed(_sanitize_module_text(row["cohort"]), rtl=base_rtl)
+                    if base_rtl:
+                        ratio_tok = markdown_lint.bidi_isolate_ltr(f"{row['present_sittings']}/{row['readable_sittings']}")
+                        hist_txt += f" (تاريخيًا: {ratio_tok} امتحانات)"
+                    else:
+                        hist_txt += tx["hist_suffix"].format(present=row["present_sittings"], readable=row["readable_sittings"])
+            body = _base_line(f"{ex_title}: {ex_reason}{hist_txt}")
+            plan_lines.append(f"- {body}")
+            mobile_lines.append(f"- {body}")
+        plan_lines.append("")
+        mobile_lines.append("")
+
+    gaps = [g for g in (study_plan.get("gaps") or ()) if isinstance(g, dict)]
+    if gaps:
+        h_gaps = _head_line(tx_h["h_gaps"])
+        plan_lines.extend([f"## {h_gaps}", ""])
+        mobile_lines.extend([h_gaps, ""])
+        for g in gaps:
+            detail = markdown_lint.bidi_format_mixed(
+                _sanitize_module_text(synthesis.gap_detail(g, base_lang)),
+                rtl=base_rtl,
+            )
+            body = _base_line(detail)
+            plan_lines.append(f"- {body}")
+            mobile_lines.append(f"- {body}")
+        plan_lines.append("")
+        mobile_lines.append("")
+
+    plan_md = "\n".join(plan_lines).rstrip() + "\n"
+    mobile_txt = "\n".join(mobile_lines).rstrip() + "\n"
+
+    markdown_lint.lint_markdown(plan_md, doc_name=names["plan"], root=canonical_root, raise_on_error=True)
+    parity = validate_module_parity(plan_md, mobile_txt, raise_on_error=True)
+
+    outputs: dict[str, str] = {
+        names["plan"]: plan_md,
+        names["mobile"]: mobile_txt,
+    }
+    if include_report:
+        report_md = synthesis.render_module_exam_patterns_md(
+            synthesis_products,
+            module_name=clean_module,
+            exam_guidance=exam_guidance if exam_guidance is not None else study_plan.get("exam_guidance"),
+            root=canonical_root,
+            output_language=lang_cfg["mode"],
+            language_mix_instructions=lang_cfg["mix_instructions"] or None,
+            write=False,
+        )
+        require(".exam-prep/" not in report_md, "exam patterns report must not expose internal .exam-prep/ paths")
+        outputs[names["report"]] = report_md
+
+    meta = {
+        "module_name": clean_module,
+        "output_names": names,
+        "output_language": lang_cfg["mode"],
+        "language_mix_instructions": lang_cfg["mix_instructions"],
+        "include_report": include_report,
+        "is_no_exam": is_no_exam,
+        "is_unusable_papers": is_unusable,
+        "revision": revision,
+        "task_count": parity["count"],
+    }
+    return outputs, meta
+
+
+def publish_module_outputs(
+    root: str | Path,
+    *,
+    module_name: str,
+    study_plan: dict[str, Any],
+    synthesis_products: dict[str, dict[str, Any]],
+    exam_guidance: dict[str, Any] | None = None,
+    completed_ids: set[str] | list[str] | tuple[str, ...] | None = None,
+    revision: int | None = None,
+    confirm_conflicts: bool = False,
+    owner_role: str = "parent",
+    output_language: str | None = None,
+    language_mix_instructions: str | None = None,
+) -> dict[str, Any]:
+    """Atomically publish module outputs, preserve legacy progress, retire owned obsolete outputs, and protect unowned files."""
+    canonical_root = subject_state.resolve_subject_root(root)
+    base = canonical_root / subject_state.STATE_DIR_NAME
+    reg = subject_state.ArtifactRegistry(canonical_root, owner_role=owner_role)
+
+    all_names = subject_state.module_output_names(module_name, include_report=True)
+    inv_doc = _read_optional("inventory.json", base=base) or {}
+    inv_files = inv_doc.get("files") if isinstance(inv_doc.get("files"), dict) else {}
+    if owner_role != "parent":
+        raise subject_state.WriterOwnershipError("Only the parent may publish module outputs")
+    destinations = subject_state.module_output_names(module_name, include_report=_has_exam_report(study_plan, synthesis_products))
+    owned = reg.owned_locators(include_retired=False)
+    for fname in destinations.values():
+        if fname in inv_files:
+            raise subject_state.LocatorCollisionError(f"Module destination {fname!r} is in the source inventory")
+        target = canonical_root / fname
+        if target.is_symlink() or (target.exists() and (fname not in owned or not target.is_file())):
+            raise subject_state.LocatorCollisionError(f"Cannot replace unowned destination {fname!r}")
+
+    state_doc = _read_optional("state.json", base=base) or {}
+    if state_doc.get("execution") == "interactive":
+        review_flow.assert_gate_approved(canonical_root, stage="adjudicated_plan")
+        review_flow.assert_gate_approved(canonical_root, stage="checklists")
+    profile_doc = _read_optional("student-profile.json", base=base) or {}
+    review_flow.require_verified_publication(base, state_doc, profile_doc, study_plan)
+    eff_lang = (
+        output_language
+        if output_language is not None
+        else (study_plan.get("output_language") or profile_doc.get("output_language"))
+    )
+    eff_mix = (
+        language_mix_instructions
+        if language_mix_instructions is not None
+        else (study_plan.get("language_mix_instructions") or profile_doc.get("language_mix_instructions"))
+    )
+    eff_rev = revision
+    if eff_rev is None:
+        prog_existing = progress.load_progress(base)
+        rev_candidates = [
+            int(v)
+            for v in (state_doc.get("output_revision"), prog_existing.get("exported_revision"))
+            if isinstance(v, int) and not isinstance(v, bool) and v >= 1
+        ]
+        eff_rev = (max(rev_candidates) + 1) if rev_candidates else 1
+
+    collected = _collect_module_progress(
+        canonical_root,
+        base,
+        module_names=all_names,
+        study_plan=study_plan,
+        explicit_completed={str(x).strip() for x in (completed_ids or ()) if str(x).strip()},
+        confirm_conflicts=confirm_conflicts,
+    )
+    preserved_checked = set(collected["checked"])
+    preserved_notes = dict(collected["notes"])
+    outputs, meta = render_module_outputs(
+        module_name=module_name,
+        study_plan=study_plan,
+        synthesis_products=synthesis_products,
+        exam_guidance=exam_guidance,
+        root=canonical_root,
+        checked_ids=preserved_checked,
+        notes_by_id=preserved_notes,
+        revision=eff_rev,
+        output_language=eff_lang,
+        language_mix_instructions=eff_mix,
+    )
+
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    subject_state.snapshot_subject(canonical_root)
+
+    # Retire owned obsolete outputs (archiving privately under .exam-prep/archive/)
+    suppress_report = None if meta["include_report"] else all_names["report"]
+    owned_active = reg.list_artifacts(status="active") + reg.list_artifacts(status="staged")
+    owned_locators_active = {str(a.get("locator") or "") for a in owned_active}
+    retired_outputs: list[str] = []
+    archive_dir = base / "archive" / f"obsolete-{stamp}"
+    for art in owned_active:
+        loc = str(art.get("locator") or "")
+        aid = str(art.get("id") or "")
+        if not _is_obsolete_simplified_locator(loc, suppress_report_name=suppress_report):
+            continue
+        obs_path = canonical_root / loc
+        if obs_path.is_file():
+            archive_dir.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(obs_path, archive_dir / obs_path.name)
+            obs_path.unlink()
+        reg.retire(aid, reason="suppressed obsolete output in simplified module publication")
+        retired_outputs.append(loc)
+
+    # Detect unowned files matching obsolete deliverable names and leave them untouched
+    protected_unowned: list[str] = []
+    if canonical_root.is_dir():
+        for child in sorted(canonical_root.iterdir(), key=lambda p: p.name):
+            if not child.is_file():
+                continue
+            cname = child.name
+            if cname in outputs or cname in owned_locators_active:
+                continue
+            if _is_obsolete_simplified_locator(cname, suppress_report_name=suppress_report):
+                protected_unowned.append(cname)
+
+    # Atomically write published outputs and register them in ArtifactRegistry
+    for fname, content in outputs.items():
+        target = canonical_root / fname
+        subject_state.atomic_write_text(target, content)
+        reg.register(
+            artifact_id=f"MODULE:{meta['module_name']}:{fname}",
+            kind=fname,
+            revision=eff_rev,
+            locator=fname,
+            sha256=subject_state.sha256_file(target),
+            exposure_rule="public",
+            status="active",
+        )
+
+    # Persist progress metadata, notes archive, task_id_map, and output_revision under .exam-prep/
+    prog_doc = progress.load_progress(base)
+    prog_doc["exported_revision"] = eff_rev
+    prog_doc["exported_checked"] = sorted(preserved_checked)
+    prog_doc["notes"] = preserved_notes
+    prog_doc["conflicts"] = list(collected["conflicts"])
+    merged_id_map = dict(prog_doc.get("task_id_map") or {})
+    if isinstance(study_plan.get("task_id_map"), dict):
+        for k, v in study_plan["task_id_map"].items():
+            if isinstance(k, str) and isinstance(v, str) and k.strip() and v.strip():
+                merged_id_map[k.strip()] = v.strip()
+    prog_doc["task_id_map"] = merged_id_map
+    progress.save_progress(base, prog_doc)
+    task_order = [
+        str(t.get("id") or "").strip()
+        for list_key in ("tasks", "optional_tasks")
+        for t in (study_plan.get(list_key) or ())
+        if isinstance(t, dict) and str(t.get("id") or "").strip()
+    ]
+    if preserved_notes:
+        progress.write_notes_archive(base, preserved_notes, task_order)
+
+    manifest = subject_state.StateManifest(canonical_root, owner_role=owner_role)
+    if manifest.exists():
+        st = manifest.load()
+        st["output_revision"] = eff_rev
+        manifest.save(st)
+
+    result = {
+        "ok": True,
+        "module_name": meta["module_name"],
+        "output_language": meta["output_language"],
+        "published_files": list(outputs.keys()),
+        "include_report": meta["include_report"],
+        "is_no_exam": meta["is_no_exam"],
+        "is_unusable_papers": meta["is_unusable_papers"],
+        "revision": eff_rev,
+        "task_count": meta["task_count"],
+        "preserved_checked": sorted(preserved_checked),
+        "preserved_notes": preserved_notes,
+        "conflicts": list(collected["conflicts"]),
+        "ignored_stale_undo": list(collected["ignored_stale_undo"]),
+        "retired_outputs": retired_outputs,
+        "protected_unowned_files": protected_unowned,
+    }
+    if meta["language_mix_instructions"]:
+        result["language_mix_instructions"] = meta["language_mix_instructions"]
+    subject_state.atomic_write_json(base / "validation.json", result)
+    return result
+
+
+def load_module_inputs(base: Path, module_name: str | None) -> dict[str, Any]:
+    profile = _read_optional("student-profile.json", base=base) or {}
+    state = _read_optional("state.json", base=base) or {}
+    name = module_name or profile.get("module_name") or profile.get("subject") or state.get("subject_name")
+    require(name, "module name is required (--module or student-profile.json module_name)")
+    products = {}
+    for key, fname in synthesis.SYNTHESIS_FILENAMES.items():
+        obj = _read_optional(f"synthesis/{fname}", base=base)
+        if obj is not None:
+            products[key] = obj
+    return {
+        "module_name": name,
+        "study_plan": read("planning/study-plan.json", base=base),
+        "synthesis_products": products,
+        "exam_guidance": profile.get("exam_guidance"),
+        "output_language": profile.get("output_language"),
+        "language_mix_instructions": profile.get("language_mix_instructions"),
+    }
+
+
+def verify_module_outputs(root: Path, *, module_name: str | None = None) -> dict[str, Any]:
+    """Re-render the exported revision in memory and flag drift without replacing student edits."""
+    root = subject_state.resolve_subject_root(root)
+    base = root / subject_state.STATE_DIR_NAME
+    exported = progress.load_progress(base)
+    expected, meta = render_module_outputs(
+        root=root, **load_module_inputs(base, module_name), revision=exported["exported_revision"],
+        checked_ids=set(exported["exported_checked"]), notes_by_id=exported.get("notes"),
+    )
+    for name, body in expected.items():
+        actual = (root / name).read_text(encoding="utf-8-sig")
+        require(actual == body, f"{name} differs from the exported plan. Reconcile edits before republishing.")
+    return {"ok": True, "verify_only": True, **meta}
+
+
 def main(argv: list[str] | None = None) -> int:
     configure_stdio()
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument(
         "operation",
-        choices=["progress", "build", "verify", "import-progress", "undo"],
+        choices=["progress", "build", "verify", "import-progress", "undo", "publish-module"],
     )
     p.add_argument("--root", default=None, help="Explicit subject root directory.")
+    p.add_argument("--module", default=None, help="Confirmed module name for publish-module.")
     p.add_argument("--phone-layout", choices=["detailed", "compact"], default=None, help="Override v1.2.0 mobile checklist layout.")
     p.add_argument("--task", default=None, help="Task ID for the undo operation.")
     p.add_argument("--md", default=None, help="Desktop checklist file to import progress from.")
@@ -1529,6 +2396,20 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     base, _, md_path, _ = _paths(root)
+    module_plan = base / "planning" / "study-plan.json"
+    if args.operation == "publish-module" or (args.operation == "verify" and module_plan.is_file()):
+        try:
+            if args.operation == "verify":
+                report = verify_module_outputs(root, module_name=args.module)
+            else:
+                report = publish_module_outputs(
+                    root, **load_module_inputs(base, args.module), confirm_conflicts=args.confirm_conflicts,
+                )
+        except (OSError, KeyError, ValueError, TypeError, AttributeError, review_flow.GateBlockedError, subject_state.LocatorCollisionError) as exc:
+            print(json.dumps({"ok": False, "failure": str(exc)}, ensure_ascii=False))
+            return 1
+        print(json.dumps(report, ensure_ascii=False))
+        return 0 if report.get("ok") else 1
     if args.operation == "progress":
         print(json.dumps(sorted(checked(root=root)), ensure_ascii=False))
         return 0

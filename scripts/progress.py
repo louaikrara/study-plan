@@ -20,8 +20,12 @@ PROGRESS_FILENAME = "progress.json"
 NOTES_ARCHIVE_FILENAME = "student-notes.md"
 LEGACY_SCHEMA_VERSION = "1.1.0"
 _ID = r"[A-Za-z0-9][A-Za-z0-9._-]*"
+_MOD_ID = r"[A-Za-z][A-Za-z0-9._-]*\d[A-Za-z0-9._-]*"
+_BIDI_RE = re.compile(r"[\u200e\u200f\u2066-\u2069]")
 _MD_TASK_RE = re.compile(r"^- \[([xX ])\] (" + _ID + r") \((\d+) min\) (.+)$")
 _TXT_TASK_RE = re.compile(r"^\[([xX ])\] (" + _ID + r") \((\d+) min\) (.+)$")
+_MODULE_MD_TASK_RE = re.compile(r"^- \[([xX ])\] (" + _MOD_ID + r") (.+)$")
+_MODULE_TXT_TASK_RE = re.compile(r"^\[([xX ])\] (" + _MOD_ID + r") (.+)$")
 _REV_LINE_RE = re.compile(r"^Revision: ([1-9]\d*)$")
 _MD_LINK_RE = re.compile(r"^\[[^\]]*\]\([^)]*\)(\s.*)?$")
 _REF_EXT_RE = re.compile(r"\.(?:md|txt|pdf|png|jpe?g|gif|bmp|webp|csv|json|tex|html?)$", re.I)
@@ -42,7 +46,7 @@ def _clean_text(text: str) -> str:
 def _parse_revision(lines: list[str]) -> int | None:
     if len(lines) < 2:
         return None
-    match = _REV_LINE_RE.match(lines[1].strip())
+    match = _REV_LINE_RE.match(_BIDI_RE.sub("", lines[1]).strip())
     return int(match.group(1)) if match else None
 
 
@@ -80,16 +84,32 @@ def parse_checklist_progress(
     lines = cleaned.splitlines()
     revision = _parse_revision(lines)
 
+    clean_lines = [_BIDI_RE.sub("", line) for line in lines]
     detected = fmt
+    use_module_re = False
     if detected == "auto":
-        if any(_MD_TASK_RE.match(line) for line in lines):
+        if any(_MD_TASK_RE.match(line) for line in clean_lines):
             detected = "md"
-        elif any(_TXT_TASK_RE.match(line) for line in lines):
+        elif any(_TXT_TASK_RE.match(line) for line in clean_lines):
             detected = "txt"
+        elif any(_MODULE_MD_TASK_RE.match(line) for line in clean_lines):
+            detected = "md"
+            use_module_re = True
+        elif any(_MODULE_TXT_TASK_RE.match(line) for line in clean_lines):
+            detected = "txt"
+            use_module_re = True
         else:
             detected = "md"
+    elif detected == "md" and not any(_MD_TASK_RE.match(line) for line in clean_lines):
+        use_module_re = any(_MODULE_MD_TASK_RE.match(line) for line in clean_lines)
+    elif detected == "txt" and not any(_TXT_TASK_RE.match(line) for line in clean_lines):
+        use_module_re = any(_MODULE_TXT_TASK_RE.match(line) for line in clean_lines)
+
+    md_task_pat = _MODULE_MD_TASK_RE if use_module_re else _MD_TASK_RE
+    txt_task_pat = _MODULE_TXT_TASK_RE if use_module_re else _TXT_TASK_RE
 
     task_ids: list[str] = []
+    titles: dict[str, str] = {}
     checked: list[str] = []
     notes: dict[str, list[str]] = {}
     current: str | None = None
@@ -115,10 +135,11 @@ def parse_checklist_progress(
                 continue
             if in_fence:
                 continue
-            tm = _MD_TASK_RE.match(line)
+            tm = md_task_pat.match(_BIDI_RE.sub("", line))
             if tm:
                 current = tm.group(2)
                 task_ids.append(current)
+                titles[current] = tm.group(3 if use_module_re else 4)
                 if tm.group(1).strip():
                     checked.append(current)
                 continue
@@ -129,8 +150,9 @@ def parse_checklist_progress(
                 continue
             if line.startswith("  - "):
                 body = line[4:]
-                if body.startswith("Note — "):
-                    _add_note(current, body[len("Note — ") :])
+                note = _BIDI_RE.sub("", body)
+                if note.startswith(("Note — ", "Remarque — ", "ملاحظة — ")):
+                    _add_note(current, note.partition(" — ")[2])
                 elif body.startswith(gen_prefixes):
                     continue
                 elif _MD_LINK_RE.match(body.strip()):
@@ -150,10 +172,11 @@ def parse_checklist_progress(
                 current = None
                 in_note = False
                 continue
-            tm = _TXT_TASK_RE.match(line)
+            tm = txt_task_pat.match(_BIDI_RE.sub("", line))
             if tm:
                 current = tm.group(2)
                 task_ids.append(current)
+                titles[current] = tm.group(3 if use_module_re else 4)
                 if tm.group(1).strip():
                     checked.append(current)
                 in_note = False
@@ -168,8 +191,9 @@ def parse_checklist_progress(
                 continue
             if line.startswith("  "):
                 body = line[2:]
-                if body.startswith("Note — "):
-                    _add_note(current, body[len("Note — ") :])
+                note = _BIDI_RE.sub("", body)
+                if note.startswith(("Note — ", "Remarque — ", "ملاحظة — ")):
+                    _add_note(current, note.partition(" — ")[2])
                     in_note = True
                 elif body.startswith("Note:") or body.startswith("Notes:"):
                     _add_note(current, body.split(":", 1)[1])
@@ -190,6 +214,7 @@ def parse_checklist_progress(
         "format": detected,
         "revision": revision,
         "task_ids": task_ids,
+        "titles": titles,
         "unchecked": [t for t in task_ids if t not in set(checked)],
         "checked": checked,
         "notes": notes,
@@ -281,9 +306,149 @@ def _str_list(value: Any) -> list[str]:
     return [str(x).strip() for x in value if isinstance(x, str) and str(x).strip()]
 
 
+def _load_optional_json(path: Path) -> dict[str, Any] | None:
+    if not path.is_file():
+        return None
+    try:
+        data = _load_json(path)
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def legacy_task_labels(base: Path) -> dict[str, set[str]]:
+    """Reserve old IDs even when the only surviving record is a note or checkmark."""
+    labels: dict[str, set[str]] = {}
+    profile = _load_optional_json(base / "student-profile.json") or {}
+    tasks = _load_optional_json(base / "tasks.json") or {}
+    saved = load_progress(base)
+    for tid in (*_str_list(profile.get("completed")), *saved["exported_checked"],
+                *saved["notes"], *saved["undo_revisions"]):
+        labels.setdefault(tid, set())
+    for task in (tasks.get("tasks") or []) + (profile.get("completed_records") or []):
+        if isinstance(task, dict) and task.get("id"):
+            bucket = labels.setdefault(str(task["id"]), set())
+            if task.get("task_key"):
+                bucket.add(str(task["task_key"]))
+            elif task.get("title"):
+                bucket.add(str(task["title"]).strip().casefold())
+    for name in ("STUDY_CHECKLIST.md", "STUDY_CHECKLIST_MOBILE.txt"):
+        path = base.parent / name
+        if path.is_file():
+            parsed = parse_checklist_progress(path.read_text(encoding="utf-8-sig"))
+            for tid, title in parsed["titles"].items():
+                labels.setdefault(tid, set()).add(title.strip().casefold())
+    return labels
+
+
+def match_legacy_tasks(labels: dict[str, set[str]], tasks: list[dict]) -> dict[str, str]:
+    """Only unambiguous, reciprocal matches can carry a legacy ID into a new plan."""
+    by_title: dict[str, list[str]] = {}
+    for task in tasks:
+        key = task.get("task_key")
+        if not key:
+            continue
+        titles = {key, str(task.get("title") or "").strip().casefold()}
+        if task.get("kind") == "td_tp" and task.get("source_locator"):
+            titles.add("solve " + Path(task["source_locator"]).stem.casefold())
+        for title in titles:
+            by_title.setdefault(title, []).append(key)
+    matches: dict[str, list[str]] = {}
+    for tid, titles in labels.items():
+        candidates = [by_title.get(title, []) for title in titles]
+        if candidates and all(len(keys) == 1 and keys == candidates[0] for keys in candidates):
+            matches.setdefault(candidates[0][0], []).append(tid)
+    return {key: ids[0] for key, ids in matches.items() if len(ids) == 1}
+
+
+def _iter_study_plan_tasks(plan_doc: dict[str, Any] | None) -> list[dict[str, Any]]:
+    if not isinstance(plan_doc, dict):
+        return []
+    seen_objs: set[int] = set()
+    out: list[dict[str, Any]] = []
+    for key in ("tasks", "optional_tasks"):
+        for task in plan_doc.get(key) or ():
+            if isinstance(task, dict) and id(task) not in seen_objs:
+                seen_objs.add(id(task))
+                out.append(task)
+    for key in ("core_topics", "optional_topics"):
+        for block in plan_doc.get(key) or ():
+            if isinstance(block, dict):
+                for task in block.get("tasks") or ():
+                    if isinstance(task, dict) and id(task) not in seen_objs:
+                        seen_objs.add(id(task))
+                        out.append(task)
+    return out
+
+
+def _discover_checklist_paths(
+    resolved: Path,
+    base: Path,
+    profile: dict[str, Any],
+    *,
+    md_path: Path | None = None,
+    txt_path: Path | None = None,
+) -> list[Path]:
+    paths: list[Path] = []
+    seen: set[Path] = set()
+
+    def _add(candidate: Path) -> None:
+        key = candidate.resolve(strict=False)
+        if key not in seen:
+            seen.add(key)
+            paths.append(candidate)
+
+    if md_path is not None:
+        _add(Path(md_path))
+    if txt_path is not None:
+        _add(Path(txt_path))
+    if md_path is not None or txt_path is not None:
+        return paths
+
+    for legacy_name in ("STUDY_CHECKLIST.md", "STUDY_CHECKLIST_MOBILE.txt"):
+        cand = resolved / legacy_name
+        if cand.is_file():
+            _add(cand)
+
+    state_doc = _load_optional_json(base / "state.json") or {}
+    mod_names: list[str] = []
+    for raw in (profile.get("module_name"), profile.get("subject"), state_doc.get("subject_name")):
+        if isinstance(raw, str) and raw.strip() and raw.strip() not in mod_names:
+            mod_names.append(raw.strip())
+    for mod in mod_names:
+        try:
+            names = subject_state.module_output_names(mod, include_report=False)
+        except ValueError:
+            continue
+        for fname in (names["plan"], names["mobile"]):
+            cand = resolved / fname
+            if cand.is_file():
+                _add(cand)
+
+    try:
+        reg = subject_state.ArtifactRegistry(resolved)
+        for art in reg.list_artifacts(status="active"):
+            loc = str(art.get("locator") or "").strip()
+            if loc.endswith(subject_state.MODULE_OUTPUT_SUFFIXES["plan"]) or loc.endswith(
+                subject_state.MODULE_OUTPUT_SUFFIXES["mobile"]
+            ):
+                cand = resolved / loc
+                if cand.is_file():
+                    _add(cand)
+    except (OSError, ValueError):
+        pass
+
+    return paths
+
+
 def _task_topics(task: dict[str, Any]) -> list[str]:
     raw = task.get("topics") or task.get("topic_ids") or []
-    return _str_list(raw) if isinstance(raw, list) else []
+    if isinstance(raw, list) and raw:
+        return _str_list(raw)
+    single = task.get("topic_id")
+    if isinstance(single, str) and single.strip():
+        return [single.strip()]
+    return []
 
 
 def _normalize_undo_map(raw: Any) -> dict[str, int]:
@@ -333,6 +498,14 @@ def load_progress(base: Path) -> dict[str, Any]:
         doc["conflicts"] = []
     if not isinstance(doc.get("attempt_history"), list):
         doc["attempt_history"] = []
+    if not isinstance(doc.get("task_id_map"), dict):
+        doc["task_id_map"] = {}
+    else:
+        doc["task_id_map"] = {
+            str(k).strip(): str(v).strip()
+            for k, v in doc["task_id_map"].items()
+            if isinstance(k, str) and isinstance(v, str) and k.strip() and v.strip()
+        }
     return doc
 
 
@@ -511,22 +684,27 @@ def apply_import(
     resolved, base = _base(Path(root))
     profile_path = base / "student-profile.json"
     tasks_path = base / "tasks.json"
-    profile = _load_json(profile_path)
-    tasks_doc = _load_json(tasks_path)
-    if not isinstance(profile, dict) or not isinstance(tasks_doc, dict):
+    plan_path = base / "planning" / "study-plan.json"
+    profile = _load_optional_json(profile_path)
+    if profile is None:
+        if profile_path.is_file():
+            raise ValueError("student-profile.json must be a JSON object")
+        profile = {}
+    has_tasks_file = tasks_path.is_file()
+    tasks_doc = _load_json(tasks_path) if has_tasks_file else None
+    plan_doc = _load_optional_json(plan_path)
+    if has_tasks_file and not isinstance(tasks_doc, dict):
         raise ValueError("student-profile.json and tasks.json must be JSON objects")
+    if tasks_doc is None and plan_doc is None:
+        raise FileNotFoundError(f"Neither tasks.json nor planning/study-plan.json found under {base}")
+    if tasks_doc is None:
+        tasks_doc = {"tasks": _iter_study_plan_tasks(plan_doc)}
     progress_doc = load_progress(base)
     labels = tasks_doc.get("labels") if isinstance(tasks_doc.get("labels"), dict) else {}
 
-    import_paths: list[Path] = []
-    if md_path is not None:
-        import_paths.append(Path(md_path))
-    elif (resolved / "STUDY_CHECKLIST.md").is_file():
-        import_paths.append(resolved / "STUDY_CHECKLIST.md")
-    if txt_path is not None:
-        import_paths.append(Path(txt_path))
-    elif (resolved / "STUDY_CHECKLIST_MOBILE.txt").is_file():
-        import_paths.append(resolved / "STUDY_CHECKLIST_MOBILE.txt")
+    import_paths = _discover_checklist_paths(
+        resolved, base, profile, md_path=md_path, txt_path=txt_path
+    )
 
     parsed_imports: list[dict[str, Any]] = []
     imported_notes: dict[str, list[str]] = {}
@@ -545,6 +723,8 @@ def apply_import(
                     bucket.append(note)
 
     base_completed = _canonical_completed(profile, tasks_doc)
+    if not has_tasks_file:
+        base_completed.update(_str_list(progress_doc.get("exported_checked")))
     pre_records = {rec["id"]: rec for rec in _records(profile)}
     pre_tasks = {
         str(t["id"]).strip(): t
@@ -637,6 +817,12 @@ def apply_import(
     progress_doc["conflicts"] = pending_conflicts
 
     display_revision = tasks_doc.get("revision") if type(tasks_doc.get("revision")) is int else None
+    if display_revision is None:
+        state_doc = _load_optional_json(base / "state.json") or {}
+        if type(state_doc.get("output_revision")) is int and int(state_doc["output_revision"]) >= 1:
+            display_revision = int(state_doc["output_revision"])
+        elif type(progress_doc.get("exported_revision")) is int:
+            display_revision = int(progress_doc["exported_revision"])
     progress_doc["exported_revision"] = display_revision
     progress_doc["exported_checked"] = canonical_ordered
     history = list(progress_doc.get("attempt_history") or [])
@@ -646,8 +832,19 @@ def apply_import(
         )
     progress_doc["attempt_history"] = history
 
-    _save_json(tasks_path, tasks_doc)
-    _save_json(profile_path, profile)
+    if has_tasks_file:
+        _save_json(tasks_path, tasks_doc)
+    if plan_doc is not None:
+        for ptask in _iter_study_plan_tasks(plan_doc):
+            ptid = str(ptask.get("id") or "").strip()
+            if not ptid:
+                continue
+            ptask["checked"] = ptid in merged_set
+            if ptid in all_notes:
+                ptask["notes"] = list(all_notes[ptid])
+        _save_json(plan_path, plan_doc)
+    if profile_path.is_file() or profile:
+        _save_json(profile_path, profile)
     save_progress(base, progress_doc)
     _write_notes_archive(base, all_notes, task_order)
 
@@ -671,8 +868,15 @@ def undo_task(root: Path, task_id: str) -> dict[str, Any]:
     _resolved, base = _base(Path(root))
     profile_path = base / "student-profile.json"
     tasks_path = base / "tasks.json"
-    profile = _load_json(profile_path)
-    tasks_doc = _load_json(tasks_path)
+    plan_path = base / "planning" / "study-plan.json"
+    profile = _load_optional_json(profile_path) or {}
+    has_tasks_file = tasks_path.is_file()
+    tasks_doc = _load_json(tasks_path) if has_tasks_file else None
+    plan_doc = _load_optional_json(plan_path)
+    if tasks_doc is None and plan_doc is None:
+        raise FileNotFoundError(f"Neither tasks.json nor planning/study-plan.json found under {base}")
+    if tasks_doc is None:
+        tasks_doc = {"tasks": _iter_study_plan_tasks(plan_doc)}
     progress_doc = load_progress(base)
 
     task_by_id = {
@@ -683,18 +887,24 @@ def undo_task(root: Path, task_id: str) -> dict[str, Any]:
     records = {rec["id"]: rec for rec in _records(profile)}
     task = task_by_id.get(tid)
     record = records.get(tid)
-    if task is None and record is None and tid not in set(_str_list(profile.get("completed"))):
+    if (
+        task is None
+        and record is None
+        and tid not in set(_str_list(profile.get("completed")))
+        and tid not in set(_str_list(progress_doc.get("exported_checked")))
+    ):
         raise ValueError(f"Unknown task ID: {tid}")
 
-    current_revision = tasks_doc.get("revision") if type(tasks_doc.get("revision")) is int else None
-    if current_revision is None:
-        state_path = base / "state.json"
-        if state_path.is_file():
-            state_doc = _load_json(state_path)
-            if isinstance(state_doc, dict) and type(state_doc.get("output_revision")) is int:
-                current_revision = int(state_doc["output_revision"])
-    if current_revision is None or current_revision < 1:
-        current_revision = 1
+    rev_candidates: list[int] = []
+    if type(tasks_doc.get("revision")) is int and int(tasks_doc["revision"]) >= 1:
+        rev_candidates.append(int(tasks_doc["revision"]))
+    state_path = base / "state.json"
+    state_doc = _load_optional_json(state_path)
+    if isinstance(state_doc, dict) and type(state_doc.get("output_revision")) is int and int(state_doc["output_revision"]) >= 1:
+        rev_candidates.append(int(state_doc["output_revision"]))
+    if type(progress_doc.get("exported_revision")) is int and int(progress_doc["exported_revision"]) >= 1:
+        rev_candidates.append(int(progress_doc["exported_revision"]))
+    current_revision = max(rev_candidates) if rev_candidates else 1
     new_revision = current_revision + 1
     prev_undo = progress_doc["undo_revisions"].get(tid)
     if prev_undo is not None:
@@ -717,6 +927,8 @@ def undo_task(root: Path, task_id: str) -> dict[str, Any]:
 
     # Withdraw completion from structured archive state.
     completed_before = _canonical_completed(profile, tasks_doc)
+    if not has_tasks_file:
+        completed_before.update(_str_list(progress_doc.get("exported_checked")))
     profile["completed"] = [x for x in _str_list(profile.get("completed")) if x != tid]
     profile["completed_records"] = [r for r in _records(profile) if r["id"] != tid]
     completed_after = (completed_before - {tid})
@@ -758,8 +970,18 @@ def undo_task(root: Path, task_id: str) -> dict[str, Any]:
         c for c in progress_doc.get("conflicts") or [] if not (isinstance(c, dict) and c.get("task_id") == tid)
     ]
 
-    _save_json(tasks_path, tasks_doc)
-    _save_json(profile_path, profile)
+    if has_tasks_file:
+        _save_json(tasks_path, tasks_doc)
+    if plan_doc is not None:
+        for ptask in _iter_study_plan_tasks(plan_doc):
+            if str(ptask.get("id") or "").strip() == tid:
+                ptask["checked"] = False
+        _save_json(plan_path, plan_doc)
+    if isinstance(state_doc, dict):
+        state_doc["output_revision"] = new_revision
+        _save_json(state_path, state_doc)
+    if profile_path.is_file() or profile:
+        _save_json(profile_path, profile)
     save_progress(base, progress_doc)
 
     return {

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 import math
 import re
@@ -10,8 +11,9 @@ from pathlib import Path
 from typing import Any
 
 try:
-    from scripts import subject_state
+    from scripts import checkpoints, subject_state
 except ImportError:
+    import checkpoints
     import subject_state
 
 EVIDENCE_REGIMES: tuple[str, ...] = (
@@ -34,6 +36,7 @@ UNAVAILABLE = "unavailable"
 MAX_GLOBAL_WORKERS = 5
 DEFAULT_MAX_RETRIES = 2
 NO_EXAM_FORBIDDEN_ROLES: frozenset[str] = frozenset({"exam_reader", "difficult_scan"})
+RETIRED_WORKER_ROLES: frozenset[str] = frozenset({"solution_specialist"})
 TP_REQUIRED_FIELDS: tuple[str, ...] = (
     "equipment",
     "setup",
@@ -1921,7 +1924,14 @@ def _walk_synthesis(obj: Any, path: str, violations: list[dict[str, str]]) -> No
                 continue
             if key in {"dispatched_roles", "referenced_roles"} and isinstance(value, list):
                 for role in value:
-                    if str(role) in NO_EXAM_FORBIDDEN_ROLES:
+                    role_str = str(role)
+                    if role_str in RETIRED_WORKER_ROLES:
+                        violations.append({
+                            "code": "retired_worker_role",
+                            "location": sub_path,
+                            "message": f"Retired worker role {role!r} is forbidden",
+                        })
+                    elif role_str in NO_EXAM_FORBIDDEN_ROLES:
                         violations.append({
                             "code": "exam_reader_dispatch",
                             "location": sub_path,
@@ -1948,12 +1958,18 @@ def validate_no_exam_invariants(
     """Enforce D03 no-exam invariants mechanically and semantically."""
     violations: list[dict[str, str]] = []
 
-    # 1. Zero exam-reader dispatches & zero absent exam-reader references in state/queue
+    # 1. Zero exam-reader dispatches, zero retired roles & zero absent exam-reader references in state/queue
     state_records = _iter_records(state, ("dispatches", "attempts", "active"))
     for loc, rec in state_records:
         role = str(rec.get("role") or rec.get("worker_role") or "")
         kind = str(rec.get("kind") or rec.get("task_type") or rec.get("content_type") or "")
-        if role in NO_EXAM_FORBIDDEN_ROLES or kind in _FORBIDDEN_TASK_TYPES:
+        if role in RETIRED_WORKER_ROLES:
+            violations.append({
+                "code": "retired_worker_role",
+                "location": f"state.{loc}",
+                "message": f"Retired worker role {role!r} cannot be dispatched",
+            })
+        elif role in NO_EXAM_FORBIDDEN_ROLES or kind in _FORBIDDEN_TASK_TYPES:
             violations.append({
                 "code": "exam_reader_dispatch",
                 "location": f"state.{loc}",
@@ -1980,7 +1996,13 @@ def validate_no_exam_invariants(
     for loc, rec in queue_records:
         role = str(rec.get("role") or rec.get("worker_role") or "")
         kind = str(rec.get("kind") or rec.get("task_type") or rec.get("content_type") or "")
-        if role in NO_EXAM_FORBIDDEN_ROLES or kind in _FORBIDDEN_TASK_TYPES:
+        if role in RETIRED_WORKER_ROLES:
+            violations.append({
+                "code": "retired_worker_role",
+                "location": f"queue.{loc}",
+                "message": f"Retired worker role {role!r} cannot be queued or dispatched",
+            })
+        elif role in NO_EXAM_FORBIDDEN_ROLES or kind in _FORBIDDEN_TASK_TYPES:
             violations.append({
                 "code": "exam_reader_dispatch",
                 "location": f"queue.{loc}",
@@ -2034,7 +2056,13 @@ def validate_no_exam_invariants(
         role = str(rec.get("role") or rec.get("worker_role") or "")
         kind = str(rec.get("kind") or rec.get("batch_type") or "")
         label = str(rec.get("timer_id") or rec.get("label") or loc).lower()
-        if (
+        if role in RETIRED_WORKER_ROLES or "solution_specialist" in label:
+            violations.append({
+                "code": "retired_worker_role",
+                "location": f"timers.{loc}",
+                "message": f"Retired worker role timer forbidden (role={role!r}, timer={label!r})",
+            })
+        elif (
             role in NO_EXAM_FORBIDDEN_ROLES
             or kind in _FORBIDDEN_TASK_TYPES
             or "exam_reader" in label
@@ -2125,6 +2153,7 @@ def validate_no_exam_invariants(
         "checks": {
             "zero_exam_reader_dispatches": "exam_reader_dispatch" not in codes,
             "zero_exam_reader_timers": "exam_reader_timer" not in codes,
+            "no_retired_worker_roles": "retired_worker_role" not in codes,
             "no_absent_exam_reader_references": "absent_exam_reader_reference" not in codes,
             "no_invented_historical_data": "invented_historical_data" not in codes,
             "no_zero_historical_measures": "zero_historical_measure" not in codes,
@@ -2140,91 +2169,620 @@ def validate_no_exam_invariants(
     return result
 
 
-def plan_td_tp_solution_batches(
-    course_map: dict[str, Any],
+def _load_accepted_material_chunks(
+    root: Path,
+) -> tuple[list[dict[str, Any]], list[str], list[dict[str, Any]]]:
+    """Load only accepted immutable material chunks recorded in checkpoints.json."""
+    ledger = checkpoints.load_ledger(root)
+    chunks: list[dict[str, Any]] = []
+    attempt_ids: list[str] = []
+    ledger_gaps: list[dict[str, Any]] = []
+    for aid in sorted((ledger.get("attempts") or {}).keys()):
+        att = ledger["attempts"][aid]
+        if not isinstance(att, dict):
+            continue
+        role = str(att.get("role") or "")
+        accepted_map = att.get("accepted_chunks") or {}
+        if role in {"exam_reader", "difficult_scan"}:
+            continue
+        for g in att.get("gaps") or ():
+            entry = copy.deepcopy(g) if isinstance(g, dict) else {"reason": str(g)}
+            entry.setdefault("attempt_id", aid)
+            ledger_gaps.append(entry)
+        if not accepted_map:
+            continue
+        cdir = checkpoints.chunk_dir(root, aid)
+        loaded_any = False
+        for cid in sorted(accepted_map.keys()):
+            meta = accepted_map[cid]
+            fname = str(meta.get("file") or f"{cid}.json")
+            fpath = cdir / fname
+            if not fpath.is_file():
+                continue
+            payload = json.loads(fpath.read_text(encoding="utf-8"))
+            if not isinstance(payload, dict):
+                continue
+            if role in {"course_reader", "td_tp_reader"} or any(
+                payload.get(k) for k in ("topics", "exercises", "tps", "learning_outcomes", "terminology")
+            ):
+                chunks.append(payload)
+                loaded_any = True
+        if loaded_any:
+            attempt_ids.append(aid)
+    return (chunks, attempt_ids, ledger_gaps)
+
+
+def _material_reference(raw: dict[str, Any]) -> dict[str, Any]:
+    """Carry worker locators through reconciliation into study tasks."""
+    fields = {key: copy.deepcopy(raw[key]) for key in ("pages", "exercise", "subpart") if raw.get(key)}
+    span = raw.get("span")
+    if "pages" not in fields and isinstance(span, dict) and span.get("kind") == "page":
+        start, end = span.get("start"), span.get("end")
+        if type(start) is int and type(end) is int and 1 <= start <= end:
+            fields["pages"] = [start, end]
+    return fields
+
+
+def _check_locator_and_span(
     *,
-    solution_depth: str = "balanced",
-    student_limit: int = MAX_GLOBAL_WORKERS,
-    host_capacity: int = MAX_GLOBAL_WORKERS,
-    retry_limit: int = DEFAULT_MAX_RETRIES,
+    item_id: str,
+    item_kind: str,
+    locator: str,
+    span: Any,
+    chunk_ref: str,
+    inv_files: dict[str, Any],
+    missing_references: list[dict[str, Any]],
+    uncertainty: list[str],
+) -> None:
+    if not locator:
+        missing_references.append({
+            "kind": "missing_source_locator",
+            "item_kind": item_kind,
+            "item_id": item_id,
+            "chunk_ref": chunk_ref,
+        })
+        uncertainty.append(f"{item_kind} {item_id} ({chunk_ref}) is missing a source locator")
+    elif inv_files and locator not in inv_files:
+        missing_references.append({
+            "kind": "source_not_in_inventory",
+            "item_kind": item_kind,
+            "item_id": item_id,
+            "locator": locator,
+            "chunk_ref": chunk_ref,
+        })
+        uncertainty.append(f"{item_kind} {item_id} ({chunk_ref}) references source not in inventory: {locator}")
+    if not span:
+        missing_references.append({
+            "kind": "missing_span",
+            "item_kind": item_kind,
+            "item_id": item_id,
+            "locator": locator or None,
+            "chunk_ref": chunk_ref,
+        })
+        uncertainty.append(f"{item_kind} {item_id} ({chunk_ref}) is missing a page/section span")
+
+
+def _validate_prerequisites_nonfatal(topics: list[dict[str, Any]]) -> dict[str, Any]:
+    topic_ids = {str(t["topic_id"]) for t in topics if t.get("topic_id")}
+    missing: list[dict[str, str]] = []
+    graph: dict[str, list[str]] = {}
+    for topic in topics:
+        tid = str(topic["topic_id"])
+        prereqs = [str(p) for p in (topic.get("prerequisites") or ())]
+        graph[tid] = prereqs
+        for prereq in prereqs:
+            if prereq not in topic_ids:
+                missing.append({"topic_id": tid, "missing_prerequisite": prereq})
+
+    visiting: set[str] = set()
+    visited: set[str] = set()
+    cycles: list[list[str]] = []
+
+    def dfs(node: str, stack: list[str]) -> None:
+        visiting.add(node)
+        stack.append(node)
+        for nxt in graph.get(node, []):
+            if nxt in visiting:
+                start = stack.index(nxt)
+                cycles.append(stack[start:] + [nxt])
+            elif nxt in graph and nxt not in visited:
+                dfs(nxt, stack)
+        stack.pop()
+        visiting.remove(node)
+        visited.add(node)
+
+    for tid in sorted(graph):
+        if tid not in visited:
+            dfs(tid, [])
+    return {"valid": not missing and not cycles, "missing": missing, "cycles": cycles}
+
+
+def _dedupe_append(target: list[str], value: str) -> None:
+    if value and value not in target:
+        target.append(value)
+
+
+def reconcile_material_findings(
+    root: str | Path,
+    *,
+    material_chunks: list[dict[str, Any]] | None = None,
+    exam_evidence: dict[str, Any] | None = None,
+    inventory: dict[str, Any] | None = None,
+    exclusions: list[Any] | tuple[Any, ...] | None = None,
+    announcements: list[Any] | tuple[Any, ...] | None = None,
+    declarations: dict[str, Any] | None = None,
+    owner_role: str = "parent",
+    write: bool = False,
 ) -> dict[str, Any]:
-    """Plan TD/TP solution_specialist batches for no-exam runs without exam readers."""
-    raw_depth = str(solution_depth).strip().lower()
-    depth = "maximum" if raw_depth == "max" else raw_depth
-    if depth not in {"economy", "balanced", "maximum"}:
-        raise ValueError(f"Unsupported solution_depth: {solution_depth!r}")
-    if student_limit < 0 or host_capacity < 0:
-        raise ValueError("Worker limits must be >= 0")
-    if retry_limit < 0:
-        raise ValueError("retry_limit must be >= 0")
+    """Reconcile accepted immutable course/TD/TP worker chunks with optional exam evidence.
 
-    effective_cap = max(0, min(MAX_GLOBAL_WORKERS, int(student_limit), int(host_capacity)))
-    batches: list[dict[str, Any]] = []
-    if depth == "economy":
-        return {
-            "solution_depth": depth,
-            "effective_cap": effective_cap,
-            "retry_limit": int(retry_limit),
-            "exam_reader_dispatches": 0,
-            "exam_reader_timers": 0,
-            "batches": [],
-        }
+    Parent-only writer. Never mutates worker chunk files. Flags missing prerequisites,
+    missing source references, conflicting topic definitions, unreadable gaps, and
+    unmatched exam questions without computing exam recurrence ratios.
+    """
+    checkpoints.require_parent_writer(owner_role, "reconciled course map")
+    canonical_root = subject_state.resolve_subject_root(root)
+    decl = declarations if isinstance(declarations, dict) else {}
+    equipment_available = decl.get("equipment_available")
+    study_minutes = int(decl["study_minutes"]) if decl.get("study_minutes") is not None else None
 
-    topics_by_id = {
-        str(t["topic_id"]): t for t in (course_map.get("topics") or ()) if isinstance(t, dict) and t.get("topic_id")
+    if isinstance(inventory, dict) and isinstance(inventory.get("files"), dict):
+        inv_files = dict(inventory["files"])
+    else:
+        inv_path = canonical_root / subject_state.STATE_DIR_NAME / "inventory.json"
+        inv_loaded = _load_json_file(inv_path) if inv_path.is_file() else {}
+        inv_files = dict(inv_loaded.get("files") or {}) if isinstance(inv_loaded, dict) else {}
+    inv_ids = {
+        rel: str(entry["source_id"])
+        for rel, entry in inv_files.items()
+        if isinstance(rel, str) and isinstance(entry, dict) and entry.get("source_id")
     }
-    seq = 1
-    for ex in course_map.get("tds") or ():
-        if not isinstance(ex, dict) or ex.get("excluded") or ex.get("answered") or ex.get("worked"):
-            continue
-        topic_ids = list(ex.get("topic_ids") or ())
-        if topic_ids and all(topics_by_id.get(str(tid), {}).get("excluded") for tid in topic_ids):
-            continue
-        if depth == "balanced" and not ex.get("is_repetition") and not any(
-            topics_by_id.get(str(tid), {}).get("emphasized") for tid in topic_ids
-        ):
-            continue
-        batches.append({
-            "batch_id": f"SOL-{seq:02d}",
-            "role": "solution_specialist",
-            "item_kind": "td",
-            "item_id": ex.get("exercise_id"),
-            "source_id": ex.get("source_id"),
-            "locator": ex.get("locator"),
-            "span": ex.get("span"),
-            "retry_budget": int(retry_limit),
-            "retries": 0,
-            "depends_on_role": None,
-            "references_roles": [],
-        })
-        seq += 1
 
-    for tp in course_map.get("tps") or ():
-        if not isinstance(tp, dict) or tp.get("answered"):
-            continue
-        batches.append({
-            "batch_id": f"SOL-{seq:02d}",
-            "role": "solution_specialist",
-            "item_kind": "tp",
-            "item_id": tp.get("tp_id"),
-            "source_id": tp.get("source_id"),
-            "locator": tp.get("locator"),
-            "span": tp.get("span"),
-            "retry_budget": int(retry_limit),
-            "retries": 0,
-            "depends_on_role": None,
-            "references_roles": [],
+    if material_chunks is None:
+        raw_chunks, reconciled_attempts, gaps = _load_accepted_material_chunks(canonical_root)
+    else:
+        raw_chunks = [copy.deepcopy(c) for c in material_chunks]
+        reconciled_attempts = sorted({
+            str(c.get("attempt_id")) for c in raw_chunks if isinstance(c, dict) and c.get("attempt_id")
         })
-        seq += 1
+        gaps = []
 
-    return {
-        "solution_depth": depth,
-        "effective_cap": effective_cap,
-        "retry_limit": int(retry_limit),
-        "exam_reader_dispatches": 0,
-        "exam_reader_timers": 0,
-        "batches": batches,
+    topics_by_id: dict[str, dict[str, Any]] = {}
+    tds_by_id: dict[str, dict[str, Any]] = {}
+    tps_by_id: dict[str, dict[str, Any]] = {}
+    learning_outcomes: list[dict[str, Any]] = []
+    terminology: list[dict[str, Any]] = []
+    worked_examples: list[dict[str, Any]] = []
+    unsolved_examples: list[dict[str, Any]] = []
+    required_methods: list[str] = []
+    exclusion_records: list[dict[str, Any]] = []
+    announcement_records: list[dict[str, Any]] = []
+    rubrics: list[dict[str, Any]] = []
+    uncertainty: list[str] = []
+    theory_gaps: list[str] = []
+    missing_references: list[dict[str, Any]] = []
+    conflicts: list[dict[str, Any]] = []
+
+    course_sources: dict[str, dict[str, Any]] = {}
+    td_sources: dict[str, dict[str, Any]] = {}
+    tp_sources: dict[str, dict[str, Any]] = {}
+
+    for chunk in raw_chunks:
+        aid = str(chunk.get("attempt_id") or "direct")
+        cid = str(chunk.get("chunk_id") or "chunk")
+        chunk_ref = f"{aid}:{cid}"
+
+        for sp in chunk.get("spans") or ():
+            if not isinstance(sp, dict):
+                continue
+            disp = str(sp.get("disposition") or "").strip().casefold()
+            if disp in {"unreadable", "gap"}:
+                gap_entry = {
+                    "source": sp.get("source") or sp.get("locator"),
+                    "pages": copy.deepcopy(sp.get("pages")),
+                    "disposition": disp,
+                    "reason": str(sp.get("reason") or f"{disp} span"),
+                    "chunk_ref": chunk_ref,
+                }
+                gaps.append(gap_entry)
+                _dedupe_append(uncertainty, f"{chunk_ref}: {gap_entry['reason']} ({gap_entry['source']})")
+
+        for u_note in chunk.get("uncertainty") or ():
+            _dedupe_append(uncertainty, str(u_note))
+        for m_ref in chunk.get("missing_references") or ():
+            entry = copy.deepcopy(m_ref) if isinstance(m_ref, dict) else {"detail": str(m_ref)}
+            entry.setdefault("kind", "worker_flagged_missing_reference")
+            entry.setdefault("chunk_ref", chunk_ref)
+            missing_references.append(entry)
+
+        for raw_topic in chunk.get("topics") or ():
+            if not isinstance(raw_topic, dict):
+                continue
+            tid = str(raw_topic.get("topic_id") or "").strip()
+            if not tid:
+                continue
+            locator = str(raw_topic.get("locator") or raw_topic.get("source_locator") or "").strip()
+            if locator:
+                locator = subject_state.normalize_rel_posix(locator)
+            span = copy.deepcopy(raw_topic.get("span")) if raw_topic.get("span") else None
+            _check_locator_and_span(
+                item_id=tid,
+                item_kind="topic",
+                locator=locator,
+                span=span,
+                chunk_ref=chunk_ref,
+                inv_files=inv_files,
+                missing_references=missing_references,
+                uncertainty=uncertainty,
+            )
+            sid = str(raw_topic.get("source_id") or inv_ids.get(locator) or locator or tid)
+            if locator:
+                course_sources.setdefault(locator, {"source_id": sid, "locator": locator, "read_status": "worker_reconciled"})
+            title = str(raw_topic.get("title") or tid).strip()
+            prereqs = sorted({str(p) for p in (raw_topic.get("prerequisites") or ()) if str(p).strip()})
+            methods = [str(m) for m in (raw_topic.get("required_methods") or ()) if str(m).strip()]
+            topic_unc = [str(u) for u in (raw_topic.get("uncertainty") or ()) if str(u).strip()]
+            for u in topic_unc:
+                _dedupe_append(uncertainty, u)
+            for m in methods:
+                _dedupe_append(required_methods, m)
+
+            if tid not in topics_by_id:
+                topics_by_id[tid] = {
+                    **_material_reference(raw_topic),
+                    "topic_id": tid,
+                    "title": title,
+                    "source_id": sid,
+                    "locator": locator,
+                    "span": span,
+                    "prerequisites": prereqs,
+                    "terminology": list(raw_topic.get("terminology") or ()),
+                    "worked_examples": copy.deepcopy(raw_topic.get("worked_examples") or []),
+                    "unsolved_examples": copy.deepcopy(raw_topic.get("unsolved_examples") or []),
+                    "required_methods": list(dict.fromkeys(methods)),
+                    "emphasized": bool(raw_topic.get("emphasized", False)),
+                    "emphasis_reasons": list(raw_topic.get("emphasis_reasons") or ()),
+                    "td_links": [],
+                    "tp_links": [],
+                    "excluded": bool(raw_topic.get("excluded", False)),
+                    "exclusion_reason": raw_topic.get("exclusion_reason"),
+                    "uncertainty": list(dict.fromkeys(topic_unc)),
+                    "edition": raw_topic.get("edition"),
+                    "source_chunks": [chunk_ref],
+                }
+            else:
+                existing = topics_by_id[tid]
+                _dedupe_append(existing["source_chunks"], chunk_ref)
+                if title != existing["title"] or sorted(prereqs) != sorted(existing["prerequisites"]):
+                    conflicts.append({
+                        "kind": "conflicting_topic_definition",
+                        "topic_id": tid,
+                        "existing": {"title": existing["title"], "prerequisites": list(existing["prerequisites"])},
+                        "incoming": {"title": title, "prerequisites": list(prereqs), "chunk_ref": chunk_ref},
+                    })
+                    _dedupe_append(
+                        uncertainty,
+                        f"Conflicting definition for {tid} between {existing['source_chunks'][0]} and {chunk_ref}",
+                    )
+                for p in prereqs:
+                    _dedupe_append(existing["prerequisites"], p)
+                for m in methods:
+                    _dedupe_append(existing["required_methods"], m)
+                for u in topic_unc:
+                    _dedupe_append(existing["uncertainty"], u)
+                if raw_topic.get("emphasized"):
+                    existing["emphasized"] = True
+                if raw_topic.get("excluded"):
+                    existing["excluded"] = True
+                    existing["exclusion_reason"] = existing["exclusion_reason"] or raw_topic.get("exclusion_reason")
+
+        for raw_ex in chunk.get("exercises") or ():
+            if not isinstance(raw_ex, dict):
+                continue
+            ex_id = str(raw_ex.get("exercise_id") or "").strip()
+            if not ex_id:
+                continue
+            locator = str(raw_ex.get("locator") or raw_ex.get("source_locator") or "").strip()
+            if locator:
+                locator = subject_state.normalize_rel_posix(locator)
+            span = copy.deepcopy(raw_ex.get("span")) if raw_ex.get("span") else None
+            _check_locator_and_span(
+                item_id=ex_id,
+                item_kind="td_exercise",
+                locator=locator,
+                span=span,
+                chunk_ref=chunk_ref,
+                inv_files=inv_files,
+                missing_references=missing_references,
+                uncertainty=uncertainty,
+            )
+            sid = str(raw_ex.get("source_id") or inv_ids.get(locator) or locator or ex_id)
+            if locator:
+                td_sources.setdefault(locator, {"source_id": sid, "locator": locator, "read_status": "worker_reconciled"})
+            ex_unc = [str(u) for u in (raw_ex.get("uncertainty") or ()) if str(u).strip()]
+            for u in ex_unc:
+                _dedupe_append(uncertainty, u)
+            rec = {
+                **_material_reference(raw_ex),
+                "exercise_id": ex_id,
+                "title": str(raw_ex.get("title") or ex_id),
+                "prompt": str(raw_ex.get("prompt") or ""),
+                "source_id": sid,
+                "locator": locator,
+                "span": span,
+                "topic_ids": list(dict.fromkeys(str(t) for t in (raw_ex.get("topic_ids") or ()) if str(t).strip())),
+                "methods": list(dict.fromkeys(str(m) for m in (raw_ex.get("methods") or ()) if str(m).strip())),
+                "worked": bool(raw_ex.get("worked", False)),
+                "answered": bool(raw_ex.get("answered", raw_ex.get("worked", False))),
+                "excluded": bool(raw_ex.get("excluded", False)),
+                "uncertainty": ex_unc,
+                "source_chunks": [chunk_ref],
+            }
+            if ex_id not in tds_by_id:
+                tds_by_id[ex_id] = rec
+            else:
+                _dedupe_append(tds_by_id[ex_id]["source_chunks"], chunk_ref)
+
+        for raw_tp in chunk.get("tps") or ():
+            if not isinstance(raw_tp, dict):
+                continue
+            tp_id = str(raw_tp.get("tp_id") or "").strip()
+            if not tp_id:
+                continue
+            locator = str(raw_tp.get("locator") or raw_tp.get("source_locator") or "").strip()
+            if locator:
+                locator = subject_state.normalize_rel_posix(locator)
+            span = copy.deepcopy(raw_tp.get("span")) if raw_tp.get("span") else None
+            _check_locator_and_span(
+                item_id=tp_id,
+                item_kind="tp",
+                locator=locator,
+                span=span,
+                chunk_ref=chunk_ref,
+                inv_files=inv_files,
+                missing_references=missing_references,
+                uncertainty=uncertainty,
+            )
+            sid = str(raw_tp.get("source_id") or inv_ids.get(locator) or locator or tp_id)
+            if locator:
+                tp_sources.setdefault(locator, {"source_id": sid, "locator": locator, "read_status": "worker_reconciled"})
+            tp_rec = _build_tp_record(
+                tp_id=tp_id,
+                title=str(raw_tp.get("title") or locator or tp_id),
+                source_id=sid,
+                locator=locator,
+                span=span or {},
+                raw=raw_tp,
+                equipment_available=equipment_available,
+                study_minutes=study_minutes,
+            )
+            tp_rec.update(_material_reference(raw_tp))
+            tp_rec["source_chunks"] = [chunk_ref]
+            if tp_id not in tps_by_id:
+                tps_by_id[tp_id] = tp_rec
+                for u in tp_rec.get("uncertainty") or ():
+                    _dedupe_append(uncertainty, u)
+            else:
+                _dedupe_append(tps_by_id[tp_id]["source_chunks"], chunk_ref)
+
+        learning_outcomes.extend(copy.deepcopy(list(chunk.get("learning_outcomes") or [])))
+        terminology.extend(copy.deepcopy(list(chunk.get("terminology") or [])))
+        worked_examples.extend(copy.deepcopy(list(chunk.get("worked_examples") or [])))
+        unsolved_examples.extend(copy.deepcopy(list(chunk.get("unsolved_examples") or [])))
+        rubrics.extend(copy.deepcopy(list(chunk.get("rubrics") or [])))
+        for ex_item in chunk.get("exclusions") or ():
+            exclusion_records.append(copy.deepcopy(ex_item) if isinstance(ex_item, dict) else {"target": str(ex_item), "reason": "excluded in worker chunk"})
+        for ann_item in chunk.get("announcements") or ():
+            announcement_records.append(copy.deepcopy(ann_item) if isinstance(ann_item, dict) else {"text": str(ann_item), "topic_ids": sorted(set(_TOPIC_ID_RE.findall(str(ann_item))))})
+
+    for excl in exclusions or ():
+        exclusion_records.append(
+            copy.deepcopy(excl) if isinstance(excl, dict) else {"target": str(excl), "reason": "explicit exclusion", "source": {"kind": "declaration"}}
+        )
+    for ann in announcements or ():
+        announcement_records.append(
+            copy.deepcopy(ann) if isinstance(ann, dict) else {"text": str(ann), "topic_ids": sorted(set(_TOPIC_ID_RE.findall(str(ann)))), "emphasis": "high", "source": {"kind": "declaration"}}
+        )
+
+    topics = [topics_by_id[k] for k in sorted(topics_by_id)]
+    td_records = [tds_by_id[k] for k in sorted(tds_by_id)]
+    tp_records = [tps_by_id[k] for k in sorted(tps_by_id)]
+
+    # Flag missing theory when only TD/TP chunks were reconciled.
+    if not course_sources and (td_sources or tp_sources):
+        _dedupe_append(theory_gaps, "No course lecture findings supplied; theory and prerequisites are provisional from TD/TP findings.")
+        _dedupe_append(uncertainty, "Provisional objectives only: full syllabus coverage cannot be claimed without course materials.")
+
+    # Validate prerequisites without crashing so parent sees every gap/cycle explicitly.
+    prereq_validation = _validate_prerequisites_nonfatal(topics)
+    for m in prereq_validation["missing"]:
+        missing_references.append({
+            "kind": "missing_prerequisite",
+            "topic_id": m["topic_id"],
+            "missing_id": m["missing_prerequisite"],
+        })
+        _dedupe_append(uncertainty, f"Topic {m['topic_id']} references missing prerequisite {m['missing_prerequisite']}")
+    for cyc in prereq_validation["cycles"]:
+        conflicts.append({"kind": "cyclic_prerequisite", "cycle": list(cyc)})
+        _dedupe_append(uncertainty, f"Cyclic prerequisite detected: {' -> '.join(cyc)}")
+
+    # Apply exclusions to topics.
+    for excl in exclusion_records:
+        target_lc = str(excl.get("target") or "").lower()
+        for topic in topics:
+            if target_lc and (target_lc == topic["topic_id"].lower() or target_lc in topic["title"].lower()):
+                topic["excluded"] = True
+                topic["exclusion_reason"] = str(excl.get("reason") or "excluded")
+
+    # Resolve TD/TP links across all batches; flag references to missing topics.
+    method_counts: dict[str, int] = {}
+    for ex in td_records:
+        for method in ex.get("methods") or ():
+            mk = method.lower()
+            method_counts[mk] = method_counts.get(mk, 0) + 1
+    for ex in td_records:
+        ex["is_repetition"] = any(method_counts.get(m.lower(), 0) >= 2 for m in ex.get("methods") or ())
+
+    td_tp_links: list[dict[str, Any]] = []
+    for ex in td_records:
+        for tid in ex["topic_ids"]:
+            if tid in topics_by_id:
+                link = {
+                    **_material_reference(ex),
+                    "td_id": ex["exercise_id"],
+                    "source_id": ex["source_id"],
+                    "locator": ex["locator"],
+                    "span": ex["span"],
+                    "topic_id": tid,
+                    "methods": ex["methods"],
+                    "is_repetition": ex["is_repetition"],
+                    "kind": "td_link",
+                }
+                topics_by_id[tid]["td_links"].append(link)
+                td_tp_links.append(link)
+            else:
+                missing_references.append({
+                    "kind": "missing_topic_reference",
+                    "item_kind": "td_exercise",
+                    "item_id": ex["exercise_id"],
+                    "missing_id": tid,
+                    "locator": ex["locator"] or None,
+                })
+                _dedupe_append(uncertainty, f"TD exercise {ex['exercise_id']} references missing topic {tid}")
+
+    for tp in tp_records:
+        for tid in tp["topic_ids"]:
+            if tid in topics_by_id:
+                link = {
+                    **_material_reference(tp),
+                    "tp_id": tp["tp_id"],
+                    "source_id": tp["source_id"],
+                    "locator": tp["locator"],
+                    "span": tp["span"],
+                    "topic_id": tid,
+                    "deliverables": tp["deliverables"],
+                    "kind": "tp_link",
+                }
+                topics_by_id[tid]["tp_links"].append(link)
+                td_tp_links.append(link)
+            else:
+                missing_references.append({
+                    "kind": "missing_topic_reference",
+                    "item_kind": "tp",
+                    "item_id": tp["tp_id"],
+                    "missing_id": tid,
+                    "locator": tp["locator"] or None,
+                })
+                _dedupe_append(uncertainty, f"TP {tp['tp_id']} references missing topic {tid}")
+
+    # Reconcile optional exam evidence (links and gaps only; no recurrence ratio math here).
+    exam_links: list[dict[str, Any]] = []
+    unmatched_exam_questions: list[dict[str, Any]] = []
+    exam_evidence_present = exam_evidence is not None
+    if isinstance(exam_evidence, dict):
+        for g in exam_evidence.get("unresolved_gaps") or ():
+            gaps.append(copy.deepcopy(g) if isinstance(g, dict) else {"reason": str(g)})
+            _dedupe_append(uncertainty, f"Exam evidence gap: {g.get('reason') if isinstance(g, dict) else g}")
+        for amb in exam_evidence.get("ambiguous_matches") or ():
+            _dedupe_append(uncertainty, f"Ambiguous exam match flagged: {amb.get('source') if isinstance(amb, dict) else amb}")
+        for frag in exam_evidence.get("unmatched_fragments") or ():
+            gaps.append(copy.deepcopy(frag) if isinstance(frag, dict) else {"reason": str(frag)})
+
+        for q in exam_evidence.get("question_bank") or ():
+            if not isinstance(q, dict):
+                continue
+            qid = str(q.get("canonical_id") or q.get("id") or "unknown")
+            q_loc = str(q.get("source_locator") or q.get("locator") or "").strip()
+            if q_loc:
+                q_loc = subject_state.normalize_rel_posix(q_loc)
+            if q_loc and inv_files and q_loc not in inv_files:
+                missing_references.append({
+                    "kind": "source_not_in_inventory",
+                    "item_kind": "exam_question",
+                    "item_id": qid,
+                    "locator": q_loc,
+                })
+                _dedupe_append(uncertainty, f"Exam question {qid} references source not in inventory: {q_loc}")
+            q_topics = [str(t) for t in (q.get("topic_ids") or ()) if str(t).strip()]
+            known_topics = [tid for tid in q_topics if tid in topics_by_id]
+            unknown_topics = [tid for tid in q_topics if tid not in topics_by_id]
+            for utid in unknown_topics:
+                missing_references.append({
+                    "kind": "missing_exam_topic",
+                    "item_kind": "exam_question",
+                    "item_id": qid,
+                    "missing_id": utid,
+                    "locator": q_loc or None,
+                })
+                _dedupe_append(uncertainty, f"Exam question {qid} references topic missing from course map: {utid}")
+
+            matched_practice: list[dict[str, Any]] = []
+            for tid in known_topics:
+                matched_practice.extend(topics_by_id[tid]["td_links"])
+                matched_practice.extend(topics_by_id[tid]["tp_links"])
+
+            link_entry = {
+                "canonical_id": qid,
+                "source_locator": q_loc or None,
+                "span": copy.deepcopy(q.get("span")),
+                "topic_ids": known_topics,
+                "missing_topic_ids": unknown_topics,
+                "technique": q.get("technique"),
+                "final_scope": q.get("final_scope"),
+                "td_tp_links": matched_practice,
+            }
+            exam_links.append(link_entry)
+
+            if not known_topics or not matched_practice or q.get("final_scope") == "unresolved":
+                reason = (
+                    "unresolved_exam_scope"
+                    if q.get("final_scope") == "unresolved"
+                    else ("missing_topic_in_materials" if not known_topics else "no_matching_td_tp_exercise")
+                )
+                unmatched_exam_questions.append({
+                    "canonical_id": qid,
+                    "source_locator": q_loc or None,
+                    "topic_ids": q_topics,
+                    "reason": reason,
+                })
+                _dedupe_append(uncertainty, f"Exam question {qid} unmatched ({reason})")
+
+    course_map: dict[str, Any] = {
+        "schema_version": subject_state.SCHEMA_VERSION,
+        "root": canonical_root.as_posix(),
+        "sources": {
+            "courses": [course_sources[k] for k in sorted(course_sources)],
+            "tds": [td_sources[k] for k in sorted(td_sources)],
+            "tps": [tp_sources[k] for k in sorted(tp_sources)],
+        },
+        "reconciled_attempts": reconciled_attempts,
+        "learning_outcomes": learning_outcomes,
+        "topics": topics,
+        "terminology": terminology,
+        "worked_examples": worked_examples,
+        "unsolved_examples": unsolved_examples,
+        "required_methods": required_methods,
+        "tds": td_records,
+        "tps": tp_records,
+        "td_tp_links": td_tp_links,
+        "exclusions": exclusion_records,
+        "announcements": announcement_records,
+        "rubrics": rubrics,
+        "exam_evidence_present": exam_evidence_present,
+        "exam_links": exam_links,
+        "unmatched_exam_questions": unmatched_exam_questions,
+        "missing_references": missing_references,
+        "conflicts": conflicts,
+        "gaps": gaps,
+        "theory_gaps": theory_gaps,
+        "uncertainty": uncertainty,
+        "untrusted_content_executed": False,
+        "prerequisite_validation": prereq_validation,
     }
+    if write:
+        state_dir = subject_state.ensure_state_dir(canonical_root)
+        subject_state.atomic_write_json(state_dir / COURSE_MAP_FILENAME, course_map)
+    return course_map
 
 
 def _configure_stdio() -> None:
@@ -2306,13 +2864,15 @@ def main(argv: list[str] | None = None) -> int:
     p_pri.add_argument("--profile", default=None, help="Optional path to student profile JSON.")
     p_pri.add_argument("--no-write", action="store_true", help="Do not persist .exam-prep/curriculum-priorities.json.")
 
-    p_sol = subparsers.add_parser("solution-batches", help="Plan TD/TP solution_specialist batches.")
-    _add_common_args(p_sol)
-    p_sol.add_argument("--course-map", default=None, help="Optional path to course-map JSON.")
-    p_sol.add_argument("--depth", default="balanced", choices=("economy", "balanced", "max", "maximum"))
-    p_sol.add_argument("--worker-limit", type=int, default=MAX_GLOBAL_WORKERS)
-    p_sol.add_argument("--host-cap", type=int, default=MAX_GLOBAL_WORKERS)
-    p_sol.add_argument("--retry-limit", type=int, default=DEFAULT_MAX_RETRIES)
+    p_rec = subparsers.add_parser("reconcile", help="Reconcile accepted course/TD/TP worker chunks with optional exam evidence.")
+    _add_common_args(p_rec)
+    p_rec.add_argument("--chunks", default=None, help="Optional JSON file with material chunk list (defaults to accepted ledger chunks).")
+    p_rec.add_argument("--exam-evidence", default=None, help="Optional reconciled exam evidence JSON file.")
+    p_rec.add_argument("--inventory", default=None, help="Optional path to inventory JSON.")
+    p_rec.add_argument("--exclusions", default=None, help="Optional exclusions JSON file.")
+    p_rec.add_argument("--announcements", default=None, help="Optional announcements JSON file.")
+    p_rec.add_argument("--declarations", default=None, help="Optional declarations JSON file.")
+    p_rec.add_argument("--no-write", action="store_true", help="Do not persist .exam-prep/course-map.json.")
 
     p_val = subparsers.add_parser("validate", help="Validate no-exam invariants.")
     _add_common_args(p_val)
@@ -2372,16 +2932,24 @@ def main(argv: list[str] | None = None) -> int:
             _emit({"ok": True, "root": root.as_posix(), **pri}, as_json=args.as_json)
             return 0
 
-        if args.command == "solution-batches":
-            cmap = _load_or_build_course_map(root, args)
-            plan = plan_td_tp_solution_batches(
-                cmap,
-                solution_depth=args.depth,
-                student_limit=args.worker_limit,
-                host_capacity=args.host_cap,
-                retry_limit=args.retry_limit,
+        if args.command == "reconcile":
+            chunks = _load_optional_json_arg(args.chunks)
+            exam_ev = _load_optional_json_arg(args.exam_evidence)
+            inv = _load_optional_json_arg(args.inventory)
+            excl = _load_optional_json_arg(args.exclusions) or []
+            ann = _load_optional_json_arg(args.announcements) or []
+            decl = _load_optional_json_arg(args.declarations)
+            res = reconcile_material_findings(
+                root,
+                material_chunks=chunks,
+                exam_evidence=exam_ev,
+                inventory=inv,
+                exclusions=excl,
+                announcements=ann,
+                declarations=decl,
+                write=not args.no_write,
             )
-            _emit({"ok": True, "root": root.as_posix(), **plan}, as_json=args.as_json)
+            _emit({"ok": True, **res}, as_json=args.as_json)
             return 0
 
         if args.command == "validate":

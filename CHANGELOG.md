@@ -4,6 +4,18 @@ All notable changes to `study-plan` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.0] - 2026-12-28
+
+### Changed
+- Configure the module, language, instructor guidance, strategy and per-role model choices in one reply. Resume with settled answers.
+- Read courses, TDs, TPs and past exams in recoverable batches. Count distinct comparable sittings by skill and topic, with independent review and final verification.
+- Follow an 80/20 core or extend it with Excellence. Open original material from the plan and compare variations in the exam pattern report. Arabic, English, French and mixed-language output are supported.
+
+### Breaking changes and migration
+- Replace `STUDY_PLAN.md` and `STUDY_CHECKLIST.md` with `<Module> plan.md`, `STUDY_CHECKLIST_MOBILE.txt` with `<Module> plan mobile.txt`, and `EXAM_PATTERNS.md` with `<Module> exam patterns.md` when papers exist.
+- Keep previous checklists, notes and private state for [migration](docs/upgrading-and-uninstall.md). Ambiguous progress is retained for reconciliation. Unrelated files are protected.
+- Retire time budgets, daily schedules, presets, diagnostics, generated solutions, mocks and marking guides from active runs.
+
 ## [1.2.0] - 2026-12-25
 
 ### Added

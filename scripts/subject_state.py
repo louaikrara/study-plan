@@ -5,7 +5,10 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import uuid
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -26,6 +29,18 @@ LEGACY_GENERATED_NAMES: tuple[str, ...] = (
 )
 MOCK_FILE_RE = re.compile(r"^STUDY_MOCK_([A-Za-z0-9][A-Za-z0-9._-]*)\.md$")
 MARKING_FILE_RE = re.compile(r"^STUDY_MARKING_([A-Za-z0-9][A-Za-z0-9._-]*)\.md$")
+MODULE_OUTPUT_SUFFIXES: dict[str, str] = {
+    "plan": " plan.md",
+    "mobile": " plan mobile.txt",
+    "report": " exam patterns.md",
+}
+OBSOLETE_SIMPLIFIED_FIXED_NAMES: tuple[str, ...] = (
+    "STUDY_PLAN.md",
+    "STUDY_CHECKLIST.md",
+    "STUDY_CHECKLIST_MOBILE.txt",
+    "STUDY_SOLUTIONS.md",
+    "EXAM_PATTERNS.md",
+)
 
 
 class UnsafeRootError(ValueError):
@@ -67,11 +82,47 @@ def normalize_rel_posix(locator: str) -> str:
     return "/".join(parts)
 
 
+def module_output_names(module_name: str, *, include_report: bool = True) -> dict[str, str]:
+    """Return exact root-level student deliverable filenames for a confirmed module name."""
+    if not isinstance(module_name, str):
+        raise ValueError(f"Invalid module name: {module_name!r}")
+    clean = " ".join(module_name.split()).strip()
+    if (
+        not clean
+        or "/" in clean
+        or "\\" in clean
+        or clean in {".", "..", STATE_DIR_NAME}
+        or "\x00" in clean
+    ):
+        raise ValueError(f"Invalid module name for deliverable filenames: {module_name!r}")
+    names = {
+        "plan": f"{clean}{MODULE_OUTPUT_SUFFIXES['plan']}",
+        "mobile": f"{clean}{MODULE_OUTPUT_SUFFIXES['mobile']}",
+    }
+    if include_report:
+        names["report"] = f"{clean}{MODULE_OUTPUT_SUFFIXES['report']}"
+    return names
+
+
+def is_module_deliverable_name(filename: str) -> bool:
+    """Return True if filename is a root-level <Module> plan/mobile/exam patterns deliverable."""
+    if not isinstance(filename, str) or "/" in filename or "\\" in filename:
+        return False
+    for suffix in MODULE_OUTPUT_SUFFIXES.values():
+        if filename.endswith(suffix):
+            prefix = filename[: -len(suffix)]
+            if prefix.strip() and prefix == prefix.strip():
+                return True
+    return False
+
+
 def is_valid_deliverable_kind(kind: str) -> bool:
     """Return True if kind matches a supported deliverable kind."""
     if kind in FIXED_DELIVERABLE_KINDS:
         return True
-    if kind in {"STUDY_MOCK", "STUDY_MARKING"}:
+    if kind in {"STUDY_MOCK", "STUDY_MARKING", "MODULE_PLAN", "MODULE_MOBILE", "MODULE_EXAM_PATTERNS"}:
+        return True
+    if is_module_deliverable_name(kind):
         return True
     return bool(MOCK_FILE_RE.match(kind) or MARKING_FILE_RE.match(kind))
 
@@ -133,6 +184,8 @@ def is_known_deliverable_path(rel_posix: str) -> bool:
     if "/" in rel_posix:
         return False
     if rel_posix in FIXED_DELIVERABLE_KINDS or rel_posix in LEGACY_GENERATED_NAMES:
+        return True
+    if is_module_deliverable_name(rel_posix):
         return True
     return bool(MOCK_FILE_RE.match(rel_posix) or MARKING_FILE_RE.match(rel_posix))
 
@@ -398,6 +451,60 @@ class StateManifest:
         data["output_revision"] = rev
         self.save(data)
         return rev
+
+
+_update_snapshot: ContextVar[tuple[Path, Path | None] | None] = ContextVar("update_snapshot", default=None)
+
+
+def snapshot_subject(root: Path) -> Path | None:
+    """Capture structured inputs, review records, reports and owned outputs together."""
+    current = _update_snapshot.get()
+    if current and current[0] == root:
+        return current[1]
+    base = root / STATE_DIR_NAME
+    owned = ArtifactRegistry(root).owned_locators(include_retired=False)
+    if not owned and not (base / "planning/study-plan.json").is_file():
+        return None
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    backup = base / "history" / stamp
+    paths = [root / name for name in owned if Path(name).name == name]
+    paths.extend(base.iterdir())
+    for folder in ("planning", "synthesis", "reports", "evidence", "exams", "courses"):
+        if not (base / folder).is_symlink():
+            paths.extend((base / folder).rglob("*"))
+    for path in paths:
+        if path.is_symlink() or not path.is_file():
+            continue
+        target = backup / path.relative_to(root)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(path, target)
+    return backup
+
+
+@contextmanager
+def preserve_update(root: Path):
+    """Restore pre-update file contents if a relink cannot be completed."""
+    current = _update_snapshot.get()
+    if current and current[0] == root:
+        yield
+        return
+    backup = snapshot_subject(root)
+    token = _update_snapshot.set((root, backup))
+    try:
+        yield
+    except Exception:
+        if backup:
+            for path in backup.rglob("*"):
+                if not path.is_file():
+                    continue
+                target = root / path.relative_to(backup)
+                if not target.exists() or target.read_bytes() != path.read_bytes():
+                    temp = target.with_name(f".{target.name}.{uuid.uuid4().hex}.tmp")
+                    shutil.copy2(path, temp)
+                    os.replace(temp, target)
+        raise
+    finally:
+        _update_snapshot.reset(token)
 
 
 class ArtifactRegistry:

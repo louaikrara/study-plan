@@ -11,6 +11,7 @@ import re
 import shutil
 import sys
 import uuid
+from contextlib import nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -35,7 +36,7 @@ MATERIAL_CHANGE_KINDS: frozenset[str] = frozenset({
     "scope", "priority_order", "held_set", "answer_content", "core_membership",
     "instructional_method", "core_task_duration", "deadline_reduction_dropping_core",
     "generate_solutions", "edit_solutions", "source_added", "source_changed",
-    "source_removed", "first_past_paper",
+    "source_removed", "first_past_paper", "exam_guidance", "strategy",
 })
 LIGHTWEIGHT_CHANGE_KINDS: frozenset[str] = frozenset({
     "checkbox_sync", "rename", "window_move", "layout_refresh", "disable_solutions",
@@ -56,6 +57,8 @@ _MATERIAL_REASONS: dict[str, str] = {
     "source_changed": "changed source refreshes dependent evidence",
     "source_removed": "removed source retires stale claims",
     "first_past_paper": "first past paper transitions evidence regime and priorities",
+    "exam_guidance": "exam guidance change alters priorities or scope",
+    "strategy": "strategy change alters core/optional selection and coverage",
 }
 _ESCALATION_EFFECTS: tuple[tuple[str, str], ...] = (
     ("coverage_changed", "lightweight change alters coverage; escalated to material"),
@@ -83,6 +86,7 @@ def _norm_kind(raw: Any) -> str | None:
         "retire_solutions": "disable_solutions",
         "answer_disable": "disable_solutions",
         "deadline_reduction": "deadline_reduction_dropping_core",
+        "guidance": "exam_guidance",
     }
     return aliases.get(kind, kind)
 
@@ -293,6 +297,147 @@ def _relink_tasks(root: Path, relinks: list[dict[str, Any]]) -> list[str]:
     return relinked
 
 
+_LOCATOR_STR_KEYS: frozenset[str] = frozenset({"file", "locator", "source_locator"})
+_LOCATOR_LIST_KEYS: frozenset[str] = frozenset({"statement_sources", "source_locators", "unreadable_sources"})
+
+
+def _replace_locators_in_obj(obj: Any, mapping: dict[str, str]) -> bool:
+    """In-place replace source locators in a JSON-like structure; return True if any changed."""
+    changed = False
+    if isinstance(obj, dict):
+        for key, val in list(obj.items()):
+            if key in _LOCATOR_STR_KEYS and isinstance(val, str) and val in mapping:
+                obj[key] = mapping[val]
+                changed = True
+            elif key in _LOCATOR_LIST_KEYS and isinstance(val, list):
+                new_list = []
+                for item in val:
+                    if isinstance(item, str) and item in mapping:
+                        new_list.append(mapping[item])
+                        changed = True
+                    else:
+                        if _replace_locators_in_obj(item, mapping):
+                            changed = True
+                        new_list.append(item)
+                obj[key] = new_list
+            else:
+                if _replace_locators_in_obj(val, mapping):
+                    changed = True
+    elif isinstance(obj, list):
+        for item in obj:
+            if _replace_locators_in_obj(item, mapping):
+                changed = True
+    return changed
+
+
+def _relink_module_state(root: Path, relinks: list[dict[str, Any]]) -> list[str]:
+    """Repair renamed source locators across planning, course-map, and synthesis JSON files."""
+    if not relinks:
+        return []
+    mapping = {str(r.get("from")): str(r.get("to")) for r in relinks if r.get("from") and r.get("to")}
+    if not mapping:
+        return []
+    state_dir = root / subject_state.STATE_DIR_NAME
+    candidates: list[Path] = [
+        state_dir / "planning" / "study-plan.json",
+        state_dir / "course-map.json",
+    ]
+    syn_dir = state_dir / "synthesis"
+    if syn_dir.is_dir():
+        candidates.extend(sorted(syn_dir.glob("*.json")))
+
+    relinked_files: list[str] = []
+    for path in candidates:
+        if not path.is_file():
+            continue
+        doc = _read_json(path)
+        if not isinstance(doc, dict):
+            continue
+        if _replace_locators_in_obj(doc, mapping):
+            subject_state.atomic_write_json(path, doc)
+            relinked_files.append(path.relative_to(root).as_posix())
+    return relinked_files
+
+
+def refresh_affected_evidence(
+    reconciled: dict[str, Any],
+    *,
+    removed_locators: list[str] | tuple[str, ...] | set[str] = (),
+    changed_locators: list[str] | tuple[str, ...] | set[str] = (),
+    renamed_map: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """Keep unchanged analyzed evidence, retire removed/changed source claims, and relink renames."""
+    out = copy.deepcopy(reconciled)
+    stale = {str(x).strip() for x in list(removed_locators) + list(changed_locators) if str(x).strip()}
+    renames = {str(k).strip(): str(v).strip() for k, v in (renamed_map or {}).items() if str(k).strip() and str(v).strip()}
+
+    dropped_assessments: set[str] = set()
+    kept_assessments: list[dict[str, Any]] = []
+    for assess in out.get("assessments") or ():
+        if not isinstance(assess, dict):
+            continue
+        locs = set()
+        if isinstance(assess.get("source_locator"), str) and assess["source_locator"].strip():
+            locs.add(assess["source_locator"].strip())
+        for s in assess.get("statement_sources") or ():
+            if isinstance(s, str) and s.strip():
+                locs.add(s.strip())
+        if locs & stale:
+            aid = str(assess.get("canonical_assessment_id") or "").strip()
+            if aid:
+                dropped_assessments.add(aid)
+            continue
+        if renames:
+            _replace_locators_in_obj(assess, renames)
+        kept_assessments.append(assess)
+    out["assessments"] = kept_assessments
+
+    for q_key in ("question_bank", "questions"):
+        if not isinstance(out.get(q_key), list):
+            continue
+        kept_qs: list[dict[str, Any]] = []
+        for q in out[q_key]:
+            if not isinstance(q, dict):
+                continue
+            qloc = str(q.get("source_locator") or "").strip()
+            qaid = str(q.get("canonical_assessment_id") or "").strip()
+            if (qloc and qloc in stale) or (qaid and qaid in dropped_assessments):
+                continue
+            if renames:
+                _replace_locators_in_obj(q, renames)
+            kept_qs.append(q)
+        out[q_key] = kept_qs
+
+    if isinstance(out.get("unreadable_sources"), list):
+        kept_unreadable: list[str] = []
+        for item in out["unreadable_sources"]:
+            s = str(item).strip()
+            if not s or s in stale:
+                continue
+            kept_unreadable.append(renames.get(s, s))
+        out["unreadable_sources"] = kept_unreadable
+
+    return out
+
+
+def _republish_relinked_module_outputs(root: Path, *, owner_role: str = "parent") -> list[str]:
+    """Republish existing module-named outputs after a lightweight relink so links stay valid."""
+    state_dir = root / subject_state.STATE_DIR_NAME
+    if not (state_dir / "planning/study-plan.json").is_file():
+        return []
+    try:
+        from scripts import checklist
+    except ImportError:
+        import checklist
+
+    inputs = checklist.load_module_inputs(state_dir, None)
+    names = subject_state.module_output_names(inputs["module_name"], include_report=True)
+    if not any((root / names[key]).is_file() for key in ("plan", "mobile")):
+        return []
+    pub = checklist.publish_module_outputs(root, **inputs, owner_role=owner_role)
+    return list(pub.get("published_files") or ())
+
+
 def apply_update_plan(
     root: str | Path,
     plan: dict[str, Any],
@@ -303,31 +448,40 @@ def apply_update_plan(
 ) -> dict[str, Any]:
     """Apply the deterministic parts of a plan: relink, reopen affected approvals, route final check."""
     canonical = subject_state.resolve_subject_root(root)
+    changing = write and (plan.get("relinks") or plan.get("classification") == "material")
+    with subject_state.preserve_update(canonical) if changing else nullcontext():
+        return _apply_update(canonical, plan, final_check_policy, owner_role, write)
+
+
+def _apply_update(canonical: Path, plan: dict, final_check_policy: str, owner_role: str, write: bool) -> dict:
     state_dir = canonical / subject_state.STATE_DIR_NAME
     course_map_path = state_dir / "course-map.json"
     course_map_before = subject_state.sha256_file(course_map_path) if course_map_path.is_file() else None
 
     result = copy.deepcopy(plan)
     result["relinked_tasks"] = _relink_tasks(canonical, plan.get("relinks") or []) if write else []
-
+    result["relinked_module_files"] = _relink_module_state(canonical, plan.get("relinks") or []) if write else []
+    result["republished_module_files"] = []
+    if write and result["relinked_module_files"] and plan.get("classification") == "lightweight":
+        result["republished_module_files"] = _republish_relinked_module_outputs(canonical, owner_role=owner_role)
     route: dict[str, Any] | None = None
     reopened: list[str] = []
     new_revision: int | None = None
     if plan.get("classification") == "material":
+        manifest = subject_state.StateManifest(canonical, owner_role=owner_role)
+        state = manifest.load() if manifest.exists() else {}
+        current_rev = state.get("gate_revision") or state.get("output_revision") or 0
+        profile = _read_json(state_dir / "student-profile.json") or {}
+        policy = profile.get("final_check_policy") or state.get("final_check_policy") or final_check_policy
         route = review_flow.decide_final_check_route(
-            final_check_policy, is_material_revision=True, draft_review_completed=True,
+            policy, revision=current_rev + 1, is_material_revision=True, draft_review_completed=True,
         )
         result["required_roles"] = list(plan.get("required_roles") or ["fresh_matching_planner", "independent_reviewer"])
         if route.get("run_final_checker") and "final_checker" not in result["required_roles"]:
             result["required_roles"].append("final_checker")
         result["final_check_route"] = route
-        manifest = subject_state.StateManifest(canonical, owner_role=owner_role)
         if write and manifest.exists():
-            state = manifest.load()
-            current_rev = state.get("gate_revision")
-            if not isinstance(current_rev, int) or isinstance(current_rev, bool):
-                current_rev = state.get("output_revision") if isinstance(state.get("output_revision"), int) else 0
-            new_revision = int(current_rev) + 1
+            new_revision = route["revision"]
             review_flow.invalidate_approvals_for_revision(
                 canonical, new_revision=new_revision, invalidate_from="adjudicated_plan",
                 reason="; ".join(plan.get("reasons") or [])[:500], owner_role=owner_role,
@@ -351,6 +505,15 @@ def apply_update_plan(
         else "material_replanning_required" if plan.get("classification") == "material"
         else "lightweight_refresh_applied"
     )
+    if plan.get("classification") == "no_change" and (state_dir / "planning" / "study-plan.json").is_file():
+        try:
+            from scripts import checklist
+        except ImportError:
+            import checklist
+        try:
+            checklist.verify_module_outputs(canonical)
+        except (OSError, KeyError, ValueError, TypeError, AttributeError) as exc:
+            result.update(ok=False, status="validation_failed", failure=str(exc))
     result["applied_at"] = _utc_now()
 
     if write:
@@ -577,15 +740,18 @@ def build_handoff(root: str | Path, **fields: Any) -> dict[str, Any]:
     tasks_doc = _read_json(state_dir / "tasks.json")
     update_plan = _read_json(state_dir / "update-plan.json") or {}
 
-    subject = fields.get("subject") or profile.get("subject") or state.get("subject_name") or "unavailable"
+    module_plan = (state_dir / "planning" / "study-plan.json").is_file()
+    subject = fields.get("subject") or profile.get("module_name") or profile.get("subject") or state.get("subject_name") or "unavailable"
     remaining = fields.get("remaining_minutes")
-    if remaining is None:
+    if not module_plan and remaining is None:
         remaining = _remaining_minutes(canonical, profile, tasks_doc)
     remaining_text = f"{remaining} min" if isinstance(remaining, int) else "unavailable"
 
     approved: dict[str, Any] = {}
-    for key in ("strategy", "execution", "solution_depth", "answer_visibility",
-                "render_retention", "final_check_policy", "max_workers", "retry_limit"):
+    keys = ["strategy", "execution", "output_language", "final_check_policy", "max_workers", "retry_limit"]
+    if not module_plan:
+        keys.extend(["solution_depth", "answer_visibility", "render_retention"])
+    for key in keys:
         if key in profile:
             approved[key] = profile[key]
     approvals = state.get("approvals") if isinstance(state.get("approvals"), dict) else {}
@@ -596,6 +762,9 @@ def build_handoff(root: str | Path, **fields: Any) -> dict[str, Any]:
         approved.update(_scrub_value(fields["approved_settings"]))
 
     completed_ids = fields.get("completed_ids") or profile.get("completed") or []
+    if module_plan and not fields.get("completed_ids"):
+        saved = _read_json(state_dir / "progress.json") or {}
+        completed_ids = list(dict.fromkeys([*completed_ids, *(saved.get("exported_checked") or [])]))
     gaps = _handoff_list(fields.get("gaps") or fields.get("unresolved_gaps"))
     priorities = _handoff_list(fields.get("priorities"))
     if not priorities:
@@ -624,7 +793,8 @@ def build_handoff(root: str | Path, **fields: Any) -> dict[str, Any]:
         changes = [f"last update classified {update_plan['classification']}"]
     lookups = _handoff_list(fields.get("lookup_references") or fields.get("evidence_paths"))
     if not lookups:
-        for rel in ("state.json", "student-profile.json", "inventory.json", "tasks.json",
+        for rel in ("state.json", "student-profile.json", "inventory.json",
+                    "planning/study-plan.json" if module_plan else "tasks.json",
                     "course-map.json", "update-plan.json", "run-report.json"):
             if (state_dir / rel).is_file():
                 lookups.append(f".exam-prep/{rel}")
@@ -645,6 +815,9 @@ def build_handoff(root: str | Path, **fields: Any) -> dict[str, Any]:
         ("Important changes", changes),
         ("Lookup references", lookups),
     ]
+
+    if module_plan:
+        sections = [(name, value) for name, value in sections if name not in {"Remaining time", "Exposure state"}]
 
     lines = ["# Handoff", ""]
     for title, value in sections:
@@ -1107,9 +1280,12 @@ def rescan_and_plan(root: str | Path, *, final_check_policy: str = "automatic") 
     previous = _read_json(state_dir / "inventory.json") or {}
     profile = _read_json(state_dir / "student-profile.json") or {}
     completed = [str(x) for x in (profile.get("completed") or ()) if isinstance(x, str)]
-    current = inventory_mod.scan_inventory(canonical, write=True)
+    current = inventory_mod.scan_inventory(canonical, write=False)
     plan = build_update_plan(previous, current, completed_task_ids=completed)
-    return apply_update_plan(canonical, plan, final_check_policy=final_check_policy)
+    with subject_state.preserve_update(canonical) if not current["unchanged"] else nullcontext():
+        result = apply_update_plan(canonical, plan, final_check_policy=final_check_policy)
+        inventory_mod.save_inventory(canonical, current)
+        return result
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1148,11 +1324,11 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "plan":
         try:
             result = rescan_and_plan(args.root or Path.cwd(), final_check_policy=args.final_check_policy)
-        except (OSError, KeyError, ValueError, TypeError) as exc:
+        except (OSError, KeyError, ValueError, TypeError, review_flow.GateBlockedError) as exc:
             print(json.dumps({"ok": False, "failure": str(exc)}, ensure_ascii=False))
             return 1
         print(json.dumps({"ok": True, **result}, ensure_ascii=False))
-        return 0
+        return 0 if result.get("ok", True) else 1
     if args.command == "handoff":
         try:
             result = build_handoff(args.root or Path.cwd(), next_action=args.next_action)

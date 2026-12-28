@@ -15,7 +15,7 @@ Linux and macOS:
 
 ```bash
 # Specific release tag (recommended)
-curl -fsSL https://raw.githubusercontent.com/louaikrara/study-plan/v1.2.0/install.sh | bash -s -- --ref v1.2.0
+curl -fsSL https://raw.githubusercontent.com/louaikrara/study-plan/v2.0.0/install.sh | bash -s -- --ref v2.0.0
 
 # Track latest main branch
 curl -fsSL https://raw.githubusercontent.com/louaikrara/study-plan/main/install.sh | bash -s -- --ref main
@@ -25,7 +25,7 @@ Windows PowerShell:
 
 ```powershell
 # Specific release tag (recommended)
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/louaikrara/study-plan/v1.2.0/install.ps1))) -Ref v1.2.0
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/louaikrara/study-plan/v2.0.0/install.ps1))) -Ref v2.0.0
 
 # Track latest main branch
 & ([scriptblock]::Create((irm https://raw.githubusercontent.com/louaikrara/study-plan/main/install.ps1))) -Ref main
@@ -43,10 +43,10 @@ Linux and macOS:
 
 ```bash
 # Default (~/.agents/skills/study-plan)
-curl -fsSL https://raw.githubusercontent.com/louaikrara/study-plan/v1.2.0/install.sh | bash -s -- --uninstall
+curl -fsSL https://raw.githubusercontent.com/louaikrara/study-plan/v2.0.0/install.sh | bash -s -- --uninstall
 
 # Specific agent or custom target
-curl -fsSL https://raw.githubusercontent.com/louaikrara/study-plan/v1.2.0/install.sh | bash -s -- --uninstall --agent codex
+curl -fsSL https://raw.githubusercontent.com/louaikrara/study-plan/v2.0.0/install.sh | bash -s -- --uninstall --agent codex
 ./install.sh --uninstall --target "$HOME/My Skills/study-plan"
 ```
 
@@ -54,22 +54,20 @@ Windows PowerShell:
 
 ```powershell
 # Default (%USERPROFILE%\.agents\skills\study-plan)
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/louaikrara/study-plan/v1.2.0/install.ps1))) -Uninstall
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/louaikrara/study-plan/v2.0.0/install.ps1))) -Uninstall
 
 # Specific agent or custom target
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/louaikrara/study-plan/v1.2.0/install.ps1))) -Uninstall -Agent codex
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/louaikrara/study-plan/v2.0.0/install.ps1))) -Uninstall -Agent codex
 .\install.ps1 -Uninstall -Target "$env:USERPROFILE\My Skills\study-plan"
 ```
 
 Uninstalling the skill never touches your subject folders, your `.exam-prep/` state directories, or your generated `STUDY_PLAN.md` and checklist files.
 
-## Migrating Existing `v1.1.0` Subject Folders to `v1.2.0`
 
-Upgrading the installed skill does not modify your existing subject folders. When you resume a `v1.1.0` subject folder:
+## Migrate a v1 subject to v2
 
-1. Run `python3 "$S/scripts/progress.py" migrate --root <subject>` (or `py -3` on Windows).
-2. A timestamped backup is created automatically under `.exam-prep/history/` before any write.
-3. Old scratch orchestration scripts are **never executed**.
-4. Checked task IDs, source hashes, mock exposure, aliases, user preferences, and valid reports are preserved; legacy generated deliverables are detached from source inventory into `.exam-prep/artifacts.json`.
-5. Legacy sequential `needs` chains are flagged without inferring genuine prerequisites. Unchanged legacy plans remain valid under recorded `validation_mode: v1.1.0` (with unverified intervals disclosed).
-6. On the first schedule rebuild, a complete v1.2.0 window index and availability schedule are required before switching active revisions.
+1. Keep a copy of the complete subject directory including hidden state. Bring back any edited phone copy before updating. Run the pinned installer above to update the skill separately.
+2. Open the original folder and request `$study-plan update`. For a v1.1.0 workspace the agent first runs `python3 "$S/scripts/progress.py" migrate --root "$ROOT"`, where S is the installed skill directory and ROOT is your subject directory. Internal 1.2.0 schema identifiers remain valid in v2.
+3. Confirm the module name and any ambiguous matches. Progress imports before replacement. Matching tasks keep completed work and notes. An ambiguous legacy ID is kept separately so it cannot check off a different task. Use explicit undo for a task you want to repeat.
+4. Check the new files against your old copies. `STUDY_PLAN.md` and `STUDY_CHECKLIST.md` become one `<Module> plan.md`. `STUDY_CHECKLIST_MOBILE.txt` becomes `<Module> plan mobile.txt`. With past papers, `<Module> exam patterns.md` replaces `EXAM_PATTERNS.md`.
+5. Look in `.exam-prep/history/` for dated snapshots and `.exam-prep/archive/` for retired, owned outputs including solutions, mocks and marking guides. Resolve name collisions before proceeding. Keep unrelated files intact. To roll back, restore the entire saved folder with its matching skill version.

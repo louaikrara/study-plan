@@ -202,13 +202,23 @@ class TestValidationAndRelease(unittest.TestCase):
         self.assertIn("tds", meta.lower())
         self.assertIn("tps", meta.lower())
         self.assertIn("optional past exams", meta.lower())
+        self.assertNotIn("daily checklists", meta.lower())
 
-    def test_version_is_120_and_skill_aligned(self) -> None:
+    def test_version_is_200_and_skill_aligned(self) -> None:
         version = (ROOT / "VERSION").read_text(encoding="utf-8").strip()
-        self.assertEqual(version, "1.2.0")
+        self.assertEqual(version, "2.0.0")
         skill = (ROOT / "SKILL.md").read_text(encoding="utf-8").lower()
-        for token in ("courses", "tds", "tps", "optional past exams", "queue_manager.py", "review_flow.py", "schedule.py", "progress.py"):
-            self.assertIn(token, skill, f"SKILL.md missing v1.2.0 reference: {token}")
+        for token in ("courses", "tds", "tps", "optional past exams", "queue_manager.py", "review_flow.py", "publish-module", "progress.py", "80/20", "excellence"):
+            self.assertIn(token, skill, f"SKILL.md missing v2.0.0 reference: {token}")
+
+    def test_local_workflow_uses_module_outputs_without_legacy_planning_steps(self) -> None:
+        skill = (ROOT / "SKILL.md").read_text(encoding="utf-8")
+        outputs = (ROOT / "references/outputs.md").read_text(encoding="utf-8")
+        for retired in ("schedule.py", "mock_isolation.py", "availability-window schedules", "disable-solutions"):
+            self.assertNotIn(retired, skill + outputs)
+        for operation in ("publish-module", "verify", "import-progress", "undo"):
+            self.assertIn(f'checklist.py" {operation}', outputs)
+        self.assertNotIn('checklist.py" build', outputs)
 
     def test_release_audit_mutation_guards_e17(self) -> None:
         raw_tracked = subprocess.run(
@@ -440,7 +450,7 @@ class TestValidationAndRelease(unittest.TestCase):
         # Attribution & core outputs must remain intact
         self.assertIn("louaikrara", body)
         self.assertIn("https://github.com/louaikrara/study-plan", body)
-        for token in ("STUDY_PLAN.md", "STUDY_CHECKLIST.md", "STUDY_CHECKLIST_MOBILE.txt", "STUDY_HANDOFF.md", "STUDY_REVIEW.md"):
+        for token in ("<Module> plan.md", "<Module> exam patterns.md", "<Module> plan mobile.txt", "STUDY_HANDOFF.md", "STUDY_REVIEW.md"):
             self.assertIn(token, body)
 
     def test_gemini_assets_and_guide_match_canonical_web_skill(self) -> None:
@@ -459,44 +469,27 @@ class TestValidationAndRelease(unittest.TestCase):
         self.assertEqual(len(blocks), 3, "Basic chat file must have Starter, Review, and Continuation prompt blocks")
         starter, review, cont = blocks
         self.assertLessEqual(len(starter), 8000, f"Basic chat starter prompt is {len(starter)} chars (max 8000)")
-        for token in ("STUDY_HANDOFF.md", "STUDY_REVIEW.md", "STUDY_PLAN.md", "STUDY_CHECKLIST.md", "STUDY_CHECKLIST_MOBILE.txt"):
+        for token in ("STUDY_HANDOFF.md", "STUDY_REVIEW.md", "<Module> plan.md", "<Module> exam patterns.md", "<Module> plan mobile.txt"):
             self.assertIn(token, starter)
         self.assertIn("STUDY_REVIEW.md", review)
         self.assertIn("STUDY_HANDOFF.md", cont)
 
-    # --- Issue #14 / spec D17 / scenario E12: browser parity -----------------
+    # Both browser routes must follow the same v2 publication contract.
     _CORE_TOKENS = (
-        "STUDY_HANDOFF.md",
-        "STUDY_EVIDENCE_<batch>.md",
-        "STUDY_REVIEW.md",
-        "STUDY_SOLUTIONS.md",
-        "EXAM_PATTERNS.md",
-        "STUDY_MOCK_<id>.md",
-        "STUDY_MARKING_<id>.md",
-        "STUDY_PLAN.md",
-        "STUDY_CHECKLIST.md",
-        "STUDY_CHECKLIST_MOBILE.txt",
-        "- T01 | D1/W1 | 0–25 | 25 min",
-        "Simple (default)",
-        "Manual Parallel",
-        "up to five",
-        "CONTINUE:",
-        "task boundaries",
-        "80/20",
-        "Excellence",
+        "STUDY_HANDOFF.md", "STUDY_EVIDENCE_<batch>.md", "STUDY_REVIEW.md",
+        "<Module> plan.md", "<Module> plan mobile.txt", "<Module> exam patterns.md",
+        "Manual Parallel", "up to five", "CONTINUE:", "task boundaries", "80/20", "Excellence",
     )
     _CORE_LOWER = (
-        "spoiler-free",
-        "no exams",
-        "canonical id",
-        "never quote",
-        "family formation",
-        "worker prompt",
-        "no secondary upload is required to start",
-        "never claim you launched, timed, or cancelled",
+        "union of sittings", "no exams", "canonical id", "never quote",
+        "family formation", "worker prompt", "no secondary upload is required to start",
+        "never claim you launched, timed, or cancelled", "explicit undo", "stable ids",
+        "independent review", "instructor guidance", "prerequisites", "rtl",
     )
-    # Local-runtime controls a browser intake must omit (D17.2).
     _FORBIDDEN_BROWSER_CONTROLS = (
+        "study_solutions.md", "study_checklist", "study_plan.md", "study_mock_",
+        "study_marking_", "exam_patterns.md", "solution depth", "study windows",
+        "answer visibility", "diagnostic", "phone layout",
         "spending limit",
         "runtime ceiling",
         "runtime limit",
@@ -515,17 +508,17 @@ class TestValidationAndRelease(unittest.TestCase):
         content = (ROOT / "assets" / "STUDY_PLAN_BASIC_CHAT.md").read_text(encoding="utf-8")
         return [body for lang, body in extract_fenced_blocks(content) if lang == "text"]
 
-    def test_browser_cores_carry_v120_directives_within_budget(self) -> None:
+    def test_browser_cores_carry_v200_directives_within_budget(self) -> None:
         _name, _desc, body = parse_web_skill()
         starter, _review, _cont = self._basic_blocks()
         for label, core in (("web skill", body), ("basic starter", starter)):
             self.assertLessEqual(len(core.strip()), 8000, f"{label} core exceeds 8000 chars")
             for token in self._CORE_TOKENS:
-                self.assertIn(token, core, f"{label} core missing v1.2.0 directive token: {token}")
+                self.assertIn(token, core, f"{label} core missing v2.0.0 directive token: {token}")
             lowered = core.lower()
             for token in self._CORE_LOWER:
                 self.assertIn(token, lowered, f"{label} core missing directive: {token}")
-            for token in ("td", "tp", "compact", "detailed", "reconcil", "before checklists", "subpart"):
+            for token in ("td", "tp", "readable", "plain text", "reconcil", "completion", "subpart"):
                 self.assertIn(token, lowered, f"{label} core missing directive: {token}")
             # One numbered intake: visible numbers 1-6 as line starts.
             numbers = {int(m.group(1)) for m in re.finditer(r"^([1-9])\.", core, flags=re.M)}

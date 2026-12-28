@@ -85,6 +85,93 @@ QUESTION_SIMILARITY_KINDS: frozenset[str] = frozenset({
     "question_similarity",
 })
 
+ACTION_VERB_MODALITIES: dict[str, str] = {
+    "draw": "draw",
+    "sketch": "draw",
+    "plot": "draw",
+    "diagram": "draw",
+    "illustrate": "draw",
+    "dessiner": "draw",
+    "code": "code",
+    "implement": "code",
+    "write": "code",
+    "program": "code",
+    "build": "code",
+    "encode": "code",
+    "test": "code",
+    "debug": "code",
+    "implémenter": "code",
+    "écrire": "code",
+    "trace": "trace",
+    "simulate": "trace",
+    "walk": "trace",
+    "step": "trace",
+    "execute": "trace",
+    "follow": "trace",
+    "tracer": "trace",
+    "prove": "prove",
+    "show": "prove",
+    "demonstrate": "prove",
+    "justify": "prove",
+    "verify": "prove",
+    "derive": "prove",
+    "deduce": "prove",
+    "prouver": "prove",
+    "démontrer": "prove",
+    "vérifier": "prove",
+    "sort": "apply",
+    "compute": "compute",
+    "calculate": "compute",
+    "evaluate": "compute",
+    "solve": "compute",
+    "diagonalize": "compute",
+    "reduce": "compute",
+    "factor": "compute",
+    "invert": "compute",
+    "find": "compute",
+    "determine": "compute",
+    "convert": "transform",
+    "transform": "transform",
+    "rewrite": "transform",
+    "translate": "transform",
+    "design": "design",
+    "construct": "design",
+    "formulate": "design",
+    "model": "design",
+    "compare": "analyze",
+    "analyze": "analyze",
+    "analyse": "analyze",
+    "diagnose": "analyze",
+    "identify": "analyze",
+    "classify": "analyze",
+    "explain": "explain",
+    "state": "explain",
+    "define": "explain",
+    "describe": "explain",
+    "calculer": "compute",
+    "résoudre": "compute",
+    "diagonaliser": "compute",
+    "trier": "apply",
+    "construire": "design",
+    "convertir": "transform",
+    "comparer": "analyze",
+    "analyser": "analyze",
+    "expliquer": "explain",
+}
+_MODALITY_TOKEN_RE = re.compile(r"[A-Za-zÀ-ÿ0-9']+")
+
+
+def canonical_action_modality(action: str) -> str:
+    """Map synonymous action verbs to a shared modality while keeping distinct skills separate."""
+    raw = str(action or "").strip()
+    if not raw:
+        return "general"
+    for tok in _MODALITY_TOKEN_RE.findall(raw.replace("_", " ")):
+        mod = ACTION_VERB_MODALITIES.get(tok.casefold())
+        if mod:
+            return mod
+    return _slug_id(raw)
+
 
 class EvidenceValidationError(ValueError):
     """Raised when Stage 1 validation fails fatally."""
@@ -768,6 +855,7 @@ def validate_stage1_return(
                 "subpart": None,
                 "granularity": "question_level",
                 "auto_emitted_question_level": True,
+                "topic_ids": copy.deepcopy(ex.get("topic_ids") or []),
                 "prompt": ex.get("prompt") or ex.get("description") or "",
                 "action": ex.get("action") or "",
                 "technique": ex.get("technique") or "",
@@ -1488,6 +1576,7 @@ def reconcile_stage2(
                 all_locators.add(str(s).strip())
             for s in (a.get("correction_sources") or ()):
                 all_locators.add(str(s).strip())
+            a_rec["type"] = a.get("type") or a.get("assessment_type")
             all_assessments.append(a_rec)
         for ex in acc.get("exercises") or ():
             s = _extract_locator_str(ex.get("source_locator"))
@@ -1683,10 +1772,11 @@ def reconcile_stage2(
     # Separate question-similarity links strictly from alias_map
     question_similarity_links: list[dict[str, Any]] = []
     explicit_pair_rels: list[dict[str, Any]] = []
+    explicit_same_sitting_rels: list[dict[str, Any]] = []
     for rel in all_relationships:
         kind = str(rel.get("kind") or "").strip().casefold()
         if kind in QUESTION_SIMILARITY_KINDS:
-            question_similarity_links.append({
+            sim_entry: dict[str, Any] = {
                 "relationship_id": f"{rel['_batch_id']}::{rel['relationship_id']}",
                 "kind": kind,
                 "from_id": f"{rel['_batch_id']}::{rel['from_id']}",
@@ -1697,9 +1787,15 @@ def reconcile_stage2(
                 ),
                 "evidence": rel.get("evidence", ""),
                 "uncertainty": rel.get("uncertainty", "unknown"),
-            })
+            }
+            for opt_key in ("changes", "component_ids", "component_families", "combined_family_id", "confidence"):
+                if opt_key in rel and rel[opt_key] is not None:
+                    sim_entry[opt_key] = copy.deepcopy(rel[opt_key])
+            question_similarity_links.append(sim_entry)
         elif kind in {"continuation_pair", "correction_pair"}:
             explicit_pair_rels.append(rel)
+        elif kind in {"same_sitting", "alias", "exact_duplicate", "probable_scan_match"}:
+            explicit_same_sitting_rels.append(rel)
 
     # Classify assessments: primary statements vs detached continuations vs correction-only fragments
     ex_by_akey: dict[str, list[dict[str, Any]]] = {}
@@ -1842,6 +1938,86 @@ def reconcile_stage2(
     extra_corr_sources: dict[str, set[str]] = {}
     unmatched_fragments: list[dict[str, Any]] = []
 
+    # Reconcile explicit same_sitting / alias / duplicate relationships between primary assessments
+    def _resolve_primary_target(ref: str, *, exclude_qkey: str = "") -> dict[str, Any] | None:
+        cleaned = str(ref or "").strip()
+        if not cleaned:
+            return None
+        canon_ref = _canon_loc(cleaned)
+        for cand in canonical_assessment_records:
+            ckey = cand["_qkey"]
+            if ckey == exclude_qkey:
+                continue
+            stmt_raw = {str(s).strip() for s in (cand.get("statement_sources") or ()) if str(s).strip()}
+            stmt_canon = {_canon_loc(s) for s in stmt_raw}
+            if cleaned in {ckey, cand["assessment_id"]} or cleaned in stmt_raw or canon_ref in stmt_canon:
+                return cand
+        return None
+
+    def _follow_alias(key: str) -> str:
+        cur = key
+        seen: set[str] = set()
+        while cur in raw_assessment_aliases and cur not in seen:
+            seen.add(cur)
+            cur = raw_assessment_aliases[cur]
+        return cur
+
+    def _metadata_conflicts(src_a: dict[str, Any], tgt_a: dict[str, Any]) -> str | None:
+        if _is_int(src_a.get("year")) and _is_int(tgt_a.get("year")) and int(src_a["year"]) != int(tgt_a["year"]):
+            return f"conflicting years ({src_a['year']} vs {tgt_a['year']})"
+        if _is_nonempty_str(src_a.get("type")) and _is_nonempty_str(tgt_a.get("type")):
+            if str(src_a["type"]).strip().casefold() != str(tgt_a["type"]).strip().casefold():
+                return f"conflicting assessment types ({src_a['type']} vs {tgt_a['type']})"
+        return None
+
+    for rel in explicit_same_sitting_rels:
+        r_kind = str(rel.get("kind") or "").strip().casefold()
+        r_bid = rel["_batch_id"]
+        from_ref = str(rel.get("from_id") or "").strip()
+        to_ref = str(rel.get("to_id") or "").strip()
+        src_obj = _resolve_primary_target(f"{r_bid}::{from_ref}") or _resolve_primary_target(from_ref)
+        if src_obj is None:
+            continue
+        skey = src_obj["_qkey"]
+        tgt_obj = _resolve_primary_target(to_ref, exclude_qkey=skey) or _resolve_primary_target(f"{r_bid}::{to_ref}", exclude_qkey=skey)
+        if tgt_obj is None:
+            continue
+        tkey = _follow_alias(tgt_obj["_qkey"])
+        if tkey == skey:
+            continue
+        tgt_canon = next((c for c in canonical_assessment_records if c["_qkey"] == tkey), tgt_obj)
+        conflict = _metadata_conflicts(src_obj, tgt_canon)
+        src_files = [str(s).strip() for s in (src_obj.get("statement_sources") or ()) if str(s).strip()]
+        src_label = src_files[0] if src_files else skey
+        if conflict is not None:
+            ambiguous_matches.append({
+                "kind": f"conflicting_{r_kind}",
+                "source": src_label,
+                "assessment_ref": skey,
+                "target": tkey,
+                "counted_as_extra_sitting": False,
+                "status": "needs_review",
+                "reason": conflict,
+            })
+            continue
+        raw_assessment_aliases[skey] = tkey
+        canonical_assessment_records = [c for c in canonical_assessment_records if c["_qkey"] != skey]
+        for s in src_files:
+            extra_stmt_sources.setdefault(tkey, set()).add(_canon_loc(s))
+        for s in (src_obj.get("correction_sources") or ()):
+            s_str = str(s).strip()
+            if s_str:
+                extra_corr_sources.setdefault(tkey, set()).add(_canon_loc(s_str))
+        pairings.append({
+            "kind": r_kind,
+            "source": src_label,
+            "alias": skey,
+            "canonical": tkey,
+            "target": tkey,
+            "confidence": str(rel.get("confidence") or "high"),
+            "rationale": str(rel.get("evidence") or f"explicit {r_kind} relationship"),
+        })
+
     for frag_kind, frag in fragment_assessments:
         fkey = frag["_qkey"]
         frag_srcs = [str(s).strip() for s in ((frag.get("statement_sources") or []) + (frag.get("correction_sources") or [])) if str(s).strip()]
@@ -1955,6 +2131,7 @@ def reconcile_stage2(
             "duration_minutes": a.get("duration_minutes", a.get("duration")),
             "instructor": a.get("instructor"),
             "course_edition": a.get("course_edition"),
+            "syllabus_period": a.get("syllabus_period"),
             "total_marks": a.get("total_marks"),
             "statement_sources": stmt_srcs,
             "correction_sources": corr_srcs,
@@ -1976,6 +2153,7 @@ def reconcile_stage2(
     ex_by_qkey = {ex["_qkey"]: ex for ex in all_exercises}
     raw_question_aliases: dict[str, str] = {}
     seen_sq_per_assessment: dict[tuple[str, tuple[str, str, str], str], str] = {}
+    seen_sq_by_subpart: dict[tuple[str, str], list[tuple[str, str, str, str, set[str]]]] = {}
     canonical_sq_records: list[dict[str, Any]] = []
     sq_qkey_to_cid: dict[str, str] = {}
     all_sq_qkeys = {sq["_qkey"] for sq in all_subquestions}
@@ -1987,12 +2165,26 @@ def reconcile_stage2(
         canon_aid = akey_to_cid.get(akey, "")
         fp = _prompt_fingerprint(sq)
         subp = str(sq.get("subpart") or "").strip().casefold()
+        raw_src = _extract_locator_str(sq.get("source_locator", sq.get("source")))
+        tech_norm = _norm_method(str(sq.get("technique") or ""))
+        modality = canonical_action_modality(str(sq.get("action") or ""))
+        toks = _tokenize_text(str(sq.get("prompt") or ""))
         dedup_key = (canon_aid, fp, subp)
+        dup_target: str | None = None
         if canon_aid and fp[0] and dedup_key in seen_sq_per_assessment:
-            raw_question_aliases[qkey] = seen_sq_per_assessment[dedup_key]
+            dup_target = seen_sq_per_assessment[dedup_key]
+        elif canon_aid and subp and toks and tech_norm:
+            for prev_qkey, prev_src, prev_tech, prev_mod, prev_toks in seen_sq_by_subpart.get((canon_aid, subp), ()):
+                if prev_src != raw_src and prev_tech == tech_norm and prev_mod == modality and _jaccard(toks, prev_toks) >= 0.70:
+                    dup_target = prev_qkey
+                    break
+        if dup_target is not None:
+            raw_question_aliases[qkey] = dup_target
         else:
             if canon_aid and fp[0]:
                 seen_sq_per_assessment[dedup_key] = qkey
+            if canon_aid and subp and toks and tech_norm:
+                seen_sq_by_subpart.setdefault((canon_aid, subp), []).append((qkey, raw_src, tech_norm, modality, toks))
             canonical_sq_records.append(sq)
 
     sq_aliases_qkey = flatten_alias_map(raw_question_aliases, valid_canonical_ids=all_sq_qkeys)
@@ -2060,7 +2252,7 @@ def reconcile_stage2(
             "provisional_scope": sq.get("provisional_scope", "unresolved"),
             "final_scope": "unresolved",
             "scope_reason": sq.get("scope_reason", "awaiting final course_map"),
-            "topic_ids": [],
+            "topic_ids": copy.deepcopy(sq["topic_ids"]) if isinstance(sq.get("topic_ids"), list) else [],
             "family_id": None,
             "variant_id": None,
             "prerequisites": [],
@@ -2099,14 +2291,14 @@ def reconcile_stage2(
     # Recompute recurrence_by_sitting using final family_ids (counted once per distinct sitting)
     recurrence_by_sitting: dict[str, list[str]] = {}
     for q in question_bank:
-        if q.get("final_scope") == "excluded":
+        if q.get("final_scope") == "excluded" and not q.get("excluded_by_guidance"):
             continue
         sit = q.get("sitting_id")
         if not sit:
             continue
         act = str(q.get("action") or "").strip().casefold()
         tech = str(q.get("technique") or "").strip().casefold()
-        fam_key = str(q.get("family_id") or "") or (f"{act}:{tech}" if act and tech else tech or q["canonical_id"])
+        fam_key = str(q.get("family_id") or q.get("historical_family_id") or "") or (f"{act}:{tech}" if act and tech else tech or q["canonical_id"])
         sits = recurrence_by_sitting.setdefault(fam_key, [])
         if sit not in sits:
             sits.append(sit)
@@ -2237,7 +2429,7 @@ def _reclassify_against_course_map(
             q["topic_ids"] = [tid]
             q["prerequisites"] = sorted({str(p) for p in (owner_topic.get("prerequisites") or ())})
             q["td_tp_links"] = links
-            q["family_id"] = q.get("family_id") or f"FAM-{_slug_id(action_raw)}-{_slug_id(tech_raw)}"
+            q["family_id"] = q.get("family_id") or f"FAM-{canonical_action_modality(action_raw)}-{_slug_id(tech_raw)}"
             q["variant_id"] = q.get("variant_id") or _derive_variant_id(q)
             q["mark_reassignment"] = "none"
             exclusions_log.append({
@@ -2251,10 +2443,27 @@ def _reclassify_against_course_map(
             continue
 
         # 2. Check explicit exclusions and excluded topics (overrides worker provisional in_scope)
-        excl_reason = _match_exclusion(q_tokens, tech_norm, excluded_topics, explicit_exclusions)
-        if excl_reason is not None:
+        assigned = {
+            tid.strip() for tid in q["topic_ids"] if _is_nonempty_str(tid) and tid.strip() in topics_by_id
+        }
+        excl_detail = _match_exclusion_detail(q_tokens, tech_norm, excluded_topics, explicit_exclusions, assigned)
+        if excl_detail is not None:
+            excl_reason = excl_detail["reason"]
+            excl_source = excl_detail["exclusion_source"]
+            excl_by_guidance = bool(excl_detail["excluded_by_guidance"])
+            hist_tids = [excl_detail["topic_id"]] if excl_detail["topic_id"] else []
+            hist_fid = q.get("family_id") or (
+                f"FAM-{canonical_action_modality(action_raw)}-{_slug_id(tech_raw)}"
+                if (action_raw or tech_raw)
+                else None
+            )
             q["final_scope"] = "excluded"
             q["excluded_by_course_map"] = True
+            q["exclusion_source"] = excl_source
+            q["excluded_by_guidance"] = excl_by_guidance
+            q["historical_topic_ids"] = hist_tids
+            q["historical_family_id"] = hist_fid
+            q["historical_variant_id"] = q.get("variant_id") or _derive_variant_id(q)
             q["scope_reason"] = f"excluded by finalized course map: {excl_reason}"
             q["topic_ids"] = []
             q["prerequisites"] = []
@@ -2264,17 +2473,22 @@ def _reclassify_against_course_map(
                 "canonical_id": q["canonical_id"],
                 "disposition": "excluded",
                 "reason": q["scope_reason"],
+                "exclusion_source": excl_source,
+                "excluded_by_guidance": excl_by_guidance,
+                "historical_topic_ids": hist_tids,
+                "historical_family_id": hist_fid,
                 "printed_marks": q.get("printed_marks"),
                 "mark_reassignment": "none",
             })
             continue
 
-        # 3. Match against in-scope topics (required_methods first, then title tokens)
-        matched_topics: list[dict[str, Any]] = []
-        for t in in_scope_topics:
-            req_methods = {_norm_method(str(m)) for m in (t.get("required_methods") or ()) if _is_nonempty_str(m)}
-            if tech_norm and tech_norm in req_methods:
-                matched_topics.append(t)
+        # 3. Prefer known question assignments over shared methods or title words.
+        matched_topics = [t for t in in_scope_topics if t.get("topic_id") in assigned]
+        if not matched_topics:
+            for t in in_scope_topics:
+                req_methods = {_norm_method(str(m)) for m in (t.get("required_methods") or ()) if _is_nonempty_str(m)}
+                if tech_norm and tech_norm in req_methods:
+                    matched_topics.append(t)
         if not matched_topics:
             for t in in_scope_topics:
                 title_toks = _tokenize_text(str(t.get("title") or ""))
@@ -2298,7 +2512,7 @@ def _reclassify_against_course_map(
             q["topic_ids"] = tids
             q["prerequisites"] = prereqs
             q["td_tp_links"] = links
-            q["family_id"] = q.get("family_id") or f"FAM-{_slug_id(action_raw)}-{_slug_id(tech_raw)}"
+            q["family_id"] = q.get("family_id") or f"FAM-{canonical_action_modality(action_raw)}-{_slug_id(tech_raw)}"
             q["variant_id"] = q.get("variant_id") or _derive_variant_id(q)
             if not links:
                 q["td_tp_unmatched_reason"] = "no matching TD/TP link in course map"
@@ -2312,29 +2526,64 @@ def _reclassify_against_course_map(
             q["unmatched_reason"] = "requires parent classification or explicit exclusion"
 
 
+def _is_guidance_rule(rule: dict[str, Any]) -> bool:
+    if rule.get("excluded_by_guidance") is True:
+        return True
+    src = str(rule.get("exclusion_source") or "").strip().casefold()
+    return src == "exam_guidance"
+
+
+def _match_exclusion_detail(
+    q_tokens: set[str],
+    tech_norm: str,
+    excluded_topics: list[dict[str, Any]],
+    explicit_exclusions: list[dict[str, Any]],
+    assigned: set[str] | None = None,
+) -> dict[str, Any] | None:
+    for t in excluded_topics:
+        req = {_norm_method(str(m)) for m in (t.get("required_methods") or ()) if _is_nonempty_str(m)}
+        title_toks = _tokenize_text(str(t.get("title") or ""))
+        if assigned:
+            matches = t.get("topic_id") in assigned
+        else:
+            matches = (tech_norm and tech_norm in req) or (title_toks and title_toks.issubset(q_tokens))
+        if matches:
+            by_guidance = _is_guidance_rule(t)
+            return {
+                "reason": str(t.get("exclusion_reason") or f"excluded topic {t.get('topic_id')}"),
+                "topic_id": str(t.get("topic_id") or "").strip() or None,
+                "exclusion_source": "exam_guidance" if by_guidance else "course_map",
+                "excluded_by_guidance": by_guidance,
+            }
+    for ex in explicit_exclusions:
+        reason = str(ex.get("reason") or f"excluded target {ex.get('target')}")
+        target_toks = _tokenize_text(str(ex.get("target") or ""))
+        matched = bool(target_toks and target_toks.issubset(q_tokens))
+        if not matched:
+            for kw in (ex.get("keywords") or ()):
+                kw_toks = _tokenize_text(str(kw))
+                if kw_toks and kw_toks.issubset(q_tokens):
+                    matched = True
+                    break
+        if matched:
+            by_guidance = _is_guidance_rule(ex)
+            return {
+                "reason": reason,
+                "topic_id": str(ex.get("topic_id") or "").strip() or None,
+                "exclusion_source": "exam_guidance" if by_guidance else "course_map",
+                "excluded_by_guidance": by_guidance,
+            }
+    return None
+
+
 def _match_exclusion(
     q_tokens: set[str],
     tech_norm: str,
     excluded_topics: list[dict[str, Any]],
     explicit_exclusions: list[dict[str, Any]],
 ) -> str | None:
-    for t in excluded_topics:
-        req = {_norm_method(str(m)) for m in (t.get("required_methods") or ()) if _is_nonempty_str(m)}
-        if tech_norm and tech_norm in req:
-            return str(t.get("exclusion_reason") or f"excluded topic {t.get('topic_id')}")
-        title_toks = _tokenize_text(str(t.get("title") or ""))
-        if title_toks and title_toks.issubset(q_tokens):
-            return str(t.get("exclusion_reason") or f"excluded topic {t.get('topic_id')}")
-    for ex in explicit_exclusions:
-        reason = str(ex.get("reason") or f"excluded target {ex.get('target')}")
-        target_toks = _tokenize_text(str(ex.get("target") or ""))
-        if target_toks and target_toks.issubset(q_tokens):
-            return reason
-        for kw in (ex.get("keywords") or ()):
-            kw_toks = _tokenize_text(str(kw))
-            if kw_toks and kw_toks.issubset(q_tokens):
-                return reason
-    return None
+    detail = _match_exclusion_detail(q_tokens, tech_norm, excluded_topics, explicit_exclusions)
+    return detail["reason"] if detail is not None else None
 
 
 def _matching_td_tp_links(

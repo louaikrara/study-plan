@@ -47,6 +47,8 @@ _MIN_IDLE_SECONDS = 60
 _MIN_HARD_GAP_SECONDS = 60
 _DEFAULT_STARTUP_SECONDS = 30.0
 _VALID_CLOSE_OUTCOMES = frozenset({"done", "stop", "cancelled", "timed_out"})
+_EXAM_WORKER_ROLES = frozenset({"exam_reader", "difficult_scan"})
+_RETIRED_WORKER_ROLES = frozenset({"solution_specialist"})
 
 
 def configure_stdio() -> None:
@@ -305,6 +307,8 @@ def arm_timer(
     speed: str = "standard",
     effort: str = "default",
     content_class: str | None = None,
+    role: str | None = None,
+    has_exams: bool | None = None,
     now: float | None = None,
     run_ceiling_epoch: float | None = None,
     owner_role: str = "parent",
@@ -312,6 +316,13 @@ def arm_timer(
     """Arm a new immutable-hard-deadline attempt timer."""
     _require_parent_writer(owner_role)
     _validate_attempt_id(attempt)
+    norm_role: str | None = None
+    if role is not None and str(role).strip():
+        norm_role = str(role).strip().casefold().replace("-", "_").replace(" ", "_")
+        if norm_role in _RETIRED_WORKER_ROLES:
+            raise ValueError(f"Retired worker role {norm_role!r} cannot arm timers")
+        if has_exams is False and norm_role in _EXAM_WORKER_ROLES:
+            raise ValueError(f"Cannot arm timer for exam worker role {norm_role!r} when past papers are absent")
     if not model or not str(model).strip():
         raise ValueError("model is required")
     if isinstance(units, bool) or not isinstance(units, (int, float)) or not (0 < float(units) < 1e6):
@@ -362,6 +373,8 @@ def arm_timer(
         "compatible_samples": est["compatible_samples"],
         "human_wait_seconds": 0.0,
     }
+    if norm_role is not None:
+        record["role"] = norm_role
     if run_ceiling_epoch is not None:
         record["run_ceiling_epoch"] = float(run_ceiling_epoch)
     subject_state.atomic_write_json(path, record)
@@ -510,6 +523,8 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--speed", choices=["fast", "standard", "slow"], default="standard")
     p.add_argument("--effort", choices=["low", "medium", "high", "deep", "default"], default="default")
     p.add_argument("--content-class", default=None, help="text, ordinary_scan, dense_handwritten, etc.")
+    p.add_argument("--role", default=None, help="worker role (course_reader, td_tp_reader, exam_reader, difficult_scan)")
+    p.add_argument("--no-exams", action="store_true", help="Disallow arming timers for exam worker roles")
     p.add_argument("--units", type=float)
     p.add_argument("--largest", type=float)
     p.add_argument("--completed", type=int, help="cumulative distinct checkpoints")
@@ -536,6 +551,8 @@ def main(argv: list[str] | None = None) -> None:
                 speed=a.speed,
                 effort=a.effort,
                 content_class=a.content_class,
+                role=a.role,
+                has_exams=False if a.no_exams else None,
                 now=now,
                 run_ceiling_epoch=a.run_ceiling,
                 owner_role=a.owner_role,

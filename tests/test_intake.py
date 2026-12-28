@@ -191,220 +191,381 @@ def make_exam_inventory(*, needs_visual: bool = True) -> dict:
 
 
 class TestIntakeForm(unittest.TestCase):
-    def test_quick_and_expand_advanced_preserve_numbers_and_suppress_dup_net_gross(self) -> None:
-        # A01 & A09 structure
+    def test_single_form_infers_module_lists_names_efforts_and_suggests_roles(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            profile = {"subject": "Linear Algebra"}
+            root = Path(tmp) / "POO"
+            root.mkdir()
+            inv = make_exam_inventory(needs_visual=True)
             caps = make_base_capabilities()
-            inv = make_course_only_inventory()
 
-            quick = intake.build_intake_form(
-                "quick", profile, inv, caps, root=root, persist=True
+            form = intake.build_intake_form(
+                profile={},
+                inventory=inv,
+                capabilities=caps,
+                root=root,
+                persist=True,
             )
-            self.assertEqual(
-                [q["key"] for q in quick["questions"]],
-                [
-                    "model_setup",
-                    "availability_windows",
-                    "scope_topics",
-                    "current_level",
-                    "strategy",
-                    "execution",
-                    "diagnostic",
-                ],
+            self.assertEqual(form["inferred_module_name"], "POO")
+            self.assertEqual(form["module_name_source"], "folder")
+            self.assertNotIn("mode", form)
+            self.assertNotIn("presets", form)
+            self.assertNotIn("model_setup", form["key_to_number"])
+
+            # Sequential numbering with zero duplicates
+            keys = [q["key"] for q in form["questions"]]
+            numbers = [q["number"] for q in form["questions"]]
+            self.assertEqual(numbers, list(range(1, len(numbers) + 1)))
+            self.assertEqual(len(keys), len(set(keys)))
+
+            # All 6 applicable roles explained with independent supported suggestions (no codes)
+            expected_roles = (
+                "course_reader",
+                "td_tp_reader",
+                "exam_reader",
+                "difficult_scan",
+                "reviewer",
+                "final_checker",
             )
-            self.assertEqual([q["number"] for q in quick["questions"]], [1, 2, 3, 4, 5, 6, 7])
-            self.assertTrue(quick["questions"][1].get("covers_net_gross"))
-            self.assertEqual(quick["questions"][3]["default"], "unknown")
+            self.assertEqual(tuple(form["applicable_roles"]), expected_roles)
+            for role in expected_roles:
+                self.assertIn(f"role_{role}", keys)
+                sugg = form["suggested_roles"][role]
+                self.assertIsNotNone(sugg)
+                self.assertNotIn("code", sugg)
+                self.assertIn(sugg["display_name"], {"Alpha Lite", "Alpha Core", "Alpha Deep", "Beta Review"})
+            # difficult_scan must receive a vision-capable model
+            scan_sugg = form["suggested_roles"]["difficult_scan"]
+            self.assertNotEqual(scan_sugg["model_id"], "alpha-lite")
 
-            # Read-only main agent & fresh planner rows
-            roles = {r["role"]: r for r in quick["read_only_roles"]}
-            self.assertTrue(roles["main_agent"]["read_only"])
-            self.assertTrue(roles["fresh_planner"]["read_only"])
-            self.assertEqual(roles["fresh_planner"]["status_label"], "inherited")
-            self.assertEqual(roles["fresh_planner"]["model_id"], "alpha-core")
+            # No model codes in catalog
+            for entry in form["model_catalog"]:
+                self.assertNotIn("code", entry)
 
-            # Compact model codes M1.. and rendered view
-            self.assertTrue(all(m["code"].startswith("M") for m in quick["model_catalog"]))
-            rendered = intake.render_intake_form(quick)
+            # Retired questions and roles must never appear
+            retired = {
+                "model_setup",
+                "role_solution_specialist",
+                "availability_windows",
+                "availability_net_gross",
+                "exam_date",
+                "exam_duration",
+                "runtime_limit",
+                "diagnostic",
+                "solution_depth",
+                "answer_visibility",
+                "pattern_report",
+                "phone_layout",
+                "render_retention",
+                "target_mark",
+                "exam_difficulty",
+                "current_level",
+                "topic_mastery",
+                "seen_exposure",
+                "materials_allowed",
+            }
+            self.assertEqual(set(keys) & retired, set())
+
+            # Required guidance/preference keys exist
+            for req_key in (
+                "module_name",
+                "strategy",
+                "execution",
+                "output_language",
+                "professor_messages",
+                "scope_topics",
+                "exclusions",
+                "exam_format",
+                "spending_limit",
+            ):
+                self.assertIn(req_key, keys)
+
+            # Read-only main agent & fresh planner rows shown separately
+            ro = {r["role"]: r for r in form["read_only_roles"]}
+            self.assertTrue(ro["main_agent"]["read_only"])
+            self.assertTrue(ro["fresh_planner"]["read_only"])
+            self.assertEqual(ro["fresh_planner"]["status_label"], "inherited")
+            self.assertEqual(ro["fresh_planner"]["display_name"], "Alpha Core")
+
+            rendered = intake.render_intake_form(form)
             self.assertIn("Main agent", rendered)
             self.assertIn("Fresh planner", rendered)
-            self.assertIn("Economy", rendered)
-            self.assertIn("Balanced", rendered)
-            self.assertIn("Maximum quality", rendered)
-            self.assertIn("Manual", rendered)
-            self.assertIn("1.", rendered)
-            self.assertIn("7.", rendered)
-            self.assertIn("E Unknown (default)", rendered)
+            self.assertIn("| Model | Supported efforts |", rendered)
+            self.assertIn("| Alpha Lite | low, medium |", rendered)
+            self.assertIn("| Beta Review | medium, high |", rendered)
+            self.assertNotIn("M1", rendered)
+            self.assertNotIn("Economy", rendered)
+            self.assertNotIn("Balanced", rendered)
+            self.assertNotIn("Maximum quality", rendered)
+            self.assertNotIn("Quick", rendered)
+            self.assertNotIn("Advanced", rendered)
+            self.assertNotIn("solution specialist", rendered.lower())
+            self.assertIn("80/20", rendered)
+            self.assertIn("Excellence", rendered)
+            self.assertIn("Arabic", rendered)
+            self.assertIn("English", rendered)
+            self.assertIn("French", rendered)
+            self.assertIn("Custom", rendered)
 
             # Persisted intake map
             saved = intake.load_intake_map(root)
             self.assertIsNotNone(saved)
-            self.assertEqual(saved["key_to_number"]["current_level"], 4)
+            self.assertEqual(saved["inferred_module_name"], "POO")
+            self.assertEqual(saved["key_to_number"]["strategy"], form["key_to_number"]["strategy"])
 
-            # Expand Quick -> Advanced without ambiguity: no duplicate keys, no duplicate net/gross
-            expanded = intake.build_intake_form(
-                "advanced",
-                profile,
-                inv,
-                caps,
-                prior_form=saved,
-                root=root,
-                persist=True,
-                ambiguous_net_gross=False,
-            )
-            numbers = [q["number"] for q in expanded["questions"]]
-            keys = [q["key"] for q in expanded["questions"]]
-            self.assertEqual(numbers, list(range(1, len(numbers) + 1)))
-            self.assertEqual(len(keys), len(set(keys)))
-            self.assertEqual(keys[:7], [q["key"] for q in quick["questions"]])
-            self.assertNotIn("availability_net_gross", keys)
-            self.assertIn("solution_depth", keys)
-            self.assertIn("answer_visibility", keys)
-            self.assertIn("pattern_report", keys)
-            self.assertIn("phone_layout", keys)
+    def test_conditional_roles_conflicts_unavailable_models_and_resume(self) -> None:
+        caps = make_base_capabilities()
+        caps["providers"].append({
+            "provider": "alpha",
+            "model_id": "alpha-retired",
+            "display_name": "Alpha Retired",
+            "supported_efforts": ["low"],
+            "vision": False,
+            "cost_tier": "low",
+            "available": False,
+        })
 
-            # Expand with ambiguous net/gross appends exactly 1 follow-up without renumbering
-            followup = intake.build_intake_form(
-                "advanced",
-                profile,
-                inv,
+        # Course + TD/TP without exams omits exam_reader, difficult_scan, instructor_continuity
+        course_only = make_course_only_inventory()
+        form_no_exam = intake.build_intake_form({}, course_only, caps)
+        self.assertEqual(
+            form_no_exam["applicable_roles"],
+            ["course_reader", "td_tp_reader", "reviewer", "final_checker"],
+        )
+        ne_keys = {q["key"] for q in form_no_exam["questions"]}
+        self.assertNotIn("role_exam_reader", ne_keys)
+        self.assertNotIn("role_difficult_scan", ne_keys)
+        self.assertNotIn("instructor_continuity", ne_keys)
+        # Unavailable model omitted from available-models table
+        rendered_ne = intake.render_intake_form(form_no_exam)
+        self.assertNotIn("Alpha Retired", rendered_ne)
+
+        # Course + text-only exam (no TD/TP) omits td_tp_reader and difficult_scan
+        text_exam_only = {
+            "files": {
+                "course_ch1.pdf": {
+                    "source_id": "S001", "locator": "course_ch1.pdf", "file_type": "pdf", "role": "course",
+                },
+                "exam_2025.pdf": {
+                    "source_id": "S002", "locator": "exam_2025.pdf", "file_type": "pdf", "role": "exam",
+                    "needs_visual_escalation": False,
+                },
+            }
+        }
+        form_text_exam = intake.build_intake_form({}, text_exam_only, caps)
+        self.assertEqual(
+            form_text_exam["applicable_roles"],
+            ["course_reader", "exam_reader", "reviewer", "final_checker"],
+        )
+        self.assertNotIn("role_td_tp_reader", form_text_exam["key_to_number"])
+        self.assertNotIn("role_difficult_scan", form_text_exam["key_to_number"])
+
+        # Name conflict + destination conflict + ambiguous source appear in the same numbered form
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "POO"
+            root.mkdir()
+            (root / "STUDY_PLAN.md").write_text("# Other\n", encoding="utf-8", newline="\n")
+            conflicts = subject_state.detect_destination_conflict(root, expected_subject_name="POO")
+            ambig_inv = make_course_only_inventory()
+            ambig_inv["files"]["scan_001.jpg"] = {
+                "source_id": "S010",
+                "locator": "scan_001.jpg",
+                "file_type": "image",
+                "role": "ambiguous",
+                "role_ambiguous": True,
+            }
+            conflict_form = intake.build_intake_form(
+                {"subject": "POO"},
+                ambig_inv,
                 caps,
-                prior_form=saved,
+                conflicts=conflicts,
                 root=root,
-                persist=True,
-                ambiguous_net_gross=True,
+                saved_state={"subject_name": "Physics"},
             )
-            fkeys = [q["key"] for q in followup["questions"]]
-            self.assertEqual(fkeys[:7], [q["key"] for q in quick["questions"]])
-            self.assertEqual(fkeys[-1], "availability_net_gross")
-            self.assertEqual(fkeys.count("availability_net_gross"), 1)
-            self.assertEqual(
-                [q["number"] for q in followup["questions"]],
-                list(range(1, len(fkeys) + 1)),
-            )
+            ckeys = [q["key"] for q in conflict_form["questions"]]
+            self.assertIn("destination_conflict", ckeys)
+            self.assertIn("module_name", ckeys)
+            self.assertIn("source_role:S010", ckeys)
+            mod_q = next(q for q in conflict_form["questions"] if q["key"] == "module_name")
+            self.assertTrue(mod_q["required"])
+            self.assertIsNone(mod_q["default"])
+            self.assertEqual([o["value"] for o in mod_q["options"]], ["POO", "Physics"])
+
+            # Unrelated file untouched
+            self.assertEqual((root / "STUDY_PLAN.md").read_text(encoding="utf-8"), "# Other\n")
+
+        # Resume suppresses settled choices and asks ONLY unresolved blockers
+        settled_profile = {
+            "module_name": "POO",
+            "strategy": "A",
+            "execution": "autonomous",
+            "output_language": "arabic",
+            "professor_messages": "Focus on polymorphism",
+            "scope_topics": "Chapters 1-5",
+            "exclusions": "Threads",
+            "exam_format": "written",
+            "max_workers": 4,
+            "retry_limit": 2,
+            "final_check_policy": "automatic",
+            "fallbacks": {},
+            "spending_limit": "existing_only",
+            "grants": {"beta": "granted"},
+            "role_selections": {
+                "course_reader": {"provider": "alpha", "model_id": "alpha-lite", "effort": "low"},
+                "td_tp_reader": {"provider": "alpha", "model_id": "alpha-lite", "effort": "low"},
+                "reviewer": {"provider": "beta", "model_id": "beta-review", "effort": "medium"},
+                "final_checker": {"provider": "alpha", "model_id": "alpha-deep", "effort": "medium"},
+            },
+        }
+        resumed_clean = intake.build_intake_form(settled_profile, course_only, caps)
+        self.assertEqual(resumed_clean["questions"], [])
+        self.assertFalse(resumed_clean["follow_up_required"])
+        self.assertIn("strategy", {s["key"] for s in resumed_clean["suppressed_keys"]})
+        self.assertIn("role_course_reader", {s["key"] for s in resumed_clean["suppressed_keys"]})
+
+        # Adding a past exam on resume asks ONLY exam_reader (plus instructor_continuity)
+        resumed_exam = intake.build_intake_form(
+            settled_profile, make_exam_inventory(needs_visual=False), caps
+        )
+        rkeys = [q["key"] for q in resumed_exam["questions"]]
+        self.assertEqual(rkeys, ["role_exam_reader", "instructor_continuity"])
+        self.assertTrue(resumed_exam["follow_up_required"])
 
 
 class TestIntakeParsing(unittest.TestCase):
-    def test_quick_expand_rest_defaults_resolves_q4_and_keeps_required_unresolved(self) -> None:
-        # Scenario A09
+    def test_one_message_accept_suggestions_overrides_language_and_guidance(self) -> None:
+        caps = make_base_capabilities()
+        inv = make_exam_inventory(needs_visual=True)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "POO"
+            root.mkdir()
+            form = intake.build_intake_form({}, inv, caps, root=root)
+
+            reply = (
+                "accept suggestions, "
+                "reviewer Beta Review high, "
+                "td/tp reader Alpha Core medium, "
+                "strategy 80/20, "
+                "execution autonomous, "
+                "language custom: Arabic prose with French technical terms and English code, "
+                "professor messages: Exam focuses on polymorphism and tracing output, "
+                "scope: Chapters 1-5, "
+                "exclusions: Multithreading, "
+                "format: written, "
+                "continuity: 2023-2025 same instructor"
+            )
+            parsed = intake.parse_intake_reply(form, reply, {}, caps)
+            ans = parsed["answers"]
+            roles = parsed["role_selections"]
+
+            self.assertEqual(ans["module_name"], "POO")
+            self.assertEqual(ans["strategy"], "A")
+            self.assertEqual(ans["execution"], "autonomous")
+            self.assertEqual(ans["output_language"], "custom")
+            self.assertEqual(
+                ans["language_mix_instructions"],
+                "Arabic prose with French technical terms and English code",
+            )
+            self.assertEqual(ans["professor_messages"], "Exam focuses on polymorphism and tracing output")
+            self.assertEqual(ans["scope_topics"], "Chapters 1-5")
+            self.assertEqual(ans["exclusions"], "Multithreading")
+            self.assertEqual(ans["exam_format"], "written")
+            self.assertEqual(ans["instructor_continuity"], "2023-2025 same instructor")
+            self.assertEqual(ans["spending_limit"], "existing_only")
+            self.assertEqual(ans["final_check_policy"], "automatic")
+
+            # Overridden roles use exact requested model + effort; other roles keep suggestions
+            self.assertEqual(roles["reviewer"]["provider"], "beta")
+            self.assertEqual(roles["reviewer"]["model_id"], "beta-review")
+            self.assertEqual(roles["reviewer"]["effort"], "high")
+            self.assertEqual(roles["td_tp_reader"]["model_id"], "alpha-core")
+            self.assertEqual(roles["td_tp_reader"]["effort"], "medium")
+            self.assertEqual(roles["course_reader"]["model_id"], form["suggested_roles"]["course_reader"]["model_id"])
+            self.assertEqual(roles["exam_reader"]["model_id"], form["suggested_roles"]["exam_reader"]["model_id"])
+            self.assertEqual(roles["difficult_scan"]["model_id"], form["suggested_roles"]["difficult_scan"]["model_id"])
+            self.assertEqual(roles["final_checker"]["model_id"], form["suggested_roles"]["final_checker"]["model_id"])
+            self.assertEqual(parsed["grants"].get("beta"), "default_denied")
+            self.assertEqual(parsed["unresolved_required"], [])
+            self.assertEqual(parsed["conflicts"], [])
+
+            # Single-language shortcuts work cleanly
+            for lang_reply, expected in (
+                ("language Arabic", "arabic"),
+                ("language English", "english"),
+                ("language French", "french"),
+            ):
+                lp = intake.parse_intake_reply(
+                    form,
+                    f"accept suggestions, strategy Excellence, execution interactive, {lang_reply}",
+                    {},
+                    caps,
+                )
+                self.assertEqual(lp["answers"]["output_language"], expected)
+                self.assertEqual(lp["answers"]["strategy"], "B")
+                self.assertEqual(lp["answers"]["execution"], "interactive")
+
+    def test_partial_reply_custom_mix_without_instructions_conflicts_and_resume(self) -> None:
         caps = make_base_capabilities()
         inv = make_course_only_inventory()
-        profile = {"subject": "Linear Algebra"}
-        quick = intake.build_intake_form("quick", profile, inv, caps)
-        expanded = intake.build_intake_form("advanced", profile, inv, caps, prior_form=quick)
+        profile = {"module_name": "Algorithms"}
+        form = intake.build_intake_form(profile, inv, caps)
 
-        reply = "1 B, 2 Saturday 9–11 and 14–16 net, 3 none, 5 B, 6 A, 7 A, rest defaults"
-        parsed = intake.parse_intake_reply(expanded, reply, profile, caps)
-        ans = parsed["answers"]
-        self.assertEqual(ans["model_setup"], "balanced")
-        self.assertEqual(ans["current_level"], "unknown")
-        self.assertEqual(ans["availability_net_gross"], "net")
-        self.assertFalse(parsed["net_gross_ambiguous"])
-        self.assertEqual(ans["strategy"], "B")
-        self.assertEqual(ans["execution"], "autonomous")
-        self.assertEqual(ans["diagnostic"], "none")
-        self.assertEqual(ans["fallbacks"], {})
-        self.assertEqual(ans["answer_visibility"], "hints")
-        self.assertFalse(ans["pattern_report"])
-        self.assertEqual(ans["phone_layout"], "detailed")
-        self.assertEqual(ans["render_retention"], "remove")
-        self.assertEqual(ans["spending_limit"], "existing_only")
-        self.assertEqual(parsed["grants"].get("beta"), "default_denied")
-        self.assertEqual(parsed["unresolved_required"], [])
-        self.assertEqual(parsed["conflicts"], [])
+        # Missing required decisions + bare "custom" without mix instructions stay unresolved
+        partial = intake.parse_intake_reply(form, "accept suggestions, language custom", profile, caps)
+        unresolved = {item["key"] for item in partial["unresolved_required"]}
+        self.assertEqual(unresolved, {"strategy", "execution", "language_mix_instructions"})
+        self.assertEqual(set(partial["follow_ups_needed"]), {"strategy", "execution", "language_mix_instructions"})
 
-        # Missing required decisions stay unresolved even with "rest defaults"
-        partial = intake.parse_intake_reply(quick, "1 B, 2 Saturday 9–11, rest defaults", profile, caps)
-        missing_keys = {item["key"] for item in partial["unresolved_required"]}
-        self.assertEqual(missing_keys, {"strategy", "execution"})
-        self.assertTrue(partial["net_gross_ambiguous"])
-        self.assertIn("availability_net_gross", partial["follow_ups_needed"])
+        # Conflicting values are surfaced instead of silently overwritten
+        snum = form["key_to_number"]["strategy"]
+        conflict = intake.parse_intake_reply(form, f"{snum} A, {snum} B", profile, caps)
+        self.assertEqual(len(conflict["conflicts"]), 1)
+        self.assertEqual(conflict["conflicts"][0]["key"], "strategy")
 
-    def test_balanced_single_role_override_conflicts_and_resume_reuse(self) -> None:
-        # Scenarios A03 & A07
-        caps = make_base_capabilities()
-        inv = make_course_only_inventory()
-        profile = {"subject": "Linear Algebra"}
-        form = intake.build_intake_form("advanced", profile, inv, caps)
-
-        parsed = intake.parse_intake_reply(
+        # Model codes like M4 are NOT resolved as catalog entries
+        code_reply = intake.parse_intake_reply(
             form,
-            "1 B, reviewer M4 medium, windows Saturday 9-11 net, strategy A, execution A, rest defaults",
+            "accept suggestions, reviewer M4 medium, strategy A, execution A, language English",
             profile,
             caps,
         )
-        roles = parsed["role_selections"]
-        self.assertEqual(roles["reviewer"]["provider"], "beta")
-        self.assertEqual(roles["reviewer"]["model_id"], "beta-review")
-        self.assertEqual(roles["reviewer"]["effort"], "medium")
-        balanced_solver = form["presets"]["balanced"]["roles"]["solution_specialist"]
-        self.assertEqual(roles["solution_specialist"]["model_id"], balanced_solver["model_id"])
-        self.assertEqual(parsed["grants"].get("beta"), "default_denied")
+        self.assertEqual(code_reply["role_selections"]["reviewer"]["model_id"], "M4")
+        self.assertNotIn("provider", code_reply["role_selections"]["reviewer"])
 
-        # Real conflict surfaced instead of silently overwritten
-        conflict_parsed = intake.parse_intake_reply(form, "1 B, 1 C", profile, caps)
-        self.assertEqual(len(conflict_parsed["conflicts"]), 1)
-        self.assertEqual(conflict_parsed["conflicts"][0]["key"], "model_setup")
-
-        # Known profile + one changed deadline reuses settled values
+        # Resume reuses settled choices including role_selections
         settled = {
-            "subject": "Linear Algebra",
-            "model_setup": "balanced",
+            "module_name": "Algorithms",
             "strategy": "B",
             "execution": "autonomous",
-            "current_level": "intermediate",
-            "exam_date": "2026-06-10 09:00 UTC",
-            "availability_windows": "Sat 9-11 net",
-            "availability_net_gross": "net",
-            "answer_visibility": "hints_and_answers",
+            "output_language": "french",
+            "exclusions": "Graphs",
+            "role_selections": {
+                "course_reader": {"provider": "alpha", "model_id": "alpha-lite", "effort": "low"},
+                "td_tp_reader": {"provider": "alpha", "model_id": "alpha-lite", "effort": "low"},
+                "reviewer": {"provider": "alpha", "model_id": "alpha-deep", "effort": "high"},
+                "final_checker": {"provider": "alpha", "model_id": "alpha-deep", "effort": "medium"},
+            },
         }
-        resumed = intake.parse_intake_reply(form, "exam date 2026-06-20 09:00 UTC", settled, caps)
-        self.assertEqual(resumed["answers"]["exam_date"], "2026-06-20 09:00 UTC")
+        resumed = intake.parse_intake_reply(form, "exclusions: Dynamic programming", settled, caps)
+        self.assertEqual(resumed["answers"]["exclusions"], "Dynamic programming")
         self.assertEqual(resumed["answers"]["strategy"], "B")
-        self.assertEqual(resumed["answers"]["answer_visibility"], "hints_and_answers")
+        self.assertEqual(resumed["answers"]["output_language"], "french")
+        self.assertEqual(resumed["role_selections"]["reviewer"]["effort"], "high")
         self.assertIn("strategy", resumed["reused_keys"])
-        self.assertIn("exam_date", resumed["explicit_keys"])
+        self.assertIn("exclusions", resumed["explicit_keys"])
         self.assertEqual(resumed["conflicts"], [])
-
-        # "accept defaults except ..." syntax
-        excepted = intake.parse_intake_reply(
-            form,
-            "accept defaults except strategy B, execution B, windows Sat 9-12 net",
-            profile,
-            caps,
-        )
-        self.assertEqual(excepted["answers"]["strategy"], "B")
-        self.assertEqual(excepted["answers"]["execution"], "interactive")
-        self.assertEqual(excepted["answers"]["phone_layout"], "detailed")
 
 
 class TestNoExamAndClarifications(unittest.TestCase):
-    def test_no_exam_suppresses_readers_keeps_solver_and_records_promised_upload(self) -> None:
-        # Scenario B10 intake + A13 promised upload
+    def test_no_exam_strips_stale_readers_keeps_course_td_tp_and_records_promised_upload(self) -> None:
         caps = make_base_capabilities(concurrency_cap=3)
-        inv = make_course_only_inventory()
-        profile = {"subject": "Algorithms"}
-        form = intake.build_intake_form("advanced", profile, inv, caps)
-        keys = [q["key"] for q in form["questions"]]
-
-        self.assertNotIn("role_exam_reader", keys)
-        self.assertNotIn("role_difficult_scan", keys)
-        self.assertNotIn("instructor_continuity", keys)
-        self.assertNotIn("seen_exposure", keys)
-        self.assertIn("role_solution_specialist", keys)
-        self.assertIn("max_workers", keys)
-        self.assertIn("retry_limit", keys)
-
-        # Even if an exam inventory existed earlier, "no previous exams" ignores stale reader choices
         exam_inv = make_exam_inventory(needs_visual=True)
-        exam_form = intake.build_intake_form("advanced", profile, exam_inv, caps)
+        form = intake.build_intake_form({"module_name": "Algorithms"}, exam_inv, caps)
+
         parsed = intake.parse_intake_reply(
-            exam_form,
-            "1 B, exam_reader M1 low, no previous exams, will upload past papers later, "
-            "solution depth max, workers 1, retries 0, strategy A, execution A, windows Sat 9-11 net, rest defaults",
-            profile,
+            form,
+            "accept suggestions, exam reader Alpha Lite low, no previous exams, "
+            "will upload past papers later, workers 1, retries 0, strategy A, execution A, language English",
+            {"module_name": "Algorithms"},
             caps,
         )
         self.assertIs(parsed["has_exams"], False)
@@ -412,27 +573,21 @@ class TestNoExamAndClarifications(unittest.TestCase):
         self.assertTrue(parsed["promised_future_uploads"])
         self.assertNotIn("exam_reader", parsed["role_selections"])
         self.assertNotIn("difficult_scan", parsed["role_selections"])
-        self.assertIn("solution_specialist", parsed["role_selections"])
         self.assertIn("exam_reader", parsed["ignored_stale_roles"])
-        self.assertEqual(parsed["answers"]["solution_depth"], "max")
+        self.assertIn("course_reader", parsed["role_selections"])
+        self.assertIn("td_tp_reader", parsed["role_selections"])
+        self.assertIn("reviewer", parsed["role_selections"])
+        self.assertIn("final_checker", parsed["role_selections"])
         self.assertEqual(parsed["answers"]["max_workers"], 1)
         self.assertEqual(parsed["answers"]["retry_limit"], 0)
 
-        # Text-only exam suppresses difficult_scan while keeping exam_reader
-        text_exam_inv = make_exam_inventory(needs_visual=False)
-        text_exam_form = intake.build_intake_form("advanced", profile, text_exam_inv, caps)
-        tkeys = [q["key"] for q in text_exam_form["questions"]]
-        self.assertIn("role_exam_reader", tkeys)
-        self.assertNotIn("role_difficult_scan", tkeys)
-
-    def test_ambiguous_filenames_and_destination_conflict_prompt_before_writes(self) -> None:
-        # Scenario A13
+    def test_ambiguous_filenames_and_destination_conflict_cannot_be_defaulted_away(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
+            root = Path(tmp) / "Physics"
+            root.mkdir()
             unrelated_plan = root / "STUDY_PLAN.md"
             unrelated_plan.write_text("# Other Subject\n", encoding="utf-8", newline="\n")
             conflicts = subject_state.detect_destination_conflict(root, expected_subject_name="Physics")
-            self.assertTrue(conflicts)
 
             inv = make_course_only_inventory()
             inv["files"]["scan_001.jpg"] = {
@@ -442,150 +597,135 @@ class TestNoExamAndClarifications(unittest.TestCase):
                 "role": "ambiguous",
                 "role_ambiguous": True,
                 "role_reason": "no role indicator in filename",
-                "spans": [{"kind": "page", "start": 1, "end": 1}],
             }
             caps = make_base_capabilities()
-            form = intake.build_intake_form("quick", {"subject": "Physics"}, inv, caps, conflicts=conflicts)
-            keys = [q["key"] for q in form["questions"]]
-            self.assertIn("destination_conflict", keys)
-            self.assertIn("source_role:S010", keys)
-            # Required clarifications cannot be skipped by "rest defaults"
-            parsed = intake.parse_intake_reply(form, "rest defaults", {"subject": "Physics"}, caps)
+            form = intake.build_intake_form({"module_name": "Physics"}, inv, caps, conflicts=conflicts, root=root)
+            parsed = intake.parse_intake_reply(form, "accept defaults", {"module_name": "Physics"}, caps)
             unresolved_keys = {item["key"] for item in parsed["unresolved_required"]}
             self.assertIn("destination_conflict", unresolved_keys)
             self.assertIn("source_role:S010", unresolved_keys)
-            # Unrelated plan remains untouched
             self.assertEqual(unrelated_plan.read_text(encoding="utf-8"), "# Other Subject\n")
 
 
 class TestModelValidationAndConsent(unittest.TestCase):
-    def test_manual_distinct_roles_and_independent_settings(self) -> None:
-        # Scenarios A02 & A08
+    def test_validates_applicable_roles_without_presets_and_blocks_missing_or_ambiguous(self) -> None:
         caps = make_base_capabilities()
-        inv = make_exam_inventory(needs_visual=True)
-        form = intake.build_intake_form("advanced", {"subject": "Math"}, inv, caps)
-        role_keys = [
-            "role_exam_reader",
-            "role_difficult_scan",
-            "role_solution_specialist",
-            "role_reviewer",
-            "role_final_checker",
-        ]
-        role_numbers = [form["key_to_number"][k] for k in role_keys]
-        self.assertEqual(len(set(role_numbers)), 5)
-
         selections = {
-            "preset": "manual",
+            "module_name": "POO",
             "roles": {
-                "exam_reader": {"provider": "alpha", "model_id": "alpha-lite", "effort": "low"},
+                "course_reader": {"provider": "alpha", "model_id": "alpha-lite", "effort": "low"},
+                "td_tp_reader": {"provider": "alpha", "model_id": "alpha-core", "effort": "low"},
+                "exam_reader": {"provider": "alpha", "model_id": "alpha-lite", "effort": "medium"},
                 "difficult_scan": {"provider": "alpha", "model_id": "alpha-core", "effort": "high"},
-                "solution_specialist": {"provider": "alpha", "model_id": "alpha-deep", "effort": "high"},
                 "reviewer": {"provider": "beta", "model_id": "beta-review", "effort": "medium"},
-                "final_checker": {"provider": "alpha", "model_id": "alpha-core", "effort": "medium"},
+                "final_checker": {"provider": "alpha", "model_id": "alpha-deep", "effort": "high"},
             },
             "strategy": "A",
             "execution": "autonomous",
-            "solution_depth": "max",
-            "answer_visibility": "none",
-            "diagnostic": "self_scored",
+            "output_language": "arabic",
+            "professor_messages": "Focus on polymorphism",
+            "scope_topics": "Chapters 1-5",
+            "exclusions": "Threads",
+            "exam_format": "written",
         }
         res = intake.validate_model_and_consent(selections, caps, {"beta": "granted"})
         self.assertTrue(res["ok"], res["blockers"])
-        self.assertEqual(res["effective_settings"]["strategy"], "A")
-        self.assertEqual(res["effective_settings"]["execution"], "autonomous")
-        self.assertEqual(res["effective_settings"]["solution_depth"], "max")
-        self.assertEqual(res["effective_settings"]["answer_visibility"], "none")
-        self.assertEqual(res["effective_settings"]["diagnostic"], "self_scored")
+        eff = res["effective_settings"]
+        self.assertNotIn("preset", eff)
+        self.assertNotIn("solution_depth", eff)
+        self.assertNotIn("answer_visibility", eff)
+        self.assertNotIn("diagnostic", eff)
+        self.assertEqual(eff["module_name"], "POO")
+        self.assertEqual(eff["strategy"], "A")
+        self.assertEqual(eff["execution"], "autonomous")
+        self.assertEqual(eff["output_language"], "arabic")
+        self.assertEqual(eff["professor_messages"], "Focus on polymorphism")
+        self.assertEqual(eff["scope_topics"], "Chapters 1-5")
+        self.assertEqual(eff["exclusions"], "Threads")
+        self.assertEqual(eff["exam_format"], "written")
+        self.assertNotIn("solution_specialist", res["resolved_roles"])
 
-        # Cross all strategy x execution x depth x visibility combinations
-        for strat in ("A", "B"):
-            for exec_mode in ("autonomous", "interactive"):
-                for depth in ("economy", "balanced", "max"):
-                    for vis in ("none", "hints", "hints_and_answers", "full"):
-                        sel = dict(selections, strategy=strat, execution=exec_mode, solution_depth=depth, answer_visibility=vis)
-                        out = intake.validate_model_and_consent(sel, caps, {"beta": "granted"})
-                        self.assertTrue(out["ok"])
-                        eff = out["effective_settings"]
-                        self.assertEqual((eff["strategy"], eff["execution"], eff["solution_depth"], eff["answer_visibility"]), (strat, exec_mode, depth, vis))
-
-        # Manual with missing active role is blocked
+        # Missing active role is always blocked (no preset bypass)
         incomplete = {
-            "preset": "manual",
             "roles": {
-                "exam_reader": {"provider": "alpha", "model_id": "alpha-lite", "effort": "low"},
+                "course_reader": {"provider": "alpha", "model_id": "alpha-lite", "effort": "low"},
             },
         }
-        inc_res = intake.validate_model_and_consent(incomplete, caps, {})
+        inc_res = intake.validate_model_and_consent(incomplete, caps, {}, has_exams=True)
         self.assertFalse(inc_res["ok"])
-        self.assertTrue(any(b["code"] == "missing_manual_role" for b in inc_res["blockers"]))
-
-    def test_validate_model_and_consent_accepts_parse_intake_reply_model_setup(self) -> None:
-        caps = make_base_capabilities()
-        inv = make_exam_inventory(needs_visual=True)
-        form = intake.build_intake_form("quick", {"subject": "Math"}, inv, caps)
-
-        # Feeding parse_intake_reply output directly for Manual must enforce missing_manual_role
-        parsed_manual = intake.parse_intake_reply(
-            form,
-            "1 D, 2 Mon 9-11 net, 3 none, 4 A, 5 A, 6 A, 7 A",
-            {"subject": "Math"},
-            caps,
+        missing_roles = {b["role"] for b in inc_res["blockers"] if b["code"] == "missing_role"}
+        self.assertEqual(
+            missing_roles,
+            {"td_tp_reader", "exam_reader", "difficult_scan", "reviewer", "final_checker"},
         )
-        self.assertEqual(parsed_manual["answers"]["model_setup"], "manual")
-        manual_res = intake.validate_model_and_consent(
-            parsed_manual["answers"],
-            caps,
-            parsed_manual["grants"],
-            consent=parsed_manual["consent"],
-            has_exams=parsed_manual["has_exams"],
-        )
-        self.assertFalse(manual_res["ok"])
-        self.assertEqual(manual_res["effective_settings"]["preset"], "manual")
-        missing_roles = {b["role"] for b in manual_res["blockers"] if b["code"] == "missing_manual_role"}
-        self.assertEqual(missing_roles, set(intake.ROLES))
 
-        # Feeding parse_intake_reply output for Maximum quality (and raw "maximum_quality") normalizes to "max_quality"
-        parsed_max = intake.parse_intake_reply(
-            form,
-            "1 C, 2 Mon 9-11 net, 3 none, 4 A, 5 A, 6 A, 7 A",
-            {"subject": "Math"},
-            caps,
+        # Missing effort when model reports supported_efforts is blocked
+        no_effort = dict(
+            selections,
+            roles={
+                **selections["roles"],
+                "course_reader": {"provider": "alpha", "model_id": "alpha-lite", "effort": None},
+            },
         )
-        max_payload = dict(parsed_max["answers"], roles=parsed_max["role_selections"])
-        max_res = intake.validate_model_and_consent(
-            max_payload,
-            caps,
-            parsed_max["grants"],
-            consent=parsed_max["consent"],
-            has_exams=parsed_max["has_exams"],
-        )
-        self.assertEqual(max_res["effective_settings"]["preset"], "max_quality")
+        ne_res = intake.validate_model_and_consent(no_effort, caps, {"beta": "granted"})
+        self.assertFalse(ne_res["ok"])
+        me_blocker = next(b for b in ne_res["blockers"] if b["code"] == "missing_effort")
+        self.assertEqual(me_blocker["alternatives"], ["low", "medium"])
 
-        raw_max_res = intake.validate_model_and_consent(
+        # Model code M4 is rejected as unavailable_model
+        code_sel = dict(
+            selections,
+            roles={
+                **selections["roles"],
+                "reviewer": {"model_id": "M4", "effort": "medium"},
+            },
+        )
+        code_res = intake.validate_model_and_consent(code_sel, caps, {"beta": "granted"})
+        self.assertFalse(code_res["ok"])
+        self.assertTrue(any(b["code"] == "unavailable_model" and b["role"] == "reviewer" for b in code_res["blockers"]))
+
+        # Ambiguous display name across providers is blocked instead of silently picking one
+        dup_caps = make_base_capabilities()
+        dup_caps["providers"].append({
+            "provider": "beta",
+            "model_id": "beta-core",
+            "display_name": "Alpha Core",
+            "supported_efforts": ["medium"],
+            "vision": True,
+            "cost_tier": "medium",
+            "available": True,
+        })
+        ambig_res = intake.validate_model_and_consent(
             {
-                "model_setup": "maximum_quality",
                 "roles": {
-                    "solution_specialist": {"provider": "alpha", "model_id": "alpha-deep", "effort": "high"},
-                    "reviewer": {"provider": "alpha", "model_id": "alpha-core", "effort": "medium"},
-                    "final_checker": {"provider": "alpha", "model_id": "alpha-core", "effort": "medium"},
+                    "course_reader": {
+                        "display_name": "Alpha Core",
+                        "effort": "medium",
+                        "ambiguous_matches": [
+                            {"provider": "alpha", "model_id": "alpha-core"},
+                            {"provider": "beta", "model_id": "beta-core"},
+                        ],
+                    },
+                    "td_tp_reader": {"provider": "alpha", "model_id": "alpha-lite", "effort": "low"},
+                    "reviewer": {"provider": "alpha", "model_id": "alpha-deep", "effort": "medium"},
+                    "final_checker": {"provider": "alpha", "model_id": "alpha-deep", "effort": "medium"},
                 },
             },
-            caps,
+            dup_caps,
             {},
             has_exams=False,
         )
-        self.assertTrue(raw_max_res["ok"], raw_max_res["blockers"])
-        self.assertEqual(raw_max_res["effective_settings"]["preset"], "max_quality")
+        self.assertFalse(ambig_res["ok"])
+        self.assertTrue(any(b["code"] == "ambiguous_model_name" for b in ambig_res["blockers"]))
 
-    def test_unsupported_effort_unavailable_provider_and_inheritance_modes(self) -> None:
-        # Scenarios A04 & A11
+    def test_unsupported_effort_unavailable_provider_vision_and_inheritance_modes(self) -> None:
         caps = make_base_capabilities()
         sel_bad = {
-            "preset": "manual",
             "roles": {
+                "course_reader": {"provider": "alpha", "model_id": "alpha-lite", "effort": "low"},
+                "td_tp_reader": {"provider": "gamma", "model_id": "gamma-x", "effort": "medium"},
                 "exam_reader": {"provider": "alpha", "model_id": "alpha-lite", "effort": "high"},
                 "difficult_scan": {"provider": "alpha", "model_id": "alpha-lite", "effort": "low"},
-                "solution_specialist": {"provider": "gamma", "model_id": "gamma-x", "effort": "medium"},
                 "reviewer": {"provider": "alpha", "model_id": "alpha-deep", "effort": "medium"},
                 "final_checker": {"provider": "alpha", "model_id": "alpha-deep", "effort": "medium"},
             },
@@ -597,8 +737,7 @@ class TestModelValidationAndConsent(unittest.TestCase):
         self.assertIn("unavailable_model", codes)
         self.assertIn("missing_vision_support", codes)
         effort_blocker = next(b for b in res["blockers"] if b["code"] == "unsupported_effort")
-        self.assertIn("low", effort_blocker["alternatives"])
-        self.assertIn("medium", effort_blocker["alternatives"])
+        self.assertEqual(effort_blocker["alternatives"], ["low", "medium"])
 
         # guaranteed_effort_unreported -> valid with observed_effort=None
         caps_hidden = make_base_capabilities(
@@ -612,9 +751,9 @@ class TestModelValidationAndConsent(unittest.TestCase):
             },
         )
         ok_sel = {
-            "preset": "balanced",
             "roles": {
-                "solution_specialist": {"provider": "alpha", "model_id": "alpha-core", "effort": "medium"},
+                "course_reader": {"provider": "alpha", "model_id": "alpha-core", "effort": "medium"},
+                "td_tp_reader": {"provider": "alpha", "model_id": "alpha-core", "effort": "medium"},
                 "reviewer": {"provider": "alpha", "model_id": "alpha-deep", "effort": "medium"},
                 "final_checker": {"provider": "alpha", "model_id": "alpha-deep", "effort": "medium"},
             },
@@ -632,20 +771,28 @@ class TestModelValidationAndConsent(unittest.TestCase):
         self.assertTrue(unavail_res["offer_manual_workflow"])
         self.assertTrue(any(b["code"] == "session_inheritance_unavailable" for b in unavail_res["blockers"]))
 
+        # zero delegation slots -> discloses limitation and offers manual workflow
+        zero_res = intake.validate_model_and_consent(
+            ok_sel, make_base_capabilities(concurrency_cap=0), {}, has_exams=False
+        )
+        self.assertFalse(zero_res["ok"])
+        self.assertTrue(zero_res["offer_manual_workflow"])
+        self.assertTrue(any(b["code"] == "no_delegation" for b in zero_res["blockers"]))
+
     def test_cross_provider_consent_cross_role_fallback_and_disappearing_model(self) -> None:
-        # Scenarios A05 & A10
         host = SimulatedHost(make_base_capabilities())
         caps = host.discover_capabilities()
 
         base_roles = {
-            "solution_specialist": {"provider": "alpha", "model_id": "alpha-core", "effort": "medium"},
+            "course_reader": {"provider": "alpha", "model_id": "alpha-core", "effort": "medium"},
+            "td_tp_reader": {"provider": "alpha", "model_id": "alpha-core", "effort": "medium"},
             "reviewer": {"provider": "beta", "model_id": "beta-review", "effort": "medium"},
             "final_checker": {"provider": "alpha", "model_id": "alpha-deep", "effort": "medium"},
         }
 
         # Default denial + cross-provider -> blocked + 1 targeted clarification
         def_res = intake.validate_model_and_consent(
-            {"preset": "balanced", "roles": base_roles},
+            {"roles": base_roles},
             caps,
             {"beta": "default_denied"},
             has_exams=False,
@@ -657,7 +804,7 @@ class TestModelValidationAndConsent(unittest.TestCase):
 
         # Explicit denial stands -> blocked, NO permission re-ask clarification
         den_res = intake.validate_model_and_consent(
-            {"preset": "balanced", "roles": base_roles},
+            {"roles": base_roles},
             caps,
             {"beta": "denied"},
             has_exams=False,
@@ -669,7 +816,6 @@ class TestModelValidationAndConsent(unittest.TestCase):
 
         # Cross-role fallback rejected
         cross_fb = {
-            "preset": "balanced",
             "roles": {
                 **base_roles,
                 "reviewer": {"provider": "alpha", "model_id": "alpha-deep", "effort": "medium"},
@@ -687,18 +833,16 @@ class TestModelValidationAndConsent(unittest.TestCase):
         # Declined new spending and destructive action without explicit consent are blocked
         consent_res = intake.validate_model_and_consent(
             {
-                "preset": "balanced",
                 "roles": {
-                    "solution_specialist": {"provider": "alpha", "model_id": "alpha-core", "effort": "medium"},
+                    **base_roles,
                     "reviewer": {"provider": "alpha", "model_id": "alpha-deep", "effort": "medium"},
-                    "final_checker": {"provider": "alpha", "model_id": "alpha-deep", "effort": "medium"},
                 },
                 "new_spending_required": True,
                 "destructive_action_requested": True,
             },
             caps,
             {},
-            consent={"new_spending": False, "destructive_actions": False, "diagnostic": False},
+            consent={"new_spending": False, "destructive_actions": False},
             has_exams=False,
         )
         self.assertFalse(consent_res["ok"])
@@ -713,9 +857,7 @@ class TestModelValidationAndConsent(unittest.TestCase):
             "reviewer",
             "beta",
             "beta-review",
-            [
-                {"provider": "alpha", "model_id": "alpha-deep", "effort": "medium"},
-            ],
+            [{"provider": "alpha", "model_id": "alpha-deep", "effort": "medium"}],
             caps_after,
             {},
         )
@@ -737,16 +879,17 @@ class TestModelValidationAndConsent(unittest.TestCase):
         self.assertIn("recovery", none_pick)
 
 
-class TestApprovalGatesAndDiagnostic(unittest.TestCase):
+class TestApprovalGates(unittest.TestCase):
     def test_interactive_gates_persist_and_reject_invalidates_only_downstream(self) -> None:
-        # Scenario A06
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            intake.init_approval_gates(root, execution="interactive", diagnostic="none", revision=1)
+            intake.init_approval_gates(root, execution="interactive", revision=1)
             status = intake.get_gate_status(root)
             self.assertEqual(status["current_gate"], "intake")
             self.assertEqual(status["approvals"]["intake"]["status"], "pending")
             self.assertEqual(status["approvals"]["course_map"]["status"], "not_started")
+            self.assertNotIn("diagnostic_mode", status)
+            self.assertNotIn("diagnostic_status", status)
 
             for stage in ("intake", "course_map", "evidence_synthesis", "draft"):
                 intake.approve_gate(root, stage, revision=1)
@@ -757,7 +900,6 @@ class TestApprovalGatesAndDiagnostic(unittest.TestCase):
             with self.assertRaises(intake.GateBlockedError):
                 intake.assert_gate_approved(root, "checklists", revision=1)
 
-            # Reject draft -> upstream stays approved, draft rejected, downstream invalidated
             intake.reject_gate(root, "draft", revision=1, note="priority mismatch")
             after = intake.get_gate_status(root)
             self.assertEqual(after["current_gate"], "draft")
@@ -767,103 +909,76 @@ class TestApprovalGatesAndDiagnostic(unittest.TestCase):
             self.assertEqual(after["approvals"]["adjudicated_plan"]["status"], "invalidated")
             self.assertEqual(after["approvals"]["checklists"]["status"], "invalidated")
 
-            # Non-parent writer cannot mutate gates
             with self.assertRaises(subject_state.WriterOwnershipError):
                 intake.approve_gate(root, "draft", revision=2, owner_role="worker")
 
-    def test_autonomous_skips_routine_approvals_except_live_diagnostic(self) -> None:
-        # Scenarios A06 (autonomous) & A12
+    def test_autonomous_skips_routine_approvals_without_diagnostic_pause(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            intake.init_approval_gates(root, execution="autonomous", diagnostic="none", revision=1)
+            intake.init_approval_gates(root, execution="autonomous", revision=1)
             for stage in intake.APPROVAL_STAGES:
                 intake.assert_gate_approved(root, stage, revision=1)
-
-            # Opted-in live diagnostic pauses ONLY after course_map before evidence_synthesis
-            intake.init_approval_gates(
-                root, execution="autonomous", diagnostic="live", has_curriculum=True, revision=1
-            )
-            intake.assert_gate_approved(root, "intake", revision=1)
-            intake.assert_gate_approved(root, "course_map", revision=1)
-            with self.assertRaises(intake.GateBlockedError):
-                intake.assert_gate_approved(root, "evidence_synthesis", revision=1)
-            intake.complete_live_diagnostic(root, summary="2/3 concepts verified")
-            for stage in intake.APPROVAL_STAGES:
-                intake.assert_gate_approved(root, stage, revision=1)
-
-            # No usable curriculum -> diagnostic unavailable, run continues without pause
-            intake.init_approval_gates(
-                root, execution="autonomous", diagnostic="live", has_curriculum=False, revision=1
-            )
-            self.assertEqual(intake.get_gate_status(root)["diagnostic_status"], "unavailable")
-            for stage in intake.APPROVAL_STAGES:
-                intake.assert_gate_approved(root, stage, revision=1)
-
-            # Self-scored diagnostic never pauses autonomous run
-            intake.init_approval_gates(
-                root, execution="autonomous", diagnostic="self_scored", has_curriculum=True, revision=1
-            )
-            self.assertEqual(intake.get_gate_status(root)["diagnostic_status"], "self_scored_embedded")
-            for stage in intake.APPROVAL_STAGES:
-                intake.assert_gate_approved(root, stage, revision=1)
+            self.assertFalse(hasattr(intake, "complete_live_diagnostic"))
 
 
 class TestIntakeCLI(unittest.TestCase):
-    def test_cli_build_expand_reply_and_gates(self) -> None:
+    def test_cli_build_reply_validate_gates_and_hygiene(self) -> None:
         script = str(REPO_ROOT / "scripts" / "intake.py")
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
+            root = Path(tmp) / "Analysis"
+            root.mkdir()
             caps_path = root / "caps.json"
-            prof_path = root / "profile.json"
+            inv_path = root / "inv.json"
             caps_path.write_text(json.dumps(make_base_capabilities()), encoding="utf-8", newline="\n")
-            prof_path.write_text(json.dumps({"subject": "Analysis"}), encoding="utf-8", newline="\n")
+            inv_path.write_text(json.dumps(make_course_only_inventory()), encoding="utf-8", newline="\n")
 
             res1 = subprocess.run(
-                [sys.executable, script, "--root", str(root), "--mode", "quick",
-                 "--capabilities", str(caps_path), "--profile", str(prof_path), "--json"],
+                [sys.executable, script, "--root", str(root),
+                 "--capabilities", str(caps_path), "--inventory", str(inv_path), "--json"],
                 capture_output=True, text=True, encoding="utf-8",
             )
             self.assertEqual(res1.returncode, 0, res1.stderr)
-            quick = json.loads(res1.stdout)
-            self.assertEqual(quick["mode"], "quick")
-            self.assertEqual(len(quick["questions"]), 7)
+            form = json.loads(res1.stdout)
+            self.assertEqual(form["inferred_module_name"], "Analysis")
+            self.assertNotIn("mode", form)
+            self.assertNotIn("presets", form)
             self.assertTrue((root / ".exam-prep" / "intake-map.json").is_file())
 
+            # Removed CLI flags are rejected
+            for retired_flag in ("--mode", "--expand", "--ambiguous-net-gross", "--diagnostic", "--no-curriculum"):
+                bad = subprocess.run(
+                    [sys.executable, script, "--root", str(root), retired_flag],
+                    capture_output=True, text=True, encoding="utf-8",
+                )
+                self.assertNotEqual(bad.returncode, 0, f"{retired_flag} should be removed")
+
             res2 = subprocess.run(
-                [sys.executable, script, "--root", str(root), "--mode", "advanced", "--expand",
-                 "--capabilities", str(caps_path), "--profile", str(prof_path), "--json"],
+                [sys.executable, script, "--root", str(root),
+                 "--capabilities", str(caps_path), "--inventory", str(inv_path),
+                 "--reply", "accept suggestions, strategy 80/20, execution interactive, language Arabic",
+                 "--validate", "--json"],
                 capture_output=True, text=True, encoding="utf-8",
             )
             self.assertEqual(res2.returncode, 0, res2.stderr)
-            expanded = json.loads(res2.stdout)
-            self.assertEqual([q["key"] for q in expanded["questions"][:7]], [q["key"] for q in quick["questions"]])
+            parsed = json.loads(res2.stdout)
+            self.assertEqual(parsed["answers"]["output_language"], "arabic")
+            self.assertEqual(parsed["answers"]["execution"], "interactive")
+            self.assertTrue(parsed["validation"]["ok"], parsed["validation"]["blockers"])
 
             res3 = subprocess.run(
-                [sys.executable, script, "--root", str(root), "--reply",
-                 "1 B, 2 Mon 9-11 net, 3 none, 5 A, 6 B, 7 A, rest defaults", "--json"],
-                capture_output=True, text=True, encoding="utf-8",
-            )
-            self.assertEqual(res3.returncode, 0, res3.stderr)
-            parsed = json.loads(res3.stdout)
-            self.assertEqual(parsed["answers"]["current_level"], "unknown")
-            self.assertEqual(parsed["answers"]["execution"], "interactive")
-
-            # Gate init and approve via CLI
-            res4 = subprocess.run(
                 [sys.executable, script, "--root", str(root), "--init-gates", "interactive",
                  "--gate-revision", "1", "--json"],
                 capture_output=True, text=True, encoding="utf-8",
             )
-            self.assertEqual(res4.returncode, 0, res4.stderr)
-            res5 = subprocess.run(
+            self.assertEqual(res3.returncode, 0, res3.stderr)
+            res4 = subprocess.run(
                 [sys.executable, script, "--root", str(root), "--approve-gate", "intake",
                  "--gate-revision", "1", "--json"],
                 capture_output=True, text=True, encoding="utf-8",
             )
-            self.assertEqual(res5.returncode, 0, res5.stderr)
-            self.assertEqual(json.loads(res5.stdout)["current_gate"], "course_map")
+            self.assertEqual(res4.returncode, 0, res4.stderr)
+            self.assertEqual(json.loads(res4.stdout)["current_gate"], "course_map")
 
-            # Running inside .exam-prep without --root fails safely
             res_unsafe = subprocess.run(
                 [sys.executable, script, "--gate-status", "--json"],
                 cwd=str(root / ".exam-prep"),
@@ -871,17 +986,6 @@ class TestIntakeCLI(unittest.TestCase):
             )
             self.assertEqual(res_unsafe.returncode, 2)
 
-            # Zero-slot host blocks delegation and offers manual workflow
-            zero_res = intake.validate_model_and_consent(
-                {"preset": "balanced", "roles": {}},
-                make_base_capabilities(concurrency_cap=0),
-                {},
-                has_exams=False,
-            )
-            self.assertFalse(zero_res["ok"])
-            self.assertTrue(zero_res["offer_manual_workflow"])
-
-            # No hardcoded vendor names in scripts/intake.py
             src = (REPO_ROOT / "scripts" / "intake.py").read_text(encoding="utf-8").lower()
             for vendor in ("openai", "anthropic", "gemini", "claude", "chatgpt", "sonnet", "opus"):
                 self.assertNotIn(vendor, src)

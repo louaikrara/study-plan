@@ -416,23 +416,32 @@ def scan_inventory(root_dir: Path, *, write: bool = True) -> dict[str, Any]:
     }
     unchanged = bool(old) and files == old and not any(delta.values())
 
-    if write:
-        subject_state.ensure_state_dir(root)
-        if not unchanged:
-            if path.exists():
-                shutil.copy2(path, out_dir / "inventory.previous.json")
-            subject_state.atomic_write_json(path, doc)
-            if any(delta.values()):
-                manifest = subject_state.StateManifest(root, owner_role="parent")
-                if manifest.exists():
-                    manifest.bump_input_revision()
-
-    return {
+    result = {
         **doc,
         "root": root.as_posix(),
         "unique_readable": len(seen),
         "unchanged": unchanged,
     }
+    if write:
+        save_inventory(root, result)
+    return result
+
+
+def save_inventory(root: Path, result: dict[str, Any]) -> None:
+    """Commit a scan only after any required relink has succeeded."""
+    out_dir = subject_state.ensure_state_dir(root)
+    if result["unchanged"]:
+        return
+    path = out_dir / "inventory.json"
+    if path.exists():
+        subject_state.snapshot_subject(root)
+        shutil.copy2(path, out_dir / "inventory.previous.json")
+    doc = {key: value for key, value in result.items() if key not in {"root", "unique_readable", "unchanged"}}
+    subject_state.atomic_write_json(path, doc)
+    if any(doc["delta"].values()):
+        manifest = subject_state.StateManifest(root, owner_role="parent")
+        if manifest.exists():
+            manifest.bump_input_revision()
 
 
 def main(argv: list[str] | None = None) -> int:
