@@ -284,10 +284,10 @@ class TestLegacyMigrationToModuleOutputs(unittest.TestCase):
             review_for_publication(root)
             checklist.publish_module_outputs(root, module_name="POO", study_plan=plan, synthesis_products=products)
             for name in ("POO plan.md", "POO plan mobile.txt"):
-                text = (root / name).read_text()
+                text = (root / name).read_text(encoding="utf-8")
                 self.assertNotIn("old lab", text)
                 self.assertIn("[x] T09", text)
-            self.assertIn("old lab", (base / "student-notes.md").read_text())
+            self.assertIn("old lab", (base / "student-notes.md").read_text(encoding="utf-8"))
 
     def test_imports_progress_and_notes_before_retiring_owned_legacy_outputs_and_protects_unowned(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -496,11 +496,11 @@ class TestIncrementalRefreshAndLinkRepair(unittest.TestCase):
             (root / exam_rel).rename(root / new_exam_rel)
 
             state_path = state_dir / "state.json"
-            state = json.loads(state_path.read_text())
+            state = json.loads(state_path.read_text(encoding="utf-8"))
             subject_state.atomic_write_json(state_path, {**state, "execution": "interactive"})
             blocked = subprocess.run(
                 [sys.executable, str(ROOT / "scripts/updates.py"), "plan", "--root", str(root)],
-                capture_output=True, text=True,
+                capture_output=True, encoding="utf-8",
             )
             self.assertNotEqual(blocked.returncode, 0)
             self.assertNotIn("Traceback", blocked.stderr)
@@ -572,8 +572,8 @@ class TestIncrementalRefreshAndLinkRepair(unittest.TestCase):
             for name in nested:
                 self.assertEqual((snapshot / name).read_bytes(), prior[name])
             self.assertFalse((snapshot / ".exam-prep/history").exists())
-            self.assertEqual((snapshot / "POO plan.md").read_text(), plan_md)
-            self.assertEqual(json.loads((snapshot / ".exam-prep/course-map.json").read_text()), relinked_cm)
+            self.assertEqual((snapshot / "POO plan.md").read_text(encoding="utf-8"), plan_md)
+            self.assertEqual(json.loads((snapshot / ".exam-prep/course-map.json").read_text(encoding="utf-8")), relinked_cm)
 
     def test_refresh_affected_evidence_reuses_unchanged_and_retires_removed_or_changed(self) -> None:
         reconciled = {
