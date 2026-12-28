@@ -29,9 +29,34 @@ FORBIDDEN_PATTERNS = [
 ALLOWED_PLACEHOLDER_WIN = re.compile(r"C:\\Users\\Student\\", re.I)
 
 STALE_LICENSE_PATTERNS = [
-    (re.compile(r"source-available", re.I), "Stale source-available license reference"),
-    (re.compile(r"No-Sale License", re.I), "Stale No-Sale License reference"),
+    (re.compile(r"source[\s-]+available", re.I), "Stale source-available license reference"),
+    (re.compile(r"No-Sale\s+License", re.I), "Stale No-Sale License reference"),
+    (re.compile(r"study-plan/NOTICE\.txt|\[NOTICE\]\(NOTICE\)", re.I), "Stale NOTICE license reference"),
 ]
+
+CANONICAL_MIT_LICENSE = " ".join(
+    """MIT License
+
+Copyright (c) 2026 louaikrara
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.""".split()
+)
 
 PACKAGED_DIRS = ("scripts/", "references/", "assets/", "agents/")
 FORBIDDEN_WEB_PREFIXES = ("scripts/", "tests/", "tools/", ".github/")
@@ -564,6 +589,35 @@ def audit_dist_dir(root: Path, dist_dir: Path, manifest: dict, version: str, err
                     errors.append(f"{sums_name}: checksum mismatch for {name} (expected {recorded[name]}, got {actual})")
 
 
+def audit_license_consistency(root: Path, tracked_files: list[Path], errors: list[str]) -> None:
+    license_path = root / "LICENSE"
+    if not license_path.is_file():
+        errors.append("Missing required repository file: LICENSE")
+    else:
+        license_text = " ".join(license_path.read_text(encoding="utf-8").split())
+        if license_text != CANONICAL_MIT_LICENSE:
+            errors.append("LICENSE does not match canonical MIT License text for Copyright (c) 2026 louaikrara")
+
+    readme_path = root / "README.md"
+    readme_text = readme_path.read_text(encoding="utf-8") if readme_path.is_file() else ""
+    if "mit license" not in readme_text.lower():
+        errors.append("README.md must reference the MIT License")
+
+    for p in tracked_files:
+        rel = p.relative_to(root).as_posix()
+        if rel in {"CHANGELOG.md", "tools/audit_repo.py"}:
+            continue
+        try:
+            text = p.read_text(encoding="utf-8")
+        except UnicodeDecodeError:
+            continue
+        for pattern, label in STALE_LICENSE_PATTERNS:
+            for match in pattern.finditer(text):
+                lineno = text.count("\n", 0, match.start()) + 1
+                snippet = " ".join(match.group(0).split())[:120]
+                errors.append(f"{rel}:{lineno}: {label}: {snippet}")
+
+
 def main(argv: list[str] | None = None) -> int:
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
@@ -584,9 +638,8 @@ def main(argv: list[str] | None = None) -> int:
         version = version_path.read_text(encoding="utf-8").strip().lstrip("v")
 
     tracked_files = git_ls_files(root, "--cached")
-    tracked_set = set(tracked_files)
     untracked_files = git_ls_files(root, "--others", "--exclude-standard")
-    files = sorted(tracked_set | set(untracked_files))
+    files = sorted(set(tracked_files) | set(untracked_files))
     manifest = (
         audit_manifest_and_installers(root, tracked_files, version, errors, untracked_files=untracked_files)
         if version
@@ -611,7 +664,6 @@ def main(argv: list[str] | None = None) -> int:
         if rel == "tools/audit_repo.py":
             continue
 
-        check_stale_license = p in tracked_set and rel != "CHANGELOG.md"
         for lineno, line in enumerate(text.splitlines(), start=1):
             for pattern, label in FORBIDDEN_PATTERNS:
                 if label is None:
@@ -620,10 +672,6 @@ def main(argv: list[str] | None = None) -> int:
                     if "Windows user path" in label and ALLOWED_PLACEHOLDER_WIN.search(line):
                         continue
                     errors.append(f"{rel}:{lineno}: {label}: {line.strip()[:120]}")
-            if check_stale_license:
-                for pattern, label in STALE_LICENSE_PATTERNS:
-                    if pattern.search(line):
-                        errors.append(f"{rel}:{lineno}: {label}: {line.strip()[:120]}")
 
     if version:
         audit_pinned_urls(root, files, manifest, version, errors)
@@ -639,24 +687,9 @@ def main(argv: list[str] | None = None) -> int:
     audit_local_preview_and_manual_contract(root, tracked_files, errors)
     audit_local_portable_preview_contract(root, tracked_files, errors)
 
-    # License consistency checks
-    license_path = root / "LICENSE"
-    if not license_path.is_file():
-        errors.append("Missing required repository file: LICENSE")
-    else:
-        license_text = " ".join(license_path.read_text(encoding="utf-8").split())
-        for required_phrase in [
-            "MIT License",
-            "Copyright (c) 2026 louaikrara",
-            "Permission is hereby granted, free of charge",
-            'THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND',
-        ]:
-            if required_phrase not in license_text:
-                errors.append(f"LICENSE missing required MIT clause/phrase: {required_phrase}")
+    audit_license_consistency(root, tracked_files, errors)
 
     readme_text = (root / "README.md").read_text(encoding="utf-8") if (root / "README.md").is_file() else ""
-    if "mit license" not in readme_text.lower():
-        errors.append("README.md must reference the MIT License")
     if "npx " in readme_text.lower():
         errors.append("README.md contains unverified npx claim")
 
