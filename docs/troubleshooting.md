@@ -28,7 +28,7 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 Or run the direct release command in a PowerShell window without changing global system policies:
 
 ```powershell
-irm https://raw.githubusercontent.com/louaikrara/study-plan/v1.2.0/install.ps1 | iex
+irm https://raw.githubusercontent.com/louaikrara/study-plan/v2.0.0/install.ps1 | iex
 ```
 
 ## Paths with Spaces or Non-ASCII Filenames
@@ -37,13 +37,9 @@ irm https://raw.githubusercontent.com/louaikrara/study-plan/v1.2.0/install.ps1 |
 - Inside your subject folder, `inventory.py` stores POSIX-style relative paths with UTF-8 encoding, and `checklist.py` percent-encodes spaces, parentheses, and non-ASCII characters in Markdown links (`notes/ch 1 (intro).pdf` -> `notes/ch%201%20%28intro%29.pdf`).
 - Filenames containing literal square brackets (`[` or `]`) are supported without renaming originals or creating alias files: `checklist.py` renders `(` and `)` in Markdown display labels with `%5B`/`%5D` percent-encoded targets (zero backslashes), and keeps intact literal brackets in plain-text `STUDY_CHECKLIST_MOBILE.txt`.
 
-## `checklist.py build` Says `import progress first`
+## Progress conflicts
 
-This is a data-loss protection check: one or more checkboxes are marked `[x]` in `STUDY_CHECKLIST.md` or `STUDY_CHECKLIST_MOBILE.txt`, but those task IDs are missing from `tasks.json` (`"checked": true`) and `student-profile.json` (`"completed"`).
-
-1. Run `python3 "$S/scripts/checklist.py" progress` (or `py -3` on Windows) to inspect checked IDs.
-2. Merge them with `python3 "$S/scripts/checklist.py" import-progress` (add `--md <file>` / `--txt <file>` for copies from another device), then rerun `build`.
-3. If a checkmark belongs to a task you explicitly undid (`undo --task <id>`), a stale older-revision copy is ignored automatically; an unversioned copy is held as a conflict in `.exam-prep/progress.json` until you confirm it with `import-progress --confirm-conflicts`.
+Bring both copies back and ask the agent to import progress before updating. Resolve unversioned edits explicitly and use undo for a reopened task. See [progress and updates](../references/outputs.md) and [v1 migration](upgrading-and-uninstall.md).
 
 ## Locked / Password-Protected PDFs
 
@@ -57,8 +53,4 @@ This is a data-loss protection check: one or more checkboxes are marked `[x]` in
 
 ## `unverified_final_check` Status
 
-When the `automatic` final-check policy triggers (for disputed/difficult math, major revisions, uncertain coverage, or complex mocks) or `always` is selected and the fresh final checker cannot complete, `study-plan` records `unverified_final_check` rather than reporting overall success or silently downgrading to `scripts_only`. Retry the approved final checker once the host/provider issue resolves.
-
-## Migrating a `v1.1.0` Subject Folder
-
-Run `python3 "$S/scripts/progress.py" migrate --root .` (or `py -3` on Windows). It backs up existing state first, never executes old scratch scripts, detaches legacy generated deliverables from source inventory, preserves checkmarks/exposure/aliases/notes, and keeps `validation_mode: v1.1.0` until the first schedule rebuild supplies a complete v1.2.0 window index.
+When the `automatic` final-check policy triggers (for disputed/difficult math, major revisions, or uncertain coverage) or `always` is selected and the fresh final checker cannot complete, `study-plan` records `unverified_final_check` rather than reporting overall success or silently downgrading to `scripts_only`. Retry the approved final checker once the host/provider issue resolves.

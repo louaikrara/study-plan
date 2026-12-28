@@ -11,7 +11,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS = ROOT / "scripts"
-EXAMPLE = ROOT / "examples" / "synthetic-linear-algebra"
+EXAMPLE = ROOT / "tests" / "fixtures" / "v1.2.0-synthetic-linear-algebra"
 
 
 def run_py(script: Path, *args: str, cwd: Path) -> subprocess.CompletedProcess[str]:
