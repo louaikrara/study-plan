@@ -1102,6 +1102,34 @@ class TestStage2DeduplicationAndAliases(unittest.TestCase):
 
 
 class TestStage2ReclassificationCoverageAndHostB11(unittest.TestCase):
+    def test_explicit_syllabus_period_and_assessment_type_survive_reconciliation(self):
+        batch = _make_stage1_payload()
+        assessment = batch["assessments"][0]
+        assessment["assessment_type"] = assessment.pop("type")
+        assessment["syllabus_period"] = "revised"
+        result = evidence.reconcile_stage2([batch])["assessments"][0]
+        self.assertEqual(result["type"], "final")
+        self.assertEqual(result["syllabus_period"], "revised")
+
+    def test_known_topic_ids_precede_shared_title_words_and_unknown_ids_fall_back(self):
+        batch = _make_stage1_payload()
+        course = {"topics": [{"topic_id": "A", "title": "Row reduction rank"},
+                             {"topic_id": "B", "title": "Row reduction inverse"}]}
+        for supplied, expected in [(["A"], ["A"]), (["unknown"], ["A", "B"])]:
+            batch["subquestions"][0]["topic_ids"] = supplied
+            record = evidence.reconcile_stage2([batch], course_map=course)
+            self.assertEqual(record["question_bank"][0]["topic_ids"], expected)
+
+    def test_undivided_question_keeps_explicit_historical_assignment_despite_shared_words(self):
+        batch = _make_stage1_payload(subquestions=[])
+        batch["exercises"][0].update(subparts=[], topic_ids=["B"])
+        course = {"topics": [{"topic_id": "A", "title": "Matrix rank"},
+                             {"topic_id": "B", "title": "Elimination", "excluded": True,
+                              "exclusion_source": "exam_guidance"}]}
+        question = evidence.reconcile_stage2([batch], course_map=course)["question_bank"][0]
+        self.assertEqual(question["final_scope"], "excluded")
+        self.assertEqual(question["historical_topic_ids"], ["B"])
+
     def _sample_course_map(self) -> dict:
         return {
             "schema_version": "1.2.0",

@@ -752,7 +752,7 @@ def build_frequency_matrix(
             s_str = str(s).strip()
             if s_str:
                 attributed_sources.add(s_str)
-        a_type = str(a.get("type") or "unknown").strip().casefold() or "unknown"
+        a_type = str(a.get("type") or a.get("assessment_type") or "unknown").strip().casefold() or "unknown"
         instructor = str(a.get("instructor") or "unknown").strip() or "unknown"
         period = str(a.get("syllabus_period") or a.get("course_edition") or "unknown").strip() or "unknown"
         cohorts_map.setdefault((a_type, instructor, period), []).append(a)
@@ -1116,24 +1116,42 @@ def build_frequency_matrix(
             sum_of_type_occ = 0
             seen_qids: set[str] = set()
             topic_locators: set[str] = set()
+            readable_members = {
+                str(a.get("sitting_id") or a.get("canonical_assessment_id") or "").strip()
+                for a in members
+                if _assessment_readability(a, readability_by_assessment, unreadable_sources) == "readable"
+            }
             for fid in fids:
                 f_entry = by_family.get(fid)
                 if not f_entry:
                     continue
-                c_entry = next((c for c in f_entry["cohorts"] if c["cohort_id"] == cohort_id), None)
-                if not c_entry:
-                    continue
-                union_present.update(c_entry["present_sittings"])
-                sum_of_type_occ += int(c_entry["occurrences"])
+                # Family assignments are a fallback only for questions without their own topics.
+                matching = set()
+                for a in members:
+                    sid = str(a.get("sitting_id") or a.get("canonical_assessment_id") or "").strip()
+                    for q in qs_by_fam_sit.get((fid, sid), ()):
+                        if tid not in (_effective_topic_ids(q) or _effective_topic_ids(fam_by_id[fid])):
+                            continue
+                        matching.add(sid)
+                        if q.get("canonical_id"):
+                            seen_qids.add(str(q["canonical_id"]))
+                        loc = str(q.get("source_locator") or "").strip()
+                        if loc:
+                            topic_locators.add(loc)
+                union_present.update(matching)
+                count = len(matching)
+                denominator = len(readable_members | matching)
+                uncertain = len(members) - denominator
+                sum_of_type_occ += count
                 qt_summaries.append({
                     "family_id": fid,
                     "label": f_entry["label"],
-                    "occurrences": c_entry["occurrences"],
-                    "readable_denominator": c_entry["readable_denominator"],
-                    "indeterminate_count": c_entry["indeterminate_count"],
-                    "ratio": c_entry["ratio"],
-                    "summary": c_entry["summary"],
-                    "present_sittings": list(c_entry["present_sittings"]),
+                    "occurrences": count,
+                    "readable_denominator": denominator,
+                    "indeterminate_count": uncertain,
+                    "ratio": f"{count}/{denominator}" if denominator else INSUFFICIENT_EVIDENCE,
+                    "summary": _format_frequency_summary(count, denominator, uncertain, a_type),
+                    "present_sittings": sorted(matching),
                 })
 
             present_sittings: list[str] = []
@@ -1142,20 +1160,11 @@ def build_frequency_matrix(
             years: list[int] = []
             for a in members:
                 sid = str(a.get("sitting_id") or a.get("canonical_assessment_id") or "").strip()
-                readability = _assessment_readability(a, readability_by_assessment, unreadable_sources)
                 if sid in union_present:
                     present_sittings.append(sid)
                     if isinstance(a.get("year"), int):
                         years.append(a["year"])
-                    for fid in fids:
-                        for q in qs_by_fam_sit.get((fid, sid), ()):
-                            qid = str(q.get("canonical_id") or "")
-                            if qid:
-                                seen_qids.add(qid)
-                            loc = str(q.get("source_locator") or "").strip()
-                            if loc:
-                                topic_locators.add(loc)
-                elif readability == "readable":
+                elif sid in readable_members:
                     absent_sittings.append(sid)
                 else:
                     indeterminate_sittings.append(sid)
@@ -2205,7 +2214,9 @@ def rank_priorities(
         needs_transfer = any(b.get("transfer_training_required") for b in fam_bridges)
 
         reasons: list[str] = []
-        if is_recurring:
+        if present_sittings > 1 and len(f_entry.get("cohorts") or []) > 1:
+            reasons.append("recurring within comparable exams" if is_recurring else "observed in separate cohorts")
+        elif is_recurring:
             reasons.append(f"recurring across {present_sittings} of {readable_sittings} readable sitting(s)")
         elif present_sittings == 1:
             reasons.append("observed once (single observation; not claimed as recurring)")
@@ -3155,6 +3166,8 @@ _PRIORITY_TIERS = {
 
 # Match whole generated clauses in saved priorities. Leave editorial reasons intact.
 _PRIORITY_REASONS = (
+    (r"recurring within comparable exams", "récurrent dans des examens comparables", "متكرر في امتحانات قابلة للمقارنة"),
+    (r"observed in separate cohorts", "observé dans des groupes distincts", "ظهر في مجموعات منفصلة"),
     (r"recurring across (\d+) of (\d+) readable sitting\(s\)",
      "récurrent dans {} examens lisibles sur {}", "متكرر في {} من أصل {} امتحانات مقروءة"),
     (r"observed once \(single observation; not claimed as recurring\)",
@@ -3208,6 +3221,30 @@ def exclusion_detail(reason: str, language: str) -> str:
     if reason.strip() in {"", "excluded", "excluded by exam guidance", "excluded by upcoming exam guidance"}:
         return _REPORT_TEXT[language]["default_excl_reason"]
     return reason
+
+
+def _recurrence_rows(entry: dict[str, Any]) -> list[dict[str, Any]]:
+    """Only comparable sittings share a ratio. Older products may only have totals."""
+    cohorts = entry.get("cohorts") or []
+    rows = []
+    for cohort in cohorts or [{}]:
+        present = int(cohort.get("occurrences", entry.get("total_present_sittings", 0)))
+        readable = int(cohort.get("readable_denominator", entry.get("total_readable_sittings", 0)))
+        row = {
+            "present_sittings": present,
+            "readable_sittings": readable,
+            "indeterminate_sittings": int(cohort.get("indeterminate_count", entry.get("total_indeterminate_sittings", 0))),
+            "ratio": f"{present}/{readable}" if readable else INSUFFICIENT_EVIDENCE,
+        }
+        if len(cohorts) > 1:
+            row["cohort"] = " / ".join(str(cohort[key]) for key in ("assessment_type", "instructor", "syllabus_period"))
+        rows.append(row)
+    return rows
+
+
+def _recurrence_summary(entry: dict[str, Any]) -> dict[str, Any]:
+    rows = _recurrence_rows(entry)
+    return rows[0] if len(rows) == 1 else {"cohorts": rows}
 
 
 def render_module_exam_patterns_md(
@@ -3380,25 +3417,28 @@ def render_module_exam_patterns_md(
                 )
         return md
 
+    def _ratios(entry: dict[str, Any], *, topic: bool):
+        rtl, labels = (sum_rtl, tx_s) if topic else (base_rtl, tx)
+        for row in _recurrence_rows(entry):
+            prefix = _tok(_sanitize_md_inline(row["cohort"]), rtl=rtl) + ": " if "cohort" in row else ""
+            if not row["readable_sittings"]:
+                ratio = labels["ratio_insufficient"]
+            elif rtl:
+                ratio = f"{markdown_lint.bidi_isolate_ltr(row['ratio'])} امتحانات"
+            else:
+                ratio = labels["ratio"].format(pres=row["present_sittings"], read=row["readable_sittings"])
+            indet = row["indeterminate_sittings"]
+            suffix = labels["indet_excl" if topic else "indet_paren"].format(indet=_tok(str(indet), rtl=rtl)) if indet else ""
+            yield prefix + (f"**{ratio}**" if topic else ratio) + suffix
+
     # Topic historical recurrence summary (union of distinct comparable sittings)
     if by_topic_freq:
         lines.extend([_heading("##", tx_h["h_hist_by_topic"]), ""])
         for tid in sorted(by_topic_freq.keys()):
             te = by_topic_freq[tid] or {}
             title = _tok(_sanitize_md_inline(str(te.get("title") or tid)), rtl=sum_rtl)
-            pres = int(te.get("total_present_sittings", 0))
-            read = int(te.get("total_readable_sittings", 0))
-            indet = int(te.get("total_indeterminate_sittings", 0))
-            if read > 0:
-                if sum_rtl:
-                    ratio_txt = f"{markdown_lint.bidi_isolate_ltr(f'{pres}/{read}')} امتحانات"
-                else:
-                    ratio_txt = tx_s["ratio"].format(pres=pres, read=read)
-            else:
-                ratio_txt = tx_s["ratio_insufficient"]
-            indet_tok = markdown_lint.bidi_isolate_ltr(str(indet)) if sum_rtl else str(indet)
-            indet_txt = tx_s["indet_excl"].format(indet=indet_tok) if indet > 0 else ""
-            lines.append(_bullet(f"{title}: **{ratio_txt}**{indet_txt}", rtl=sum_rtl))
+            for ratio in _ratios(te, topic=True):
+                lines.append(_bullet(f"{title}: {ratio}", rtl=sum_rtl))
         lines.append("")
 
     # Question types (including excluded ones so history stays truthful)
@@ -3427,20 +3467,6 @@ def render_module_exam_patterns_md(
             str(pri.get("tier_reason") or tx["default_tier_reason"]), base_lang
         ))
         topic_ids = sorted({str(t).strip() for t in (pri.get("topic_ids") or fam.get("topic_ids") or ()) if str(t).strip()})
-
-        pres = int(f_entry.get("total_present_sittings", 0))
-        read = int(f_entry.get("total_readable_sittings", 0))
-        indet = int(f_entry.get("total_indeterminate_sittings", 0))
-        if read > 0:
-            if base_rtl:
-                ratio_txt = f"{markdown_lint.bidi_isolate_ltr(f'{pres}/{read}')} امتحانات"
-            else:
-                ratio_txt = tx["ratio"].format(pres=pres, read=read)
-        else:
-            ratio_txt = tx["ratio_insufficient"]
-        if indet > 0:
-            indet_tok = markdown_lint.bidi_isolate_ltr(str(indet)) if base_rtl else str(indet)
-            ratio_txt += tx["indet_paren"].format(indet=indet_tok)
 
         sittings_set: set[str] = set()
         years_set: set[int] = set()
@@ -3500,7 +3526,8 @@ def render_module_exam_patterns_md(
         if topic_ids:
             lines.append(_bullet(tx["topic"].format(value=tx["sep"].join(_tok(_sanitize_md_inline(t)) for t in topic_ids))))
         lines.append(_bullet(tx["priority"].format(tier=_tok(tier), reason=_tok(tier_reason))))
-        lines.append(_bullet(tx["hist_evidence"].format(ratio=ratio_txt)))
+        for ratio in _ratios(f_entry, topic=False):
+            lines.append(_bullet(tx["hist_evidence"].format(ratio=ratio)))
         if years_set:
             yrs_val = ", ".join(str(y) for y in sorted(years_set))
             lines.append(_bullet(tx["years"].format(value=_tok(yrs_val))))
@@ -3879,10 +3906,7 @@ def build_study_plan(
                 "reason": excl_reason,
                 "excluded_by_guidance": bool(tid in g_excl_topics or any(p.get("guidance_excluded") for p in t_fams)),
                 "historical_recurrence": (
-                    {
-                        "present_sittings": t_freq.get("total_present_sittings", 0),
-                        "readable_sittings": t_freq.get("total_readable_sittings", 0),
-                    }
+                    _recurrence_summary(t_freq)
                     if (not is_no_exam and t_freq)
                     else UNAVAILABLE
                 ),
@@ -3908,7 +3932,7 @@ def build_study_plan(
             best_rank = min((int(p.get("rank", 999)) for p in t_fams), default=999)
             return (0 if g_emph else 1, best_tier, cm_emph, best_rank, tid)
         present = int(t_freq.get("total_present_sittings", 0))
-        recurring = 0 if (present >= 2 or any(((by_family_freq.get(str(p.get("family_id") or "")) or {}).get("is_recurring_any_cohort")) for p in t_fams)) else 1
+        recurring = 0 if t_freq.get("is_recurring_any_cohort", present >= 2) else 1
         best_rank = min((int(p.get("rank", 999)) for p in t_fams), default=999)
         return (0 if g_emph else 1, recurring, -present, best_rank, tid)
 
@@ -3926,7 +3950,7 @@ def build_study_plan(
                 core_seed.add(tid)
         else:
             present = int(t_freq.get("total_present_sittings", 0))
-            is_rec = present >= 2 or any(bool((by_family_freq.get(str(p.get("family_id") or "")) or {}).get("is_recurring_any_cohort")) for p in t_fams)
+            is_rec = t_freq.get("is_recurring_any_cohort", present >= 2)
             is_comb = any(bool(p.get("is_combined")) for p in t_fams)
             is_weak = any((p.get("factors") or {}).get("current_mastery") == "weak" for p in t_fams)
             if g_emph or is_rec or is_comb or is_weak:
@@ -4183,7 +4207,10 @@ def build_study_plan(
             for p in t_fams:
                 fid = str(p.get("family_id") or "")
                 f_label = str(p.get("label") or fid)
-                distinct_qs = _select_distinct_exam_questions(qs_by_fid.get(fid, []))
+                distinct_qs = _select_distinct_exam_questions([
+                    q for q in qs_by_fid.get(fid, [])
+                    if tid in (_effective_topic_ids(q) or [tid])
+                ])
                 if not distinct_qs:
                     continue
                 for idx, q in enumerate(distinct_qs):
@@ -4219,26 +4246,27 @@ def build_study_plan(
             recurrence_summary: Any = UNAVAILABLE
             qt_counts: list[dict[str, Any]] = []
         else:
-            t_present = int(t_freq.get("total_present_sittings", 0))
-            t_readable = int(t_freq.get("total_readable_sittings", 0))
-            t_indet = int(t_freq.get("total_indeterminate_sittings", 0))
-            recurrence_summary = {
-                "present_sittings": t_present,
-                "readable_sittings": t_readable,
-                "indeterminate_sittings": t_indet,
-                "ratio": f"{t_present}/{t_readable}" if t_readable > 0 else INSUFFICIENT_EVIDENCE,
-            }
+            recurrence_summary = _recurrence_summary(t_freq)
             qt_counts = []
-            for p in t_fams:
-                fid = str(p.get("family_id") or "")
-                fe = by_family_freq.get(fid) or {}
-                qt_counts.append({
-                    "family_id": fid,
-                    "label": str(p.get("label") or fid),
-                    "present_sittings": int(fe.get("total_present_sittings", 0)),
-                    "readable_sittings": int(fe.get("total_readable_sittings", 0)),
-                    "guidance_emphasized": bool(p.get("guidance_emphasized")),
-                })
+            rows = recurrence_summary.get("cohorts", [recurrence_summary])
+            for row, cohort in zip(rows, t_freq.get("cohorts") or [{}]):
+                types = {qt["family_id"]: qt for qt in cohort.get("question_types", [])}
+                counts = []
+                for p in t_fams:
+                    fid = str(p.get("family_id") or "")
+                    qt = types.get(fid, {})
+                    fe = {} if cohort else (by_family_freq.get(fid) or {})
+                    counts.append({
+                        "family_id": fid,
+                        "label": str(p.get("label") or fid),
+                        "present_sittings": int(qt.get("occurrences", fe.get("total_present_sittings", 0))),
+                        "readable_sittings": int(qt.get("readable_denominator", fe.get("total_readable_sittings", 0))),
+                        "guidance_emphasized": bool(p.get("guidance_emphasized")),
+                    })
+                if "cohort" in row:
+                    row["question_types"] = counts
+                else:
+                    qt_counts = counts
 
         guidance_notes: list[str] = []
         if tid in g_emph_topics or any(p.get("guidance_emphasized") for p in t_fams):
@@ -4543,15 +4571,9 @@ def build_planner_brief(
     topic_recurrence: dict[str, Any] = {}
     for tid, t_entry in by_topic_freq.items():
         if isinstance(t_entry, dict):
-            present = int(t_entry.get("total_present_sittings", 0))
-            readable = int(t_entry.get("total_readable_sittings", 0))
-            indet = int(t_entry.get("total_indeterminate_sittings", 0))
             topic_recurrence[tid] = {
                 "title": t_entry.get("title", tid),
-                "present_sittings": present,
-                "readable_sittings": readable,
-                "indeterminate_sittings": indet,
-                "ratio": f"{present}/{readable}" if readable > 0 else INSUFFICIENT_EVIDENCE,
+                **_recurrence_summary(t_entry),
                 "excluded_by_guidance": bool(t_entry.get("excluded_by_guidance")),
             }
 

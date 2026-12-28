@@ -78,7 +78,13 @@ def bidi_format_mixed(text: str, *, rtl: bool) -> str:
     if not rtl or not text:
         return text
     stripped = strip_bidi_controls(text)
-    if has_latin_text(stripped) or (not has_arabic_text(stripped) and re.search(r"\d", stripped)):
+    if has_arabic_text(stripped):
+        # Leave the surrounding Arabic and punctuation in the paragraph direction.
+        return re.sub(
+            r"[A-Za-z0-9À-ÖØ-öø-ÿ]+(?:[ ._+/#–-]+[A-Za-z0-9À-ÖØ-öø-ÿ]+)*[+#]*",
+            lambda match: bidi_isolate_ltr(match.group()), stripped,
+        )
+    if has_latin_text(stripped) or re.search(r"\d", stripped):
         return bidi_isolate_ltr(stripped)
     return text
 

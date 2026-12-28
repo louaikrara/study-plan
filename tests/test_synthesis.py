@@ -1,9 +1,11 @@
 """Automated CI tests for evidence synthesis, denominators, TD/TP bridges, and traceability (B12, D02, D03, D04, D14)."""
 from __future__ import annotations
 
+import tempfile
+from pathlib import Path
 import unittest
 
-from scripts import curriculum, evidence, subject_state, synthesis
+from scripts import checklist, curriculum, evidence, subject_state, synthesis
 
 
 class TestPatternLabelValidation(unittest.TestCase):
@@ -289,6 +291,41 @@ class TestSharedMarksPreservation(unittest.TestCase):
 
 
 class TestFrequencyMatrix(unittest.TestCase):
+    def test_shared_family_credits_only_matching_questions_and_falls_back_for_untagged(self):
+        assessments = [{"canonical_assessment_id": sid, "type": "final"} for sid in "123"]
+        questions = [
+            {"canonical_id": str(i), "canonical_assessment_id": sid, "family_id": "F",
+             "topic_ids": tids, "source_locator": f"{i}.pdf"}
+            for i, (sid, tids) in enumerate([("1", ["A"]), ("1", ["A"]), ("2", ["B"]), ("3", [])])
+        ]
+        matrix = synthesis.build_frequency_matrix([{"family_id": "F", "topic_ids": ["A", "B"]}],
+                                                  assessments, questions)
+        row = matrix["by_topic"]["A"]["cohorts"][0]
+        self.assertEqual(row["present_sittings"], ["1", "3"])
+        self.assertEqual(row["source_locators"], ["0.pdf", "1.pdf", "3.pdf"])
+        self.assertEqual(row["question_types"][0]["ratio"], "2/3")
+        self.assertEqual(matrix["by_topic"]["B"]["cohorts"][0]["present_sittings"], ["2", "3"])
+        self.assertEqual(matrix["by_family"]["F"]["total_present_sittings"], 3)
+
+    def test_shared_family_plan_counts_and_examples_match_the_topic(self):
+        course = {"topics": [{"topic_id": tid, "title": tid} for tid in ("Trees", "Graphs")]}
+        records = {
+            "assessments": [{"canonical_assessment_id": sid, "type": "final"} for sid in "123"],
+            "question_bank": [
+                {"canonical_id": sid, "canonical_assessment_id": sid, "family_id": "F",
+                 "action": "trace", "technique": "traversal", "topic_ids": [tid],
+                 "source_locator": f"{sid}.pdf", "pages": [1, 1], "final_scope": "in_scope"}
+                for sid, tid in [("1", "Trees"), ("2", "Graphs"), ("3", "Trees")]
+            ],
+        }
+        products = synthesis.synthesize_evidence(records, course_map=course)
+        plan = synthesis.build_study_plan(products, course_map=course)
+        topics = {t["topic_id"]: t for t in plan["core_topics"] + plan["optional_topics"]}
+        self.assertEqual(topics["Trees"]["recurrence"]["ratio"], "2/3")
+        self.assertEqual(topics["Graphs"]["question_types"][0]["present_sittings"], 1)
+        self.assertEqual([t["source_locator"] for t in topics["Graphs"]["tasks"]
+                          if t["kind"] == "exam_practice"], ["2.pdf"])
+
     def test_b12_five_readable_finals_with_three_occurrences_and_two_indeterminate_scans(self) -> None:
         assessments = [
             {"canonical_assessment_id": f"A00{i}", "sitting_id": f"SIT00{i}", "year": 2019 + i, "type": "final", "instructor": "Prof. North", "course_edition": "current"}
@@ -354,7 +391,7 @@ class TestFrequencyMatrix(unittest.TestCase):
         assessments = [
             {"canonical_assessment_id": "A1", "sitting_id": "S1", "year": 2024, "type": "final", "instructor": "Prof. North", "course_edition": "2024"},
             {"canonical_assessment_id": "A2", "sitting_id": "S2", "year": 2024, "type": "resit", "instructor": "Prof. North", "course_edition": "2024"},
-            {"canonical_assessment_id": "A3", "sitting_id": "S3", "year": 2024, "type": "quiz", "instructor": "Prof. North", "course_edition": "2024"},
+            {"canonical_assessment_id": "A3", "sitting_id": "S3", "year": 2024, "assessment_type": "quiz", "instructor": "Prof. North", "course_edition": "2024"},
             {"canonical_assessment_id": "A4", "sitting_id": "S4", "year": 2023, "type": "final", "instructor": "Prof. South", "course_edition": "2024"},
             {"canonical_assessment_id": "A5", "sitting_id": "S5", "year": 2021, "type": "final", "instructor": "Prof. North", "course_edition": "2021-legacy"},
             {"canonical_assessment_id": "A6", "sitting_id": "S6", "year": 2025, "type": "final", "instructor": "Prof. North", "course_edition": "2024", "synthetic": True},
@@ -995,6 +1032,18 @@ class TestFrequencyMatrix(unittest.TestCase):
         self.assertEqual(finals_coh["years"], [2020, 2021, 2022, 2023, 2024])
         self.assertEqual(resit_coh["ratio"], "1/1")
         self.assertFalse(resit_coh["is_recurring"])
+
+        plan = synthesis.build_study_plan(products, course_map=course_map)
+        with tempfile.TemporaryDirectory() as tmp:
+            outputs, _ = checklist.render_module_outputs(module_name="OOP", study_plan=plan, root=Path(tmp),
+                                                      synthesis_products=products, output_language="english")
+        for name, body in outputs.items():
+            with self.subTest(name=name):
+                self.assertIn("5/6 exams", body)
+                self.assertIn("1/1 exams", body)
+                self.assertIn("resit", body)
+                self.assertNotIn("6/7 exams", body)
+                self.assertNotIn("6 of 7 readable", body)
 
         qt_map = {qt["family_id"]: qt["ratio"] for qt in finals_coh["question_types"]}
         self.assertEqual(

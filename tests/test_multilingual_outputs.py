@@ -600,8 +600,8 @@ class TestMultilingualModulePublication(unittest.TestCase):
                     self.assertNotIn("](", mobile_txt)
 
                     # Revision line directly below title remains machine-readable
-                    self.assertEqual(plan_md.splitlines()[1], "Revision: 1")
-                    self.assertEqual(mobile_txt.splitlines()[1], "Revision: 1")
+                    self.assertEqual(markdown_lint.strip_bidi_controls(plan_md.splitlines()[1]), "Revision: 1")
+                    self.assertEqual(markdown_lint.strip_bidi_controls(mobile_txt.splitlines()[1]), "Revision: 1")
 
                     # Link targets remain strictly intact and free of bidi controls
                     for content in (plan_md, report_md):
@@ -780,6 +780,27 @@ class TestMultilingualModulePublication(unittest.TestCase):
         res = checklist.validate_module_parity(bad_md, ok_txt)
         self.assertFalse(res["ok"])
         self.assertTrue(any("bidi" in v.lower() for v in res["violations"]))
+
+    def test_mixed_arabic_runs_and_nonbreaking_counts_preserve_revision(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            course, products, profile = _build_multilingual_fixture(root)
+            course["topics"][0]["title"] = "شرح Java OOP بالعربية"
+            products["frequency_matrix"]["by_topic"]["inheritance"]["title"] = course["topics"][0]["title"]
+            products["topic_priorities"]["priorities"][0]["label"] = "تتبّع Java أثناء التنفيذ"
+            plan = synthesis.build_study_plan(products, course_map=course, profile=profile)
+            outputs, _ = checklist.render_module_outputs(
+                module_name="POO", study_plan=plan, synthesis_products=products,
+                root=root, output_language="arabic", revision=12)
+            for name, body in outputs.items():
+                with self.subTest(name=name):
+                    self.assertIn("شرح \u2066Java OOP\u2069 بالعربية", body)
+                    self.assertIn("تتبّع \u2066Java\u2069 أثناء التنفيذ", body)
+                    if "plan" in name:
+                        self.assertEqual(body.splitlines()[1], "\u200f\u2066Revision: 12\u2069")
+                        self.assertEqual(progress.parse_checklist_progress(body)["revision"], 12)
+                        self.assertIn("\u20665\u2060×\u2069", body)
+                    _assert_balanced_bidi_isolates(self, body)
 
     def test_rtl_progress_sync_round_trip_and_language_switch(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

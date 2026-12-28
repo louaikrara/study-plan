@@ -855,6 +855,7 @@ def validate_stage1_return(
                 "subpart": None,
                 "granularity": "question_level",
                 "auto_emitted_question_level": True,
+                "topic_ids": copy.deepcopy(ex.get("topic_ids") or []),
                 "prompt": ex.get("prompt") or ex.get("description") or "",
                 "action": ex.get("action") or "",
                 "technique": ex.get("technique") or "",
@@ -1575,6 +1576,7 @@ def reconcile_stage2(
                 all_locators.add(str(s).strip())
             for s in (a.get("correction_sources") or ()):
                 all_locators.add(str(s).strip())
+            a_rec["type"] = a.get("type") or a.get("assessment_type")
             all_assessments.append(a_rec)
         for ex in acc.get("exercises") or ():
             s = _extract_locator_str(ex.get("source_locator"))
@@ -2129,6 +2131,7 @@ def reconcile_stage2(
             "duration_minutes": a.get("duration_minutes", a.get("duration")),
             "instructor": a.get("instructor"),
             "course_edition": a.get("course_edition"),
+            "syllabus_period": a.get("syllabus_period"),
             "total_marks": a.get("total_marks"),
             "statement_sources": stmt_srcs,
             "correction_sources": corr_srcs,
@@ -2249,7 +2252,7 @@ def reconcile_stage2(
             "provisional_scope": sq.get("provisional_scope", "unresolved"),
             "final_scope": "unresolved",
             "scope_reason": sq.get("scope_reason", "awaiting final course_map"),
-            "topic_ids": [],
+            "topic_ids": copy.deepcopy(sq["topic_ids"]) if isinstance(sq.get("topic_ids"), list) else [],
             "family_id": None,
             "variant_id": None,
             "prerequisites": [],
@@ -2440,7 +2443,10 @@ def _reclassify_against_course_map(
             continue
 
         # 2. Check explicit exclusions and excluded topics (overrides worker provisional in_scope)
-        excl_detail = _match_exclusion_detail(q_tokens, tech_norm, excluded_topics, explicit_exclusions)
+        assigned = {
+            tid.strip() for tid in q["topic_ids"] if _is_nonempty_str(tid) and tid.strip() in topics_by_id
+        }
+        excl_detail = _match_exclusion_detail(q_tokens, tech_norm, excluded_topics, explicit_exclusions, assigned)
         if excl_detail is not None:
             excl_reason = excl_detail["reason"]
             excl_source = excl_detail["exclusion_source"]
@@ -2476,12 +2482,13 @@ def _reclassify_against_course_map(
             })
             continue
 
-        # 3. Match against in-scope topics (required_methods first, then title tokens)
-        matched_topics: list[dict[str, Any]] = []
-        for t in in_scope_topics:
-            req_methods = {_norm_method(str(m)) for m in (t.get("required_methods") or ()) if _is_nonempty_str(m)}
-            if tech_norm and tech_norm in req_methods:
-                matched_topics.append(t)
+        # 3. Prefer known question assignments over shared methods or title words.
+        matched_topics = [t for t in in_scope_topics if t.get("topic_id") in assigned]
+        if not matched_topics:
+            for t in in_scope_topics:
+                req_methods = {_norm_method(str(m)) for m in (t.get("required_methods") or ()) if _is_nonempty_str(m)}
+                if tech_norm and tech_norm in req_methods:
+                    matched_topics.append(t)
         if not matched_topics:
             for t in in_scope_topics:
                 title_toks = _tokenize_text(str(t.get("title") or ""))
@@ -2531,11 +2538,16 @@ def _match_exclusion_detail(
     tech_norm: str,
     excluded_topics: list[dict[str, Any]],
     explicit_exclusions: list[dict[str, Any]],
+    assigned: set[str] | None = None,
 ) -> dict[str, Any] | None:
     for t in excluded_topics:
         req = {_norm_method(str(m)) for m in (t.get("required_methods") or ()) if _is_nonempty_str(m)}
         title_toks = _tokenize_text(str(t.get("title") or ""))
-        if (tech_norm and tech_norm in req) or (title_toks and title_toks.issubset(q_tokens)):
+        if assigned:
+            matches = t.get("topic_id") in assigned
+        else:
+            matches = (tech_norm and tech_norm in req) or (title_toks and title_toks.issubset(q_tokens))
+        if matches:
             by_guidance = _is_guidance_rule(t)
             return {
                 "reason": str(t.get("exclusion_reason") or f"excluded topic {t.get('topic_id')}"),

@@ -1631,6 +1631,17 @@ def _format_topic_recurrence_line(
         line = tx["rec_no_exam"]
         return markdown_lint.bidi_rtl_line(line) if rtl else line
     rec = topic_block.get("recurrence")
+    if isinstance(rec, dict) and rec.get("cohorts"):
+        lines = []
+        for row in rec["cohorts"]:
+            label = markdown_lint.bidi_format_mixed(_sanitize_module_text(row["cohort"]), rtl=rtl)
+            detail = _format_topic_recurrence_line(
+                {"recurrence": row, "question_types": row["question_types"]},
+                is_no_exam=False, is_unusable=is_unusable, bold=bold, lang=lang,
+            )
+            line = f"{label}: {detail}"
+            lines.append(markdown_lint.bidi_rtl_line(line) if rtl else line)
+        return "\n".join(lines)
     if is_unusable or not isinstance(rec, dict) or int(rec.get("readable_sittings", 0)) <= 0:
         line = tx["rec_unusable"]
         return markdown_lint.bidi_rtl_line(line) if rtl else line
@@ -1649,10 +1660,9 @@ def _format_topic_recurrence_line(
             q_pres = int(qt.get("present_sittings", 0))
             if q_label:
                 if rtl:
-                    if markdown_lint.has_latin_text(q_label):
-                        parts.append(markdown_lint.bidi_isolate_ltr(f"{q_label} {q_pres}×"))
-                    else:
-                        parts.append(f"{q_label} {markdown_lint.bidi_isolate_ltr(f'{q_pres}×')}")
+                    label = markdown_lint.bidi_format_mixed(q_label, rtl=True)
+                    count = markdown_lint.bidi_isolate_ltr(f"{q_pres}\u2060×")
+                    parts.append(f"{label} {count}")
                 else:
                     parts.append(f"{q_label} {q_pres}×")
     joined = " · ".join(parts)
@@ -1996,8 +2006,9 @@ def render_module_outputs(
     strat_disp = markdown_lint.bidi_format_mixed(strategy_label, rtl=base_rtl)
     title = _base_line(tx["title"].format(module=mod_disp, strategy=strat_disp))
 
-    plan_lines: list[str] = [f"# {title}", f"Revision: {revision}", ""]
-    mobile_lines: list[str] = [title, f"Revision: {revision}", ""]
+    revision_line = _base_line(markdown_lint.bidi_format_mixed(f"Revision: {revision}", rtl=base_rtl))
+    plan_lines: list[str] = [f"# {title}", revision_line, ""]
+    mobile_lines: list[str] = [title, revision_line, ""]
 
     if lang_cfg["mode"] == "custom" and lang_cfg["mix_instructions"]:
         mix_disp = markdown_lint.bidi_format_mixed(_sanitize_module_text(lang_cfg["mix_instructions"]), rtl=base_rtl)
@@ -2075,16 +2086,18 @@ def render_module_outputs(
                 rtl=base_rtl,
             )
             hist = ex.get("historical_recurrence")
-            if isinstance(hist, dict) and int(hist.get("readable_sittings", 0)) > 0:
-                if base_rtl:
-                    ratio_tok = markdown_lint.bidi_isolate_ltr(f"{hist['present_sittings']}/{hist['readable_sittings']}")
-                    hist_txt = f" (تاريخيًا: {ratio_tok} امتحانات)"
-                else:
-                    hist_txt = tx["hist_suffix"].format(
-                        present=hist["present_sittings"], readable=hist["readable_sittings"]
-                    )
-            else:
-                hist_txt = ""
+            hist_txt = ""
+            if isinstance(hist, dict):
+                for row in hist.get("cohorts", [hist]):
+                    if not row.get("readable_sittings"):
+                        continue
+                    if "cohort" in row:
+                        hist_txt += " " + markdown_lint.bidi_format_mixed(_sanitize_module_text(row["cohort"]), rtl=base_rtl)
+                    if base_rtl:
+                        ratio_tok = markdown_lint.bidi_isolate_ltr(f"{row['present_sittings']}/{row['readable_sittings']}")
+                        hist_txt += f" (تاريخيًا: {ratio_tok} امتحانات)"
+                    else:
+                        hist_txt += tx["hist_suffix"].format(present=row["present_sittings"], readable=row["readable_sittings"])
             body = _base_line(f"{ex_title}: {ex_reason}{hist_txt}")
             plan_lines.append(f"- {body}")
             mobile_lines.append(f"- {body}")
