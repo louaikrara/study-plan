@@ -444,6 +444,554 @@ class TestStudyPlanWorkflow(unittest.TestCase):
             self.assertIn("**Missing foundation:** Supplied materials skip pointer basics", plan_md2)
             self.assertTrue(checklist.validate_module_parity(plan_md2, (root / "Trees plan mobile.txt").read_text(encoding="utf-8"))["ok"])
 
+    def test_mastered_topic_with_disjoint_readings_preserves_checked_passage_justifications_and_recurrence(self):
+        from tests.publication_fixture import review_for_publication
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "Architecture"
+            course_01 = "Courses/Course 01 [Binary].pdf"
+            course_02 = "Courses/Course 02.pdf"
+            td_01 = "TD/TD 01 [Bases].pdf"
+            exam_2024 = "Exams/2024 exam.pdf"
+            exam_2023 = "Exams/2023 exam.pdf"
+            for loc in (course_01, course_02, td_01, exam_2024, exam_2023):
+                p = root / loc
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(b"%PDF-1.4\n%" + loc.encode() + b"\n%%EOF\n")
+
+            inv = inventory.scan_inventory(root, write=True)
+            caps = make_base_capabilities(concurrency_cap=2)
+            form = intake.build_intake_form({}, inv, caps, root=root, persist=True)
+            parsed = intake.parse_intake_reply(
+                form,
+                "accept suggestions, execution autonomous, language English, instructor continuity: same teacher",
+                {},
+                caps,
+            )
+            validated = intake.validate_model_and_consent(
+                {**parsed["answers"], "roles": parsed["role_selections"]},
+                caps,
+                parsed["grants"],
+                consent=parsed["consent"],
+                has_courses=form["has_courses"],
+                has_td_tp=form["has_td_tp"],
+                has_exams=True,
+                needs_visual_escalation=form["needs_visual_escalation"],
+            )
+            self.assertTrue(validated["ok"], validated["blockers"])
+            profile = validated["effective_settings"]
+            profile["module_name"] = "Architecture"
+            state_dir = root / ".exam-prep"
+            subject_state.atomic_write_json(state_dir / "student-profile.json", profile)
+            intake.init_approval_gates(root, execution="autonomous", revision=1)
+
+            c01_id = inv["files"][course_01]["source_id"]
+            c02_id = inv["files"][course_02]["source_id"]
+            td01_id = inv["files"][td_01]["source_id"]
+            course_map = {
+                "schema_version": "1.2.0",
+                "topics": [
+                    {
+                        "topic_id": "intro_bases",
+                        "title": "Number bases",
+                        "source_id": c01_id,
+                        "locator": course_01,
+                        "pages": [1, 3],
+                        "passages": [
+                            {
+                                "passage_id": "radix-def",
+                                "source_id": c01_id,
+                                "locator": course_01,
+                                "pages": [1, 3],
+                                "section_heading": "Radix notation",
+                                "justification": {
+                                    "without_it": "SENTINEL_INTRO_BASES_RATIONALE: defines radix notation.",
+                                },
+                            }
+                        ],
+                        "prerequisites": [],
+                        "td_links": [],
+                    },
+                    {
+                        "topic_id": "binary_rep",
+                        "title": "Binary representation",
+                        "source_id": c01_id,
+                        "locator": course_01,
+                        "pages": [9, 20],
+                        "prerequisites": ["intro_bases"],
+                        "emphasized": True,
+                        "passages": [
+                            {
+                                "passage_id": "bin-conv",
+                                "source_id": c01_id,
+                                "locator": course_01,
+                                "pages": [9, 12],
+                                "section_heading": "Binary conversion",
+                                "justification": {
+                                    "without_it": "SENTINEL_BIN_CONV_RATIONALE: division-remainder steps needed for practice.",
+                                },
+                            },
+                            {
+                                "passage_id": "twos-comp",
+                                "source_id": c02_id,
+                                "locator": course_02,
+                                "pages": [3, 5],
+                                "worked_example": "Worked Example 2.4: Two's complement",
+                                "justification": {
+                                    "without_it": "SENTINEL_TWOS_COMP_RATIONALE: signed subtraction steps.",
+                                },
+                            },
+                        ],
+                        "bridging_exercises": [
+                            {
+                                "bridge_id": "br-bin-5",
+                                "source_id": td01_id,
+                                "locator": td_01,
+                                "pages": [1, 1],
+                                "exercise": "Warm-up 1",
+                                "title": "Convert 5 to binary",
+                            }
+                        ],
+                        "td_links": [
+                            {
+                                "td_id": "td01-intro",
+                                "source_id": td01_id,
+                                "locator": td_01,
+                                "pages": [1, 1],
+                                "exercise": "Exercise 0",
+                                "label": "Warm-up bases [intro]",
+                                "role": "foundation",
+                            },
+                            {
+                                "td_id": "td01-ex1",
+                                "source_id": td01_id,
+                                "locator": td_01,
+                                "pages": [2, 2],
+                                "exercise": "Exercise 1: Base conversions",
+                                "subpart": "parts (a)-(c)",
+                                "label": "Conversion binaire [ABR]",
+                            },
+                        ],
+                        "missing_foundations": [
+                            {
+                                "foundation": "positional weights",
+                                "detail": "Supplied materials skip positional weights; review before the exam task.",
+                                "dependent_task_kind": "exam_practice",
+                            }
+                        ],
+                    },
+                ],
+            }
+            reconciled = {
+                "assessments": [
+                    {
+                        "canonical_assessment_id": "ex-2024",
+                        "sitting_id": "ex-2024",
+                        "year": 2024,
+                        "assessment_type": "final",
+                        "instructor": "Prof A",
+                        "syllabus_period": "2023-2025",
+                        "readability": "readable",
+                        "statement_sources": [exam_2024],
+                        "source_locator": exam_2024,
+                    },
+                    {
+                        "canonical_assessment_id": "ex-2023",
+                        "sitting_id": "ex-2023",
+                        "year": 2023,
+                        "assessment_type": "final",
+                        "instructor": "Prof A",
+                        "syllabus_period": "2023-2025",
+                        "readability": "readable",
+                        "statement_sources": [exam_2023],
+                        "source_locator": exam_2023,
+                    },
+                ],
+                "question_bank": [
+                    {
+                        "canonical_id": "q-2024-1b",
+                        "canonical_assessment_id": "ex-2024",
+                        "sitting_id": "ex-2024",
+                        "year": 2024,
+                        "family_id": "signed_arith",
+                        "pattern_label": "Signed arithmetic",
+                        "topic_ids": ["binary_rep"],
+                        "prompt": "Compute 8-bit two's complement sum and flag overflow.",
+                        "action": "compute",
+                        "technique": "two's complement",
+                        "variant_id": "overflow",
+                        "constraints": [],
+                        "source_locator": exam_2024,
+                        "pages": [2, 2],
+                        "exercise": "Exercise 1",
+                        "subpart": "part (b)",
+                        "final_scope": "in_scope",
+                    },
+                    {
+                        "canonical_id": "q-2023-1a",
+                        "canonical_assessment_id": "ex-2023",
+                        "sitting_id": "ex-2023",
+                        "year": 2023,
+                        "family_id": "signed_arith",
+                        "pattern_label": "Signed arithmetic",
+                        "topic_ids": ["binary_rep"],
+                        "prompt": "Convert decimal values to 8-bit two's complement.",
+                        "action": "convert",
+                        "technique": "two's complement",
+                        "variant_id": "overflow",
+                        "constraints": [],
+                        "source_locator": exam_2023,
+                        "pages": [1, 1],
+                        "exercise": "Exercise 1",
+                        "subpart": "part (a)",
+                        "final_scope": "in_scope",
+                    },
+                ],
+                "exclusions": [],
+                "unreadable_sources": [],
+            }
+
+            products = synthesis.synthesize_evidence(reconciled, course_map=course_map, profile=profile, root=root, write=True)
+            freq_before = json.loads(json.dumps(products["frequency_matrix"]))
+            plan1 = synthesis.build_study_plan(products, course_map=course_map, profile=profile, root=root, write=True)
+            rec_before = json.loads(
+                json.dumps(next(b["recurrence"] for b in plan1["core_topics"] if b["topic_id"] == "binary_rep"))
+            )
+
+            review_for_publication(root)
+            pub1 = checklist.publish_module_outputs(
+                root, module_name="Architecture", study_plan=plan1, synthesis_products=products
+            )
+            self.assertTrue(pub1["ok"])
+            plan_md1 = (root / "Architecture plan.md").read_text(encoding="utf-8")
+            mob_txt1 = (root / "Architecture plan mobile.txt").read_text(encoding="utf-8")
+            self.assertIn("#page=9", plan_md1)
+            self.assertIn("#page=3", plan_md1)
+            self.assertIn("pp. 9–12, Binary conversion", plan_md1)
+            self.assertIn("pp. 3–5, Worked Example 2.4: Two's complement", plan_md1)
+            self.assertIn("Conversion binaire [ABR]", plan_md1)
+            self.assertIn("**Missing foundation:** Supplied materials skip positional weights", plan_md1)
+            self.assertIn("2/2 exams", plan_md1)
+            self.assertTrue(checklist.validate_module_parity(plan_md1, mob_txt1)["ok"])
+
+            t_intro_read = next(t for t in plan1["tasks"] if t["topic_id"] == "intro_bases" and t["kind"] == "read")
+            t_p1 = next(t for t in plan1["tasks"] if t.get("passage_id") == "bin-conv")
+            t_p2 = next(t for t in plan1["tasks"] if t.get("passage_id") == "twos-comp")
+            t_bridge = next(t for t in plan1["tasks"] if t["kind"] == "bridging")
+            t_found_td = next(t for t in plan1["tasks"] if t.get("item_id") == "td01-intro")
+            t_core_td = next(t for t in plan1["tasks"] if t.get("item_id") == "td01-ex1")
+            t_exam = next(t for t in plan1["tasks"] if t["kind"] == "exam_practice")
+
+            # Simulate planner-authored justification referencing both skipped intro tasks and retained practice.
+            course_map["topics"][1]["passages"][0]["justification"]["needed_by_task_ids"] = [
+                t_bridge["id"],
+                t_found_td["id"],
+                t_core_td["id"],
+                t_exam["id"],
+            ]
+
+            # Check only passage 1 on disk and import progress; callout must not become a note.
+            (root / "Architecture plan.md").write_text(
+                plan_md1.replace(f"- [ ] {t_p1['id']} ", f"- [x] {t_p1['id']} ", 1),
+                encoding="utf-8",
+            )
+            imp = progress.apply_import(root)
+            self.assertEqual(imp["merged_checked"], [t_p1["id"]])
+            self.assertEqual(imp["notes"], {})
+
+            # Declare mastery for both topics during a later update.
+            upd_reply = intake.parse_intake_reply(
+                form,
+                "I already know Binary representation, Number bases",
+                profile,
+                caps,
+            )
+            self.assertEqual(
+                upd_reply["answers"]["mastered_topics"],
+                ["Binary representation", "Number bases"],
+            )
+            profile2 = dict(profile, mastered_topics=upd_reply["answers"]["mastered_topics"])
+            subject_state.atomic_write_json(state_dir / "student-profile.json", profile2)
+
+            upd = updates.rescan_and_plan(root)
+            self.assertEqual(upd["classification"], "material")
+            self.assertEqual(upd["sources_to_extract"], [])
+
+            plan2 = synthesis.build_study_plan(
+                products, course_map=course_map, profile=profile2, previous_plan=plan1, root=root, write=True
+            )
+            on_disk2 = json.loads((state_dir / "planning" / "study-plan.json").read_text(encoding="utf-8"))
+            all_ids2 = {t["id"] for t in on_disk2["tasks"] + on_disk2["optional_tasks"]}
+
+            # Checked passage retains its exact ID and checked state; unchecked intro material is skipped.
+            self.assertIn(t_p1["id"], all_ids2)
+            p1_after = next(t for t in on_disk2["tasks"] if t["id"] == t_p1["id"])
+            self.assertTrue(p1_after.get("checked"))
+            self.assertEqual(p1_after["passage_id"], "bin-conv")
+            for skipped in (t_intro_read, t_p2, t_bridge, t_found_td):
+                self.assertNotIn(skipped["id"], all_ids2)
+            # Retained non-foundation practice remains intact.
+            self.assertIn(t_core_td["id"], all_ids2)
+            self.assertIn(t_exam["id"], all_ids2)
+            # Skipping all passages of a mastered topic must not fabricate missing_reading_evidence gaps.
+            spurious_read_gaps = [
+                g for g in on_disk2["gaps"]
+                if g.get("kind") == "missing_reading_evidence"
+                and g.get("target") in {"intro_bases", "binary_rep"}
+            ]
+            self.assertEqual(spurious_read_gaps, [])
+
+            # Private justifications accurately track only retained passages and live dependent task IDs.
+            just2 = on_disk2["reading_justifications"]
+            self.assertEqual(set(just2.keys()), {t_p1["id"]})
+            self.assertEqual(just2[t_p1["id"]]["needed_by_task_ids"], [t_core_td["id"], t_exam["id"]])
+            self.assertIn("SENTINEL_BIN_CONV_RATIONALE", just2[t_p1["id"]]["without_it"])
+
+            # Reviewer bundle exposes updated justifications and reading_minimality area.
+            brief2 = synthesis.build_planner_brief(products, profile=profile2, study_plan=plan2, root=root, write=True)
+            dispatch2 = review_flow.prepare_planner_dispatch(root, brief=brief2, capabilities=caps, revision=2, write=True)
+            draft2 = {
+                "author_role": "fresh_planner",
+                "planning_mode": "simplified",
+                "complete": True,
+                "study_plan": plan2,
+                "omissions": [],
+                "tradeoffs": ["Mastered intro passages skipped while retaining checked passage."],
+            }
+            manifest = subject_state.StateManifest(root)
+            st = manifest.load()
+            st.setdefault("approvals", {})["draft"] = {"revision": 2, "status": "approved", "note": "ok"}
+            manifest.save(st)
+            bundle2 = review_flow.prepare_reviewer_bundle(
+                root,
+                draft=draft2,
+                student_requirements=profile2,
+                course_map=course_map,
+                evidence_products=products,
+                raw_subparts=[],
+                revision=2,
+                planner_context_id=dispatch2["context_id"],
+                simplified_planning=True,
+                write=True,
+            )
+            self.assertIn("reading_minimality", bundle2["review_instructions"]["challenge_areas"])
+            self.assertNotIn("strategy_fit", bundle2["review_instructions"]["challenge_areas"])
+            self.assertEqual(set(bundle2["reading_justifications"].keys()), {t_p1["id"]})
+            self.assertEqual(
+                bundle2["reading_justifications"][t_p1["id"]]["needed_by_task_ids"],
+                [t_core_td["id"], t_exam["id"]],
+            )
+
+            # Historical recurrence stays untouched.
+            self.assertEqual(products["frequency_matrix"], freq_before)
+            rec_after = next(b["recurrence"] for b in on_disk2["core_topics"] if b["topic_id"] == "binary_rep")
+            self.assertEqual(rec_after, rec_before)
+
+            # Republish and verify desktop/mobile outputs, parity, inline gap, and zero leakage.
+            review_for_publication(root)
+            pub2 = checklist.publish_module_outputs(
+                root, module_name="Architecture", study_plan=plan2, synthesis_products=products
+            )
+            self.assertTrue(pub2["ok"])
+            self.assertIn(t_p1["id"], pub2["preserved_checked"])
+            plan_md2 = (root / "Architecture plan.md").read_text(encoding="utf-8")
+            mob_txt2 = (root / "Architecture plan mobile.txt").read_text(encoding="utf-8")
+            self.assertIn(f"- [x] {t_p1['id']} ", plan_md2)
+            self.assertIn(f"[x] {t_p1['id']} ", mob_txt2)
+            self.assertIn("pp. 9–12, Binary conversion", plan_md2)
+            self.assertIn("#page=9", plan_md2)
+            self.assertIn("Conversion binaire [ABR]", plan_md2)
+            self.assertIn("2/2 exams", plan_md2)
+            self.assertIn("**Missing foundation:** Supplied materials skip positional weights", plan_md2)
+            self.assertIn("Missing foundation: Supplied materials skip positional weights", mob_txt2)
+            for skipped in (t_intro_read, t_p2, t_bridge, t_found_td):
+                self.assertNotIn(f" {skipped['id']} ", plan_md2)
+                self.assertNotIn(f" {skipped['id']} ", mob_txt2)
+            self.assertTrue(checklist.validate_module_parity(plan_md2, mob_txt2)["ok"])
+            for fname in pub2["published_files"]:
+                body = (root / fname).read_text(encoding="utf-8")
+                self.assertNotIn("needed_by_task_ids", body)
+                self.assertNotIn("without_it", body)
+                for sentinel in (
+                    "SENTINEL_INTRO_BASES_RATIONALE",
+                    "SENTINEL_BIN_CONV_RATIONALE",
+                    "SENTINEL_TWOS_COMP_RATIONALE",
+                ):
+                    self.assertNotIn(sentinel, body)
+
+    def test_mastered_topic_legacy_single_read_upgrade_with_disjoint_passages_retains_checked_match(self):
+        from tests.publication_fixture import review_for_publication
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "Architecture"
+            course_01 = "Courses/Course 01 [Binary].pdf"
+            course_02 = "Courses/Course 02.pdf"
+            exam_2024 = "Exams/2024 exam.pdf"
+            for loc in (course_01, course_02, exam_2024):
+                p = root / loc
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(b"%PDF-1.4\n%" + loc.encode() + b"\n%%EOF\n")
+
+            inv = inventory.scan_inventory(root, write=True)
+            c01_id = inv["files"][course_01]["source_id"]
+            c02_id = inv["files"][course_02]["source_id"]
+            course_map = {
+                "schema_version": "1.2.0",
+                "topics": [
+                    {
+                        "topic_id": "binary_rep",
+                        "title": "Binary representation",
+                        "source_id": c01_id,
+                        "locator": course_01,
+                        "pages": [9, 20],
+                        "prerequisites": [],
+                        "emphasized": True,
+                        "passages": [
+                            {
+                                "passage_id": "bin-conv",
+                                "source_id": c01_id,
+                                "locator": course_01,
+                                "pages": [9, 12],
+                                "section_heading": "Binary conversion",
+                                "justification": {
+                                    "without_it": "SENTINEL_LEGACY_BIN_CONV: radix steps required before exam task.",
+                                },
+                            },
+                            {
+                                "passage_id": "twos-comp",
+                                "source_id": c02_id,
+                                "locator": course_02,
+                                "pages": [3, 5],
+                                "worked_example": "Worked Example 2.4: Two's complement",
+                                "justification": {
+                                    "without_it": "SENTINEL_LEGACY_TWOS_COMP: signed subtraction steps.",
+                                },
+                            },
+                        ],
+                        "td_links": [],
+                    }
+                ],
+            }
+            reconciled = {
+                "assessments": [
+                    {
+                        "canonical_assessment_id": "ex-2024",
+                        "sitting_id": "ex-2024",
+                        "year": 2024,
+                        "assessment_type": "final",
+                        "instructor": "Prof A",
+                        "syllabus_period": "2023-2025",
+                        "readability": "readable",
+                        "statement_sources": [exam_2024],
+                        "source_locator": exam_2024,
+                    }
+                ],
+                "question_bank": [
+                    {
+                        "canonical_id": "q-2024-1b",
+                        "canonical_assessment_id": "ex-2024",
+                        "sitting_id": "ex-2024",
+                        "year": 2024,
+                        "family_id": "signed_arith",
+                        "pattern_label": "Signed arithmetic",
+                        "topic_ids": ["binary_rep"],
+                        "prompt": "Compute 8-bit two's complement sum.",
+                        "action": "compute",
+                        "technique": "two's complement",
+                        "variant_id": "overflow",
+                        "constraints": [],
+                        "source_locator": exam_2024,
+                        "pages": [2, 2],
+                        "exercise": "Exercise 1",
+                        "subpart": "part (b)",
+                        "final_scope": "in_scope",
+                    }
+                ],
+                "exclusions": [],
+                "unreadable_sources": [],
+            }
+            products = synthesis.synthesize_evidence(reconciled, course_map=course_map, write=False)
+            freq_before = json.loads(json.dumps(products["frequency_matrix"]))
+            prev_plan = {
+                "schema_version": "1.2.0",
+                "planning_mode": "simplified",
+                "tasks": [
+                    {
+                        "id": "T07",
+                        "task_key": "read:binary_rep",
+                        "kind": "read",
+                        "section": "core",
+                        "topic_id": "binary_rep",
+                        "title": "Read Binary representation",
+                        "source_id": c01_id,
+                        "source_locator": course_01,
+                        "pages": [9, 12],
+                    }
+                ],
+                "optional_tasks": [],
+                "task_id_map": {"read:binary_rep": "T07"},
+            }
+            base = subject_state.ensure_state_dir(root)
+            progress.save_progress(
+                base,
+                {
+                    "schema_version": subject_state.SCHEMA_VERSION,
+                    "exported_revision": 1,
+                    "exported_checked": ["T07"],
+                    "undo_revisions": {},
+                    "undo_history": [],
+                    "notes": {},
+                    "conflicts": [],
+                    "attempt_history": [],
+                    "task_id_map": {"read:binary_rep": "T07"},
+                },
+            )
+            profile = {
+                "module_name": "Architecture",
+                "output_language": "english",
+                "mastered_topics": ["Binary representation"],
+            }
+            rebuilt = synthesis.build_study_plan(
+                products,
+                course_map=course_map,
+                profile=profile,
+                previous_plan=prev_plan,
+                root=root,
+                write=True,
+            )
+            reads = [t for t in rebuilt["tasks"] if t["kind"] == "read"]
+            exam_tasks = [t for t in rebuilt["tasks"] if t["kind"] == "exam_practice"]
+            self.assertEqual([t["id"] for t in reads], ["T07"])
+            self.assertEqual(reads[0]["passage_id"], "bin-conv")
+            self.assertTrue(reads[0].get("checked"))
+            self.assertEqual(len(exam_tasks), 1)
+            self.assertEqual(rebuilt["reading_justifications"].keys(), {"T07"})
+            self.assertEqual(rebuilt["reading_justifications"]["T07"]["needed_by_task_ids"], [exam_tasks[0]["id"]])
+            self.assertEqual(products["frequency_matrix"], freq_before)
+            self.assertFalse(
+                any(g.get("kind") == "missing_reading_evidence" for g in rebuilt["gaps"])
+            )
+
+            review_for_publication(root)
+            pub = checklist.publish_module_outputs(
+                root, module_name="Architecture", study_plan=rebuilt, synthesis_products=products
+            )
+            self.assertTrue(pub["ok"])
+            self.assertIn("T07", pub["preserved_checked"])
+            plan_md = (root / "Architecture plan.md").read_text(encoding="utf-8")
+            mob_txt = (root / "Architecture plan mobile.txt").read_text(encoding="utf-8")
+            self.assertIn("- [x] T07 ", plan_md)
+            self.assertIn("[x] T07 ", mob_txt)
+            self.assertIn("pp. 9–12, Binary conversion", plan_md)
+            self.assertNotIn("Worked Example 2.4: Two's complement", plan_md)
+            self.assertIn("1/1 exam", plan_md)
+            self.assertTrue(checklist.validate_module_parity(plan_md, mob_txt)["ok"])
+            for fname in pub["published_files"]:
+                body = (root / fname).read_text(encoding="utf-8")
+                self.assertNotIn("SENTINEL_LEGACY_BIN_CONV", body)
+                self.assertNotIn("SENTINEL_LEGACY_TWOS_COMP", body)
+
+
 
 class TestIntakeToDownstreamContracts(unittest.TestCase):
     def test_max_quality_self_scored_max_hints_and_answers_flow_end_to_end(self) -> None:

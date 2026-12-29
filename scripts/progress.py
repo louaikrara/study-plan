@@ -401,12 +401,21 @@ def legacy_task_labels(base: Path) -> dict[str, set[str]]:
 
 def match_legacy_tasks(labels: dict[str, set[str]], tasks: list[dict]) -> dict[str, str]:
     """Only unambiguous, reciprocal matches can carry a legacy ID into a new plan."""
+    read_counts: dict[str, int] = {}
+    for task in tasks:
+        if str(task.get("kind") or "").strip().casefold() == "read" and task.get("topic_id"):
+            r_tid = str(task["topic_id"]).strip().casefold()
+            read_counts[r_tid] = read_counts.get(r_tid, 0) + 1
     by_title: dict[str, list[str]] = {}
     for task in tasks:
         key = task.get("task_key")
         if not key:
             continue
         titles = {key, str(task.get("title") or "").strip().casefold()}
+        if str(task.get("kind") or "").strip().casefold() == "read" and task.get("topic_id"):
+            r_tid = str(task["topic_id"]).strip().casefold()
+            if read_counts.get(r_tid) == 1:
+                titles.add(f"read:{r_tid}")
         if task.get("kind") == "td_tp" and task.get("source_locator"):
             titles.add("solve " + Path(task["source_locator"]).stem.casefold())
         for title in titles:
