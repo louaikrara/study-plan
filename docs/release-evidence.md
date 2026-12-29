@@ -13,7 +13,7 @@ cmp dist/v2.0.0/SHA256SUMS.txt build/repeat/SHA256SUMS.txt
 python3 tools/audit_repo.py --dist-dir dist/v2.0.0
 ```
 
-The local ZIP contains the skill, references, Python helpers, metadata, assets and license files. The web ZIP contains only the browser skill, license and notice. The checksum list covers both ZIPs and both standalone prompts. Check the [manifest](../distribution-manifest.json) for exact membership.
+The local ZIP contains the skill, references, Python helpers, metadata, assets and license file. The web ZIP contains only the browser skill and license. The checksum list covers both ZIPs and both standalone prompts. Check the [manifest](../distribution-manifest.json) for exact membership.
 
 ## Live acceptance
 

@@ -33,13 +33,6 @@
       "release": true,
       "web_archive_path": "study-plan/LICENSE.txt"
     },
-    "NOTICE": {
-      "disposition": "legal",
-      "local": true,
-      "web": true,
-      "release": true,
-      "web_archive_path": "study-plan/NOTICE.txt"
-    },
     "agents/openai.yaml": {
       "disposition": "skill_metadata",
       "local": true,

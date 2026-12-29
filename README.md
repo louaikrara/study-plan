@@ -121,4 +121,4 @@ Install for a specific agent preset or a custom path:
 - [Architecture](docs/architecture.md), [verification evidence](docs/release-evidence.md) and [benchmark](docs/benchmark.md)
 - [Changes](CHANGELOG.md) and [contributing](CONTRIBUTING.md)
 
-This project is **source-available** under the [Study-Plan Source-Available Attribution and No-Sale License](LICENSE). Credit louaikrara when sharing. See [NOTICE](NOTICE).
+This project is licensed under the [MIT License](LICENSE).

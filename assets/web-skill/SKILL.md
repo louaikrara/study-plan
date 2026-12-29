@@ -46,4 +46,4 @@ Verify both copies against reviewed tasks and confirm no private justifications 
 
 On interruption stop at task boundaries. Give a private STUDY_HANDOFF.md with choices, source IDs, completed batches, progress, pending approvals and next step. End with CONTINUE: and a copyable instruction naming only missing or changed material.
 
-Source: louaikrara, https://github.com/louaikrara/study-plan — Study-Plan Source-Available Attribution and No-Sale License v1.0.
+Source: louaikrara, https://github.com/louaikrara/study-plan — MIT License.

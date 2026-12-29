@@ -7,7 +7,7 @@
   Requires no administrator privileges, supports paths with spaces, verifies
   SHA-256 checksums for release archives, and backs up existing installations.
   Canonical source: https://github.com/louaikrara/study-plan
-  License: Study-Plan Source-Available Attribution and No-Sale License (v1.0)
+  SPDX-License-Identifier: MIT
 
 .EXAMPLE
   irm https://raw.githubusercontent.com/louaikrara/study-plan/v2.0.0/install.ps1 | iex
@@ -49,7 +49,6 @@ $SkillFiles = @(
     "SKILL.md",
     "VERSION",
     "LICENSE",
-    "NOTICE",
     "agents/openai.yaml",
     "assets/STUDY_PLAN_GEMINI.md",
     "assets/STUDY_PLAN_BASIC_CHAT.md",

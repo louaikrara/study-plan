@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Study Plan Skill Installer / Updater / Uninstaller (Linux & macOS)
 # Source: https://github.com/louaikrara/study-plan
-# License: Study-Plan Source-Available Attribution and No-Sale License (v1.0)
+# SPDX-License-Identifier: MIT
 
 set -euo pipefail
 
@@ -25,7 +25,6 @@ SKILL_FILES=(
   "SKILL.md"
   "VERSION"
   "LICENSE"
-  "NOTICE"
   "agents/openai.yaml"
   "assets/STUDY_PLAN_GEMINI.md"
   "assets/STUDY_PLAN_BASIC_CHAT.md"

@@ -287,6 +287,107 @@ class TestValidationAndRelease(unittest.TestCase):
             self.assertNotEqual(r8.returncode, 0, "Corrupted SHA256SUMS.txt must fail audit")
             self.assertIn("checksum", r8.stderr.lower())
 
+    def test_license_audit_mutation_guards(self) -> None:
+        raw_tracked = subprocess.run(
+            ["git", "ls-files", "-z", "--cached"],
+            cwd=ROOT,
+            capture_output=True,
+            check=True,
+        ).stdout
+        tracked_rel = [p.decode("utf-8") for p in raw_tracked.split(b"\0") if p]
+
+        def copy_repo(dest: Path) -> None:
+            for rel in tracked_rel:
+                src = ROOT / rel
+                if src.is_file():
+                    target = dest / rel
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(src, target)
+            subprocess.run(["git", "init", "-q"], cwd=dest, check=True)
+            subprocess.run(["git", "add", "."], cwd=dest, check=True)
+
+        def run_audit(repo_dir: Path) -> subprocess.CompletedProcess[str]:
+            return subprocess.run(
+                [sys.executable, str(ROOT / "tools" / "audit_repo.py"), "--root", str(repo_dir)],
+                cwd=repo_dir,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+            )
+
+        # Build stale probes dynamically so this test file itself stays clean.
+        probe_hyphen = "-".join(["source", "available"])
+        probe_wrapped = "No-Sale\n" + "License"
+        probe_notice_path = "study-plan/" + "NOTICE.txt"
+        probe_notice_link = "[NOTICE](" + "NOTICE)"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+
+            # 1. Truncated/corrupted LICENSE (notice-preservation paragraph removed) fails audit.
+            m_lic = base / "m-license-truncated"
+            copy_repo(m_lic)
+            lic_path = m_lic / "LICENSE"
+            lic_text = lic_path.read_text(encoding="utf-8")
+            notice_para = (
+                "The above copyright notice and this permission notice shall be included in all\n"
+                "copies or substantial portions of the Software.\n"
+            )
+            self.assertIn(notice_para, lic_text)
+            lic_path.write_text(lic_text.replace(notice_para, ""), encoding="utf-8")
+            r_lic = run_audit(m_lic)
+            self.assertNotEqual(r_lic.returncode, 0, "Truncated LICENSE must fail audit")
+            self.assertIn("LICENSE", r_lic.stderr)
+
+            # 2. README.md without MIT License reference fails audit.
+            m_readme = base / "m-readme-no-mit"
+            copy_repo(m_readme)
+            readme_path = m_readme / "README.md"
+            readme_text = readme_path.read_text(encoding="utf-8")
+            mutated_readme = re.sub(r"mit license", "custom terms", readme_text, flags=re.I)
+            self.assertNotEqual(mutated_readme, readme_text)
+            readme_path.write_text(mutated_readme, encoding="utf-8")
+            r_readme = run_audit(m_readme)
+            self.assertNotEqual(r_readme.returncode, 0, "README.md missing MIT License must fail audit")
+            self.assertIn("README.md", r_readme.stderr)
+
+            # 3. Stale license strings (including line-wrapped and NOTICE variants) in a tracked file fail audit.
+            for idx, (label, probe) in enumerate(
+                [
+                    ("hyphenated-stale", probe_hyphen),
+                    ("wrapped-stale", probe_wrapped),
+                    ("notice-path", probe_notice_path),
+                    ("notice-link", probe_notice_link),
+                ],
+                start=1,
+            ):
+                m_stale = base / f"m-stale-{idx}-{label}"
+                copy_repo(m_stale)
+                target = m_stale / "CONTRIBUTING.md"
+                target.write_text(
+                    target.read_text(encoding="utf-8") + f"\nLegacy note: {probe}\n",
+                    encoding="utf-8",
+                )
+                r_stale = run_audit(m_stale)
+                self.assertNotEqual(r_stale.returncode, 0, f"Stale license probe ({label}) must fail audit")
+                self.assertIn("CONTRIBUTING.md", r_stale.stderr)
+
+            # 4. Those same stale license strings are allowed in CHANGELOG.md and untracked local files.
+            m_exempt = base / "m-exempt"
+            copy_repo(m_exempt)
+            all_probes = "\n".join([probe_hyphen, probe_wrapped, probe_notice_path, probe_notice_link])
+            changelog = m_exempt / "CHANGELOG.md"
+            changelog.write_text(
+                changelog.read_text(encoding="utf-8") + f"\nHistorical note:\n{all_probes}\n",
+                encoding="utf-8",
+            )
+            scratch_note = m_exempt / ".scratch" / "notes.md"
+            scratch_note.parent.mkdir(parents=True, exist_ok=True)
+            scratch_note.write_text(f"Local scratch:\n{all_probes}\n", encoding="utf-8")
+            r_exempt = run_audit(m_exempt)
+            self.assertEqual(r_exempt.returncode, 0, r_exempt.stdout + r_exempt.stderr)
+            self.assertIn("AUDIT OK", r_exempt.stdout)
+
     def test_deterministic_release_archives_and_checksums(self) -> None:
         with tempfile.TemporaryDirectory() as tmp1, tempfile.TemporaryDirectory() as tmp2:
             a1 = build_release.build_release(Path(tmp1))
@@ -316,7 +417,6 @@ class TestValidationAndRelease(unittest.TestCase):
                     web_names,
                     [
                         "study-plan/LICENSE.txt",
-                        "study-plan/NOTICE.txt",
                         "study-plan/SKILL.md",
                     ],
                 )
@@ -329,7 +429,6 @@ class TestValidationAndRelease(unittest.TestCase):
                     (ROOT / "assets" / "web-skill" / "SKILL.md").read_bytes(),
                 )
                 self.assertEqual(zf.read("study-plan/LICENSE.txt"), (ROOT / "LICENSE").read_bytes())
-                self.assertEqual(zf.read("study-plan/NOTICE.txt"), (ROOT / "NOTICE").read_bytes())
             self.assertLess(a1["web_zip"].stat().st_size, 1_000_000)
 
             # Verify standalone release files match assets byte-for-byte
@@ -470,7 +569,7 @@ class TestValidationAndRelease(unittest.TestCase):
         guides = {
             "docs/gemini-web-guide.md": (),
             "docs/chatgpt-web-guide.md": (),
-            "docs/claude-web-guide.md": ("study-plan/SKILL.md", "study-plan/LICENSE.txt", "study-plan/NOTICE.txt"),
+            "docs/claude-web-guide.md": ("study-plan/SKILL.md", "study-plan/LICENSE.txt"),
             "docs/basic-chat-guide.md": (),
         }
         for rel, artifacts in guides.items():
