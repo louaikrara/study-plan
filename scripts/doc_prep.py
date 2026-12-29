@@ -156,6 +156,7 @@ def _apply_overrides_to_metadata(
         return dict(meta)
 
     updated = dict(meta)
+    disclosures = list(meta.get("disclosures") or [])
     new_pages: list[dict[str, Any]] = []
     for raw_page in meta.get("pages") or []:
         page = dict(raw_page)
@@ -169,34 +170,34 @@ def _apply_overrides_to_metadata(
             or man_file
         )
         if override_cls is not None:
-            needs_vision, reading_mode = _reading_mode_for(override_cls)
-            page["classification"] = override_cls
-            page["classification_source"] = "override"
-            page["needs_vision"] = needs_vision
-            page["reading_mode"] = reading_mode
+            page.update(_classification_fields(override_cls, "override"))
         new_pages.append(page)
     updated["pages"] = new_pages
 
     eff_file_override = loc_file or sha_file or man_file
+    has_any_page_override = bool(loc_pages or sha_pages or man_pages)
     if new_pages:
-        has_any_page_override = bool(loc_pages or sha_pages or man_pages)
         if eff_file_override is not None and not has_any_page_override:
-            needs_vision, reading_mode = _reading_mode_for(eff_file_override)
-            updated["classification"] = eff_file_override
-            updated["classification_source"] = "override"
-            updated["needs_vision"] = needs_vision
-            updated["reading_mode"] = reading_mode
+            updated.update(_classification_fields(eff_file_override, "override"))
         else:
             doc_cls = classify_document(new_pages)
             if any(p.get("classification_source") == "override" for p in new_pages):
                 doc_cls["classification_source"] = "override"
             updated.update(doc_cls)
-    elif eff_file_override is not None:
-        needs_vision, reading_mode = _reading_mode_for(eff_file_override)
-        updated["classification"] = eff_file_override
-        updated["classification_source"] = "override"
-        updated["needs_vision"] = needs_vision
-        updated["reading_mode"] = reading_mode
+    else:
+        if has_any_page_override:
+            disclosures.append(
+                "Page-level classification overrides could not be applied because no pages were extracted."
+            )
+        if eff_file_override is not None:
+            fields = _classification_fields(eff_file_override, "override")
+            if updated.get("text_cache_rel") is None:
+                fields["reading_mode"] = "unavailable"
+                disclosures.append(
+                    f"Classification override {eff_file_override!r} applied without cached text; reading remains unavailable until extraction succeeds."
+                )
+            updated.update(fields)
+    updated["disclosures"] = disclosures
     return updated
 
 
@@ -283,6 +284,16 @@ def _reading_mode_for(classification: str) -> tuple[bool, str]:
     return (False, "unavailable")
 
 
+def _classification_fields(classification: str, source: str) -> dict[str, Any]:
+    needs_vision, reading_mode = _reading_mode_for(classification)
+    return {
+        "classification": classification,
+        "classification_source": source,
+        "needs_vision": needs_vision,
+        "reading_mode": reading_mode,
+    }
+
+
 def classify_page(
     text: str,
     *,
@@ -298,22 +309,18 @@ def classify_page(
         cls = "diagram_heavy"
     else:
         cls = "searchable"
-    needs_vision, reading_mode = _reading_mode_for(cls)
     return {
         "char_count": char_count,
         "image_count": image_count,
         "substantial_image_count": substantial_image_count,
-        "classification": cls,
-        "classification_source": "auto",
-        "needs_vision": needs_vision,
-        "reading_mode": reading_mode,
+        **_classification_fields(cls, "auto"),
     }
 
 
 def classify_document(pages: list[dict[str, Any]]) -> dict[str, Any]:
     """Roll up per-page classifications to a document-level classification."""
     if not pages:
-        return {"classification": "unknown", "classification_source": "unavailable", "needs_vision": False, "reading_mode": "unavailable"}
+        return _classification_fields("unknown", "unavailable")
     classes = {str(p["classification"]) for p in pages}
     if len(classes) == 1:
         cls = next(iter(classes))
@@ -321,13 +328,7 @@ def classify_document(pages: list[dict[str, Any]]) -> dict[str, Any]:
         cls = "diagram_heavy"
     else:
         cls = "mixed"
-    needs_vision, reading_mode = _reading_mode_for(cls)
-    return {
-        "classification": cls,
-        "classification_source": "auto",
-        "needs_vision": needs_vision,
-        "reading_mode": reading_mode,
-    }
+    return _classification_fields(cls, "auto")
 
 
 def format_paged_text(pages: list[str], *, start_page: int = 1, total_pages: int | None = None) -> str:
@@ -359,17 +360,23 @@ def _run_poppler(cmd: list[str], *, timeout: int = 60) -> subprocess.CompletedPr
     )
 
 
-def _get_pdf_page_count(pdf_path: Path, pdfinfo_bin: str | None) -> int | None:
-    if not pdfinfo_bin:
-        return None
-    try:
-        res = _run_poppler([pdfinfo_bin, str(pdf_path.resolve())], timeout=30)
-        match = re.search(rb"^Pages:\s+(\d+)", res.stdout, re.M)
-        if match:
-            return int(match.group(1))
-    except (OSError, subprocess.TimeoutExpired):
-        return None
-    return None
+def _inspect_pdfinfo(pdf_path: Path, pdfinfo_bin: str | None) -> dict[str, Any]:
+    """Run pdfinfo once to collect page count and encryption status."""
+    pages: int | None = None
+    locked = False
+    if pdfinfo_bin:
+        try:
+            res = _run_poppler([pdfinfo_bin, str(pdf_path.resolve())], timeout=30)
+            match = re.search(rb"^Pages:\s+(\d+)", res.stdout, re.M)
+            if match:
+                pages = int(match.group(1))
+            if re.search(rb"^Encrypted:\s+yes", res.stdout, re.M) or b"password" in res.stderr.lower():
+                locked = True
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    if not locked:
+        locked = inventory.detect_pdf_encrypt_marker(pdf_path)
+    return {"pages": pages, "locked": locked}
 
 
 def _extract_pages_pdftotext(pdf_path: Path, pdftotext_bin: str, *, expected_pages: int | None) -> list[str]:
@@ -393,14 +400,15 @@ def _detect_images_pdfimages(
     pdfimages_bin: str,
     *,
     min_image_dim: int = DEFAULT_MIN_IMAGE_DIM,
-) -> dict[int, tuple[int, int]]:
-    """Return {page_num: (total_images, substantial_images)} from `pdfimages -list`."""
+) -> tuple[dict[int, tuple[int, int]], bool, str | None]:
+    """Return ({page_num: (total_images, substantial_images)}, succeeded, warning)."""
     try:
         res = _run_poppler([pdfimages_bin, "-list", str(pdf_path.resolve())], timeout=60)
-    except (OSError, subprocess.TimeoutExpired):
-        return {}
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return ({}, False, f"Poppler pdfimages failed ({exc}); embedded-image diagram detection was skipped.")
     if res.returncode != 0:
-        return {}
+        detail = res.stderr.decode("utf-8", errors="replace").strip() or f"exit code {res.returncode}"
+        return ({}, False, f"Poppler pdfimages failed ({detail}); embedded-image diagram detection was skipped.")
     counts: dict[int, tuple[int, int]] = {}
     lines = res.stdout.decode("utf-8", errors="replace").splitlines()
     for line in lines:
@@ -421,39 +429,28 @@ def _detect_images_pdfimages(
         if width >= min_image_dim and height >= min_image_dim:
             substantial += 1
         counts[page_num] = (total, substantial)
-    return counts
+    return (counts, True, None)
 
 
-def _write_cache_entry(
-    root: Path,
+def _build_prepared_metadata(
     sha256: str,
-    page_texts: list[str],
-    page_entries: list[dict[str, Any]],
+    page_meta: list[dict[str, Any]],
     doc_cls: dict[str, Any],
     *,
     extractor: str | None,
     image_detector: str | None,
+    min_text_chars: int,
+    min_image_dim: int,
     disclosures: list[str],
 ) -> dict[str, Any]:
     cache_dir_rel = f"{PREP_DIR_REL}/{sha256}"
-    cache_dir = root / cache_dir_rel
     pages_dir_rel = f"{cache_dir_rel}/pages"
-    pages_dir = root / pages_dir_rel
-    pages_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-
-    total = len(page_texts)
-    stored_pages: list[dict[str, Any]] = []
-    for idx, (body, meta) in enumerate(zip(page_texts, page_entries), start=1):
-        fname = _page_filename(idx, total)
-        rel_page = f"{pages_dir_rel}/{fname}"
-        clean = body.replace("\r\n", "\n").replace("\r", "\n")
-        subject_state.atomic_write_text(root / rel_page, clean, mode=0o600)
-        stored_pages.append({"page": idx, **meta, "text_file": rel_page})
-
-    text_cache_rel = f"{cache_dir_rel}/text.txt"
-    subject_state.atomic_write_text(root / text_cache_rel, format_paged_text(page_texts), mode=0o600)
-
-    metadata: dict[str, Any] = {
+    total = len(page_meta)
+    stored_pages = [
+        {"page": idx, **meta, "text_file": f"{pages_dir_rel}/{_page_filename(idx, total)}"}
+        for idx, meta in enumerate(page_meta, start=1)
+    ]
+    return {
         "schema_version": DOC_PREP_SCHEMA_VERSION,
         "sha256": sha256,
         "status": "prepared",
@@ -461,14 +458,47 @@ def _write_cache_entry(
         **doc_cls,
         "extractor": extractor,
         "image_detector": image_detector,
+        "min_text_chars": min_text_chars,
+        "min_image_dim": min_image_dim,
         "cache_dir_rel": cache_dir_rel,
-        "text_cache_rel": text_cache_rel,
+        "text_cache_rel": f"{cache_dir_rel}/text.txt",
         "pages_dir_rel": pages_dir_rel,
         "pages": stored_pages,
         "disclosures": list(disclosures),
         "prepared_at": _utc_now(),
     }
-    subject_state.atomic_write_json(cache_dir / "metadata.json", metadata, mode=0o600)
+
+
+def _write_cache_entry(
+    root: Path,
+    sha256: str,
+    page_texts: list[str],
+    page_meta: list[dict[str, Any]],
+    doc_cls: dict[str, Any],
+    *,
+    extractor: str | None,
+    image_detector: str | None,
+    min_text_chars: int,
+    min_image_dim: int,
+    disclosures: list[str],
+) -> dict[str, Any]:
+    metadata = _build_prepared_metadata(
+        sha256,
+        page_meta,
+        doc_cls,
+        extractor=extractor,
+        image_detector=image_detector,
+        min_text_chars=min_text_chars,
+        min_image_dim=min_image_dim,
+        disclosures=disclosures,
+    )
+    pages_dir = root / metadata["pages_dir_rel"]
+    pages_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    for body, page_entry in zip(page_texts, metadata["pages"]):
+        clean = body.replace("\r\n", "\n").replace("\r", "\n")
+        subject_state.atomic_write_text(root / page_entry["text_file"], clean, mode=0o600)
+    subject_state.atomic_write_text(root / metadata["text_cache_rel"], format_paged_text(page_texts), mode=0o600)
+    subject_state.atomic_write_json(root / metadata["cache_dir_rel"] / "metadata.json", metadata, mode=0o600)
     return metadata
 
 
@@ -489,8 +519,14 @@ def _extract_pages_python_lib(pdf_path: Path, lib_name: str) -> list[str]:
             raise PermissionError("PDF is password-protected")
         return [str(page.extract_text() or "") for page in reader.pages]
     if lib_name == "pdfplumber":
-        with mod.open(str(pdf_path)) as pdf:
-            return [str(page.extract_text() or "") for page in pdf.pages]
+        try:
+            with mod.open(str(pdf_path)) as pdf:
+                return [str(page.extract_text() or "") for page in pdf.pages]
+        except Exception as exc:
+            err_name = exc.__class__.__name__.lower()
+            if "password" in err_name or "encrypt" in err_name:
+                raise PermissionError("PDF is password-protected") from exc
+            raise
     raise RuntimeError(f"Unsupported Python PDF extractor: {lib_name}")
 
 
@@ -505,15 +541,21 @@ def _find_symlink_component(root: Path, rel_posix: str) -> str | None:
     return None
 
 
-def _is_locked_pdf(pdf_path: Path, pdfinfo_bin: str | None) -> bool:
-    if pdfinfo_bin:
-        try:
-            res = _run_poppler([pdfinfo_bin, str(pdf_path.resolve())], timeout=30)
-            if re.search(rb"^Encrypted:\s+yes", res.stdout, re.M) or b"password" in res.stderr.lower():
-                return True
-        except (OSError, subprocess.TimeoutExpired):
-            pass
-    return inventory.detect_pdf_encrypt_marker(pdf_path)
+def _resolve_safe_cache_file(root: Path, sha256: str, rel: Any) -> Path | None:
+    """Validate that rel stays inside .exam-prep/prep/<sha256>/ without symlink components."""
+    if not isinstance(rel, str) or not rel or rel.strip() != rel or "\x00" in rel:
+        return None
+    if "\\" in rel or rel.startswith("/") or re.match(r"^[A-Za-z]:", rel):
+        return None
+    parts = rel.split("/")
+    prefix = f"{PREP_DIR_REL}/{sha256}".split("/")
+    if len(parts) <= len(prefix) or parts[: len(prefix)] != prefix:
+        return None
+    if any(p in {"", ".", ".."} for p in parts):
+        return None
+    if _find_symlink_component(root, rel) is not None:
+        return None
+    return root.joinpath(*parts)
 
 
 def _status_entry(
@@ -523,26 +565,39 @@ def _status_entry(
     classification: str,
     disclosures: list[str],
     extractor: str | None = None,
-    image_detector: str | None = None,
-    page_count: int | None = None,
 ) -> dict[str, Any]:
     return {
         "schema_version": DOC_PREP_SCHEMA_VERSION,
         "sha256": sha256,
         "status": status,
-        "page_count": page_count,
-        "classification": classification,
-        "classification_source": "unavailable",
-        "needs_vision": False,
-        "reading_mode": "unavailable",
+        "page_count": None,
+        **_classification_fields(classification, "unavailable"),
         "extractor": extractor,
-        "image_detector": image_detector,
+        "image_detector": None,
         "cache_dir_rel": None,
         "text_cache_rel": None,
         "pages_dir_rel": None,
         "pages": [],
         "disclosures": list(disclosures),
         "prepared_at": _utc_now(),
+    }
+
+
+def _file_entry(
+    locator: str,
+    inv_entry: dict[str, Any],
+    meta: dict[str, Any],
+    *,
+    cache_hit: bool = False,
+    duplicate_of: str | None = None,
+) -> dict[str, Any]:
+    return {
+        "locator": locator,
+        "source_id": inv_entry.get("source_id"),
+        "role": inv_entry.get("role"),
+        "cache_hit": cache_hit,
+        "duplicate_of": duplicate_of,
+        **meta,
     }
 
 
@@ -556,7 +611,8 @@ def _extract_and_cache_pdf(
     min_image_dim: int,
     write: bool,
 ) -> dict[str, Any]:
-    if _is_locked_pdf(pdf_path, tools["cli"]["pdfinfo"]):
+    pdfinfo = _inspect_pdfinfo(pdf_path, tools["cli"]["pdfinfo"])
+    if pdfinfo["locked"]:
         return _status_entry(
             sha256=digest,
             status="locked",
@@ -573,9 +629,9 @@ def _extract_and_cache_pdf(
             disclosures=list(tools["disclosures"]),
         )
 
+    expected_pages = pdfinfo["pages"]
     try:
         if extractor == "pdftotext":
-            expected_pages = _get_pdf_page_count(pdf_path, tools["cli"]["pdfinfo"])
             page_texts = _extract_pages_pdftotext(pdf_path, tools["cli"]["pdftotext"], expected_pages=expected_pages)
         else:
             page_texts = _extract_pages_python_lib(pdf_path, extractor)
@@ -595,11 +651,24 @@ def _extract_and_cache_pdf(
             disclosures=[f"Text extraction failed with {extractor}: {exc}"],
         )
 
-    img_counts = (
-        _detect_images_pdfimages(pdf_path, tools["cli"]["pdfimages"], min_image_dim=min_image_dim)
-        if tools["cli"]["pdfimages"]
-        else {}
-    )
+    file_disclosures = list(tools["disclosures"])
+    if expected_pages is None and not page_texts:
+        file_disclosures.append(
+            "Poppler pdfinfo is absent and pdftotext produced empty output with no page breaks; "
+            "page count could not be verified and the PDF may be scanned or blank."
+        )
+
+    img_counts: dict[int, tuple[int, int]] = {}
+    image_detector: str | None = None
+    if tools["cli"]["pdfimages"]:
+        img_counts, img_ok, img_warning = _detect_images_pdfimages(
+            pdf_path, tools["cli"]["pdfimages"], min_image_dim=min_image_dim
+        )
+        if img_ok:
+            image_detector = "pdfimages"
+        elif img_warning:
+            file_disclosures.append(img_warning)
+
     page_meta = [
         classify_page(
             body,
@@ -610,7 +679,6 @@ def _extract_and_cache_pdf(
         for idx, body in enumerate(page_texts, start=1)
     ]
     doc_cls = classify_document(page_meta)
-    image_detector = "pdfimages" if tools["cli"]["pdfimages"] else None
 
     if write:
         return _write_cache_entry(
@@ -621,36 +689,34 @@ def _extract_and_cache_pdf(
             doc_cls,
             extractor=extractor,
             image_detector=image_detector,
-            disclosures=tools["disclosures"],
+            min_text_chars=min_text_chars,
+            min_image_dim=min_image_dim,
+            disclosures=file_disclosures,
         )
 
-    cache_dir_rel = f"{PREP_DIR_REL}/{digest}"
-    pages_dir_rel = f"{cache_dir_rel}/pages"
-    total = len(page_texts)
-    return {
-        "schema_version": DOC_PREP_SCHEMA_VERSION,
-        "sha256": digest,
-        "status": "prepared",
-        "page_count": total,
-        **doc_cls,
-        "extractor": extractor,
-        "image_detector": image_detector,
-        "cache_dir_rel": cache_dir_rel,
-        "text_cache_rel": f"{cache_dir_rel}/text.txt",
-        "pages_dir_rel": pages_dir_rel,
-        "pages": [
-            {"page": idx, **meta, "text_file": f"{pages_dir_rel}/{_page_filename(idx, total)}"}
-            for idx, meta in enumerate(page_meta, start=1)
-        ],
-        "disclosures": list(tools["disclosures"]),
-        "prepared_at": _utc_now(),
-    }
+    return _build_prepared_metadata(
+        digest,
+        page_meta,
+        doc_cls,
+        extractor=extractor,
+        image_detector=image_detector,
+        min_text_chars=min_text_chars,
+        min_image_dim=min_image_dim,
+        disclosures=file_disclosures,
+    )
 
 
-def _load_valid_cache_entry(root: Path, sha256: str, *, tools: dict[str, Any]) -> dict[str, Any] | None:
-    """Return cached metadata if intact and still suitable for the currently available tools."""
-    meta_path = root / PREP_DIR_REL / sha256 / "metadata.json"
-    if not meta_path.is_file():
+def _load_valid_cache_entry(
+    root: Path,
+    sha256: str,
+    *,
+    tools: dict[str, Any],
+    min_text_chars: int,
+    min_image_dim: int,
+) -> dict[str, Any] | None:
+    """Return cached metadata if intact, safe, and matching current tools and thresholds."""
+    meta_path = _resolve_safe_cache_file(root, sha256, f"{PREP_DIR_REL}/{sha256}/metadata.json")
+    if meta_path is None or not meta_path.is_file():
         return None
     try:
         meta = json.loads(meta_path.read_text(encoding="utf-8"))
@@ -660,10 +726,12 @@ def _load_valid_cache_entry(root: Path, sha256: str, *, tools: dict[str, Any]) -
         return None
     if meta.get("status") != "prepared":
         return None
+    if meta.get("min_text_chars") != min_text_chars or meta.get("min_image_dim") != min_image_dim:
+        return None
     if meta.get("image_detector") is None and tools.get("has_image_detector"):
         return None
-    text_rel = meta.get("text_cache_rel")
-    if not isinstance(text_rel, str) or not (root / text_rel).is_file():
+    text_path = _resolve_safe_cache_file(root, sha256, meta.get("text_cache_rel"))
+    if text_path is None or not text_path.is_file():
         return None
     pages = meta.get("pages")
     if not isinstance(pages, list):
@@ -671,8 +739,8 @@ def _load_valid_cache_entry(root: Path, sha256: str, *, tools: dict[str, Any]) -
     for page in pages:
         if not isinstance(page, dict):
             return None
-        p_rel = page.get("text_file")
-        if not isinstance(p_rel, str) or not (root / p_rel).is_file():
+        p_path = _resolve_safe_cache_file(root, sha256, page.get("text_file"))
+        if p_path is None or not p_path.is_file():
             return None
     return meta
 
@@ -729,53 +797,44 @@ def prepare_documents(
         try:
             norm_rel = subject_state.normalize_rel_posix(rel)
         except ValueError as exc:
-            files_out[rel] = {
-                "locator": rel,
-                "source_id": inv_entry.get("source_id"),
-                "role": inv_entry.get("role"),
-                "cache_hit": False,
-                "duplicate_of": None,
-                **_status_entry(
+            files_out[rel] = _file_entry(
+                rel,
+                inv_entry,
+                _status_entry(
                     sha256=None,
                     status="skipped_unsafe_path",
                     classification="unknown",
                     disclosures=[f"Skipped unsafe PDF locator: {exc}"],
                 ),
-            }
+            )
             continue
 
         symlink_part = _find_symlink_component(canonical, norm_rel)
         if symlink_part is not None:
-            files_out[norm_rel] = {
-                "locator": norm_rel,
-                "source_id": inv_entry.get("source_id"),
-                "role": inv_entry.get("role"),
-                "cache_hit": False,
-                "duplicate_of": None,
-                **_status_entry(
+            files_out[norm_rel] = _file_entry(
+                norm_rel,
+                inv_entry,
+                _status_entry(
                     sha256=None,
                     status="skipped_unsafe_path",
                     classification="unknown",
                     disclosures=[f"Skipped symlinked PDF path component {symlink_part!r}; original left untouched."],
                 ),
-            }
+            )
             continue
 
         pdf_path = canonical / norm_rel
         if not pdf_path.is_file():
-            files_out[norm_rel] = {
-                "locator": norm_rel,
-                "source_id": inv_entry.get("source_id"),
-                "role": inv_entry.get("role"),
-                "cache_hit": False,
-                "duplicate_of": None,
-                **_status_entry(
+            files_out[norm_rel] = _file_entry(
+                norm_rel,
+                inv_entry,
+                _status_entry(
                     sha256=None,
                     status="unreadable",
                     classification="unknown",
                     disclosures=[f"PDF file is missing or not a regular file: {norm_rel}"],
                 ),
-            }
+            )
             continue
 
         digest = inv_entry.get("sha256")
@@ -783,19 +842,16 @@ def prepare_documents(
             try:
                 digest = subject_state.sha256_file(pdf_path)
             except OSError as exc:
-                files_out[norm_rel] = {
-                    "locator": norm_rel,
-                    "source_id": inv_entry.get("source_id"),
-                    "role": inv_entry.get("role"),
-                    "cache_hit": False,
-                    "duplicate_of": None,
-                    **_status_entry(
+                files_out[norm_rel] = _file_entry(
+                    norm_rel,
+                    inv_entry,
+                    _status_entry(
                         sha256=None,
                         status="unreadable",
                         classification="unknown",
                         disclosures=[f"Could not read PDF file {norm_rel}: {exc}"],
                     ),
-                }
+                )
                 continue
 
         duplicate_of: str | None = None
@@ -806,7 +862,17 @@ def prepare_documents(
             duplicate_pdfs_skipped += 1
         else:
             seen_canonical[digest] = norm_rel
-            cached = None if force else _load_valid_cache_entry(canonical, digest, tools=tools)
+            cached = (
+                None
+                if force
+                else _load_valid_cache_entry(
+                    canonical,
+                    digest,
+                    tools=tools,
+                    min_text_chars=min_text_chars,
+                    min_image_dim=min_image_dim,
+                )
+            )
             if cached is not None:
                 meta = cached
                 cache_hit = True
@@ -835,14 +901,13 @@ def prepare_documents(
             manifest_override=inv_entry.get("classification_override"),
             overrides_map=overrides_map,
         )
-        files_out[norm_rel] = {
-            "locator": norm_rel,
-            "source_id": inv_entry.get("source_id"),
-            "role": inv_entry.get("role"),
-            "cache_hit": cache_hit,
-            "duplicate_of": duplicate_of,
-            **effective_meta,
-        }
+        files_out[norm_rel] = _file_entry(
+            norm_rel,
+            inv_entry,
+            effective_meta,
+            cache_hit=cache_hit,
+            duplicate_of=duplicate_of,
+        )
 
     manifest: dict[str, Any] = {
         "schema_version": DOC_PREP_SCHEMA_VERSION,
@@ -873,15 +938,23 @@ def read_cached_pages(
     """Read cached per-page text for a prepared PDF sha256 with explicit page boundaries."""
     if not isinstance(sha256, str) or not _SHA256_RE.match(sha256):
         raise ValueError(f"Invalid sha256 digest: {sha256!r}")
-    canonical = subject_state.resolve_subject_root(root)
-    meta_path = canonical / PREP_DIR_REL / sha256 / "metadata.json"
-    if not meta_path.is_file():
-        return {"ok": False, "sha256": sha256, "error": f"No prepared cache found for sha256 {sha256}"}
-    meta = json.loads(meta_path.read_text(encoding="utf-8"))
-    all_pages = meta.get("pages") if isinstance(meta.get("pages"), list) else []
-    total = int(meta.get("page_count") or len(all_pages))
     if start_page < 1:
         raise ValueError(f"start_page must be >= 1 (got {start_page})")
+    if end_page is not None and end_page < 1:
+        raise ValueError(f"end_page must be >= 1 (got {end_page})")
+    canonical = subject_state.resolve_subject_root(root)
+    meta_path = _resolve_safe_cache_file(canonical, sha256, f"{PREP_DIR_REL}/{sha256}/metadata.json")
+    if meta_path is None or not meta_path.is_file():
+        return {"ok": False, "sha256": sha256, "error": f"No prepared cache found for sha256 {sha256}"}
+    try:
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+        return {"ok": False, "sha256": sha256, "error": f"Corrupt cache metadata for sha256 {sha256}: {exc}"}
+    if not isinstance(meta, dict) or meta.get("sha256") != sha256 or not isinstance(meta.get("pages"), list):
+        return {"ok": False, "sha256": sha256, "error": f"Invalid cache metadata for sha256 {sha256}"}
+    all_pages = meta["pages"]
+    raw_total = meta.get("page_count")
+    total = int(raw_total) if isinstance(raw_total, int) and not isinstance(raw_total, bool) else len(all_pages)
     effective_end = total if end_page is None else min(end_page, total)
     if effective_end < start_page and total > 0:
         raise ValueError(f"end_page ({effective_end}) must be >= start_page ({start_page})")
@@ -889,11 +962,24 @@ def read_cached_pages(
     selected: list[dict[str, Any]] = []
     texts: list[str] = []
     for entry in all_pages:
-        pnum = int(entry["page"])
-        if pnum < start_page or pnum > effective_end:
+        if not isinstance(entry, dict):
+            return {"ok": False, "sha256": sha256, "error": f"Invalid page entry in cache for sha256 {sha256}"}
+        raw_pnum = entry.get("page")
+        if not isinstance(raw_pnum, int) or isinstance(raw_pnum, bool):
+            return {"ok": False, "sha256": sha256, "error": f"Invalid page number in cache for sha256 {sha256}"}
+        if raw_pnum < start_page or raw_pnum > effective_end:
             continue
-        text_file = canonical / str(entry["text_file"])
-        text = text_file.read_text(encoding="utf-8")
+        text_file = _resolve_safe_cache_file(canonical, sha256, entry.get("text_file"))
+        if text_file is None or not text_file.is_file():
+            return {
+                "ok": False,
+                "sha256": sha256,
+                "error": f"Cached text file missing or unsafe for page {raw_pnum} of sha256 {sha256}",
+            }
+        try:
+            text = text_file.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            return {"ok": False, "sha256": sha256, "error": f"Could not read cached page {raw_pnum}: {exc}"}
         selected.append({**entry, "text": text})
         texts.append(text)
     return {

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -9,6 +10,9 @@ import types
 import unittest
 from pathlib import Path
 from unittest import mock
+
+_HAS_POPPLER = all(shutil.which(tool) for tool in ("pdfinfo", "pdftotext", "pdfimages"))
+_HAS_PDFTOTEXT = shutil.which("pdftotext") is not None
 
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS = ROOT / "scripts"
@@ -155,6 +159,7 @@ class TestDocPrepToolDetection(unittest.TestCase):
 
 
 class TestDocPrepClassificationAndCache(unittest.TestCase):
+    @unittest.skipUnless(_HAS_POPPLER, "Requires Poppler pdfinfo, pdftotext, and pdfimages")
     def test_classifies_pages_and_caches_text_with_explicit_boundaries(self) -> None:
         from scripts import doc_prep, inventory, subject_state
 
@@ -263,6 +268,7 @@ class TestDocPrepClassificationAndCache(unittest.TestCase):
             self.assertEqual(pdf_path.read_bytes(), orig_bytes)
             self.assertEqual(subject_state.sha256_file(pdf_path), orig_sha)
 
+    @unittest.skipUnless(_HAS_POPPLER, "Requires Poppler pdfinfo, pdftotext, and pdfimages")
     def test_supports_manifest_and_user_overrides_without_clobbering_cache(self) -> None:
         from scripts import doc_prep, inventory, subject_state
 
@@ -331,6 +337,7 @@ class TestDocPrepClassificationAndCache(unittest.TestCase):
             with self.assertRaises(ValueError):
                 doc_prep.prepare_documents(root, overrides={"cours/notes.pdf": {"pages": {"3-1": "scanned"}}})
 
+    @unittest.skipUnless(_HAS_POPPLER, "Requires Poppler pdfinfo, pdftotext, and pdfimages")
     def test_deduplicates_identical_pdfs_and_reuses_sha256_cache_across_runs(self) -> None:
         from scripts import doc_prep, inventory, subject_state
 
@@ -352,19 +359,25 @@ class TestDocPrepClassificationAndCache(unittest.TestCase):
             inventory.scan_inventory(root, write=True)
 
             extract_calls = 0
+            pdfinfo_calls = 0
             real_run = subprocess.run
 
             def counting_run(cmd, *args, **kwargs):
-                nonlocal extract_calls
-                if isinstance(cmd, (list, tuple)) and cmd and Path(str(cmd[0])).name == "pdftotext":
-                    extract_calls += 1
+                nonlocal extract_calls, pdfinfo_calls
+                if isinstance(cmd, (list, tuple)) and cmd:
+                    stem = Path(str(cmd[0])).stem.lower()
+                    if stem == "pdftotext":
+                        extract_calls += 1
+                    elif stem == "pdfinfo":
+                        pdfinfo_calls += 1
                 return real_run(cmd, *args, **kwargs)
 
-            # First run extracts once for the shared sha256 and skips the duplicate copy
+            # First run extracts once and runs pdfinfo once for the shared sha256, skipping the duplicate copy
             with mock.patch("subprocess.run", side_effect=counting_run):
                 first = doc_prep.prepare_documents(root)
 
             self.assertEqual(extract_calls, 1)
+            self.assertEqual(pdfinfo_calls, 1)
             self.assertEqual(first["unique_pdfs"], 1)
             self.assertEqual(first["newly_extracted"], 1)
             self.assertEqual(first["reused_from_cache"], 0)
@@ -407,6 +420,17 @@ class TestDocPrepClassificationAndCache(unittest.TestCase):
             self.assertEqual(forced["newly_extracted"], 1)
             self.assertEqual(forced["duplicate_pdfs_skipped"], 1)
 
+            # Changing classification thresholds invalidates cached entry without force=True
+            rethresholded = doc_prep.prepare_documents(root, min_text_chars=500)
+            self.assertEqual(rethresholded["newly_extracted"], 1)
+            self.assertEqual(rethresholded["reused_from_cache"], 0)
+            self.assertEqual(rethresholded["files"]["copies/dp_lecture_duplicate.pdf"]["classification"], "scanned")
+            self.assertEqual(rethresholded["files"]["copies/dp_lecture_duplicate.pdf"]["min_text_chars"], 500)
+
+            rethresholded_img = doc_prep.prepare_documents(root, min_text_chars=500, min_image_dim=50)
+            self.assertEqual(rethresholded_img["newly_extracted"], 1)
+            self.assertEqual(rethresholded_img["files"]["copies/dp_lecture_duplicate.pdf"]["min_image_dim"], 50)
+
 
 class TestDocPrepFallbacksAndCLI(unittest.TestCase):
     def test_missing_tools_degrades_cleanly_and_upgrades_when_tools_appear(self) -> None:
@@ -444,14 +468,31 @@ class TestDocPrepFallbacksAndCLI(unittest.TestCase):
             self.assertEqual(pdf_path.read_bytes(), orig_bytes)
             self.assertEqual(subject_state.sha256_file(pdf_path), orig_sha)
 
+            # Overriding fallback_no_tools entry keeps reading_mode unavailable and discloses missing text/pages
+            with mock.patch("shutil.which", return_value=None), mock.patch(
+                "importlib.util.find_spec", return_value=None
+            ):
+                ov_fallback = doc_prep.prepare_documents(
+                    root,
+                    overrides={"cours/thermo.pdf": {"classification": "searchable", "pages": {"1": "scanned"}}},
+                )
+            ov_entry = ov_fallback["files"]["cours/thermo.pdf"]
+            self.assertEqual(ov_entry["classification"], "searchable")
+            self.assertEqual(ov_entry["classification_source"], "override")
+            self.assertEqual(ov_entry["reading_mode"], "unavailable")
+            self.assertFalse(ov_entry["needs_vision"])
+            self.assertTrue(any("without cached text" in d.lower() for d in ov_entry["disclosures"]))
+            self.assertTrue(any("page-level classification overrides" in d.lower() for d in ov_entry["disclosures"]))
+
             # When Poppler becomes available on a later run, fallback entry is NOT frozen as a cache hit
-            upgraded = doc_prep.prepare_documents(root)
-            up_entry = upgraded["files"]["cours/thermo.pdf"]
-            self.assertEqual(up_entry["status"], "prepared")
-            self.assertEqual(up_entry["classification"], "searchable")
-            self.assertEqual(upgraded["newly_extracted"], 1)
-            self.assertEqual(upgraded["fallback_pdfs"], 0)
-            self.assertFalse(up_entry["cache_hit"])
+            if _HAS_POPPLER:
+                upgraded = doc_prep.prepare_documents(root)
+                up_entry = upgraded["files"]["cours/thermo.pdf"]
+                self.assertEqual(up_entry["status"], "prepared")
+                self.assertEqual(up_entry["classification"], "searchable")
+                self.assertEqual(upgraded["newly_extracted"], 1)
+                self.assertEqual(upgraded["fallback_pdfs"], 0)
+                self.assertFalse(up_entry["cache_hit"])
 
     def test_python_pdf_library_fallback_when_poppler_absent(self) -> None:
         from scripts import doc_prep, inventory, subject_state
@@ -517,17 +558,28 @@ class TestDocPrepFallbacksAndCLI(unittest.TestCase):
             outside = Path(tmp).resolve() / "secret.pdf"
             outside.write_bytes(build_synthetic_pdf([{"content": "BT /F1 12 Tf 72 720 Td (Outside secret) Tj ET"}]))
             link = root / "cours" / "linked.pdf"
-            link.symlink_to(outside)
+            symlink_created = False
+            try:
+                link.symlink_to(outside)
+                symlink_created = True
+            except (OSError, NotImplementedError):
+                pass
             note = root / "cours" / "syllabus.md"
             note.write_text("# Syllabus\n", encoding="utf-8")
 
             inv = inventory.scan_inventory(root, write=True)
-            # Inject symlink entry manually to verify doc_prep itself refuses symlink targets even from stale inventory
-            inv["files"]["cours/linked.pdf"] = {
-                "locator": "cours/linked.pdf",
+            if symlink_created:
+                inv["files"]["cours/linked.pdf"] = {
+                    "locator": "cours/linked.pdf",
+                    "file_type": "pdf",
+                    "role": "course",
+                    "source_id": "S999",
+                }
+            inv["files"]["../escape.pdf"] = {
+                "locator": "../escape.pdf",
                 "file_type": "pdf",
                 "role": "course",
-                "source_id": "S999",
+                "source_id": "S998",
             }
 
             with self.assertRaises(subject_state.WriterOwnershipError):
@@ -538,9 +590,162 @@ class TestDocPrepFallbacksAndCLI(unittest.TestCase):
             self.assertEqual(res["files"]["cours/exam_locked.pdf"]["status"], "locked")
             self.assertEqual(res["files"]["cours/exam_locked.pdf"]["classification"], "locked")
             self.assertTrue(res["files"]["cours/exam_locked.pdf"]["disclosures"])
-            self.assertEqual(res["files"]["cours/linked.pdf"]["status"], "skipped_unsafe_path")
-            self.assertTrue(res["files"]["cours/linked.pdf"]["disclosures"])
+            self.assertEqual(res["files"]["../escape.pdf"]["status"], "skipped_unsafe_path")
+            if symlink_created:
+                self.assertEqual(res["files"]["cours/linked.pdf"]["status"], "skipped_unsafe_path")
+                self.assertTrue(res["files"]["cours/linked.pdf"]["disclosures"])
 
+    def test_pdfimages_failure_discloses_and_empty_pdftotext_without_pdfinfo_discloses(self) -> None:
+        from scripts import doc_prep, inventory
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve() / "poppler_failures"
+            (root / "cours").mkdir(parents=True)
+            pdf_path = root / "cours" / "slides.pdf"
+            pdf_path.write_bytes(build_synthetic_pdf([{"content": ""}]))
+            inventory.scan_inventory(root, write=True)
+
+            def fake_which(name: str) -> str | None:
+                return f"/usr/bin/{name}" if name in {"pdfinfo", "pdftotext", "pdfimages"} else None
+
+            def fake_run(cmd, *args, **kwargs):
+                tool = Path(str(cmd[0])).stem.lower()
+                if tool == "pdfinfo":
+                    return subprocess.CompletedProcess(cmd, 0, b"Pages: 1\nEncrypted: no\n", b"")
+                if tool == "pdftotext":
+                    return subprocess.CompletedProcess(
+                        cmd,
+                        0,
+                        b"This page has plenty of searchable text explaining graph traversal algorithms.\x0c",
+                        b"",
+                    )
+                if tool == "pdfimages":
+                    return subprocess.CompletedProcess(cmd, 1, b"", b"I/O error listing images")
+                raise AssertionError(f"Unexpected command: {cmd}")
+
+            with mock.patch("shutil.which", side_effect=fake_which), mock.patch("subprocess.run", side_effect=fake_run):
+                res = doc_prep.prepare_documents(root)
+
+            entry = res["files"]["cours/slides.pdf"]
+            self.assertEqual(entry["status"], "prepared")
+            self.assertIsNone(entry["image_detector"])
+            self.assertTrue(any("pdfimages failed" in d.lower() for d in entry["disclosures"]))
+
+            # Empty pdftotext output when pdfinfo is absent must emit an explicit disclosure
+            def no_pdfinfo_which(name: str) -> str | None:
+                return "/usr/bin/pdftotext" if name == "pdftotext" else None
+
+            def empty_pdftotext_run(cmd, *args, **kwargs):
+                return subprocess.CompletedProcess(cmd, 0, b"", b"")
+
+            with mock.patch("shutil.which", side_effect=no_pdfinfo_which), mock.patch(
+                "subprocess.run", side_effect=empty_pdftotext_run
+            ):
+                empty_res = doc_prep.prepare_documents(root, force=True)
+
+            empty_entry = empty_res["files"]["cours/slides.pdf"]
+            self.assertEqual(empty_entry["classification"], "unknown")
+            self.assertTrue(any("empty output" in d.lower() for d in empty_entry["disclosures"]))
+
+    def test_pdfplumber_password_error_maps_to_locked(self) -> None:
+        from scripts import doc_prep, inventory
+
+        class PDFPasswordIncorrect(Exception):
+            pass
+
+        fake_plumber = types.ModuleType("pdfplumber")
+
+        def fake_open(path: str):
+            raise PDFPasswordIncorrect("password required")
+
+        fake_plumber.open = fake_open  # type: ignore[attr-defined]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve() / "plumber_locked"
+            (root / "cours").mkdir(parents=True)
+            pdf_path = root / "cours" / "secret.pdf"
+            pdf_path.write_bytes(b"%PDF-1.4\n% no encrypt marker\n")
+            inventory.scan_inventory(root, write=True)
+
+            def fake_find_spec(name: str) -> object | None:
+                return object() if name == "pdfplumber" else None
+
+            with mock.patch("shutil.which", return_value=None), mock.patch(
+                "importlib.util.find_spec", side_effect=fake_find_spec
+            ), mock.patch.dict(sys.modules, {"pdfplumber": fake_plumber}):
+                res = doc_prep.prepare_documents(root)
+
+            entry = res["files"]["cours/secret.pdf"]
+            self.assertEqual(entry["status"], "locked")
+            self.assertEqual(entry["classification"], "locked")
+
+    def test_read_cached_pages_rejects_traversal_symlinks_corrupt_meta_and_bad_bounds(self) -> None:
+        from scripts import doc_prep, subject_state
+
+        sha = "a" * 64
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve() / "cache_safety"
+            cache_dir = root / ".exam-prep" / "prep" / sha
+            pages_dir = cache_dir / "pages"
+            pages_dir.mkdir(parents=True)
+            secret = root / "secret.txt"
+            secret.write_text("TOP SECRET", encoding="utf-8")
+
+            with self.assertRaises(ValueError):
+                doc_prep.read_cached_pages(root, sha, start_page=1, end_page=0)
+
+            # Corrupt JSON metadata
+            (cache_dir / "metadata.json").write_text("{not valid json", encoding="utf-8")
+            corrupt = doc_prep.read_cached_pages(root, sha)
+            self.assertFalse(corrupt["ok"])
+
+            # Traversal path in metadata.json
+            subject_state.atomic_write_json(
+                cache_dir / "metadata.json",
+                {
+                    "sha256": sha,
+                    "page_count": 1,
+                    "pages": [{"page": 1, "text_file": f".exam-prep/prep/{sha}/../../../secret.txt"}],
+                },
+            )
+            trav = doc_prep.read_cached_pages(root, sha)
+            self.assertFalse(trav["ok"])
+
+            # Absolute path in metadata.json
+            subject_state.atomic_write_json(
+                cache_dir / "metadata.json",
+                {
+                    "sha256": sha,
+                    "page_count": 1,
+                    "pages": [{"page": 1, "text_file": str(secret)}],
+                },
+            )
+            abs_res = doc_prep.read_cached_pages(root, sha)
+            self.assertFalse(abs_res["ok"])
+
+            # Missing cached page file returns ok=False rather than raising
+            subject_state.atomic_write_json(
+                cache_dir / "metadata.json",
+                {
+                    "sha256": sha,
+                    "page_count": 1,
+                    "pages": [{"page": 1, "text_file": f".exam-prep/prep/{sha}/pages/page-0001.txt"}],
+                },
+            )
+            missing_res = doc_prep.read_cached_pages(root, sha)
+            self.assertFalse(missing_res["ok"])
+
+            # Symlinked cached page file rejected
+            page_link = pages_dir / "page-0001.txt"
+            try:
+                page_link.symlink_to(secret)
+            except (OSError, NotImplementedError):
+                pass
+            else:
+                sym_res = doc_prep.read_cached_pages(root, sha)
+                self.assertFalse(sym_res["ok"])
+
+    @unittest.skipUnless(_HAS_PDFTOTEXT, "Requires Poppler pdftotext")
     def test_without_pdfinfo_derives_page_count_from_pdftotext(self) -> None:
         from scripts import doc_prep, inventory
 
@@ -571,6 +776,7 @@ class TestDocPrepFallbacksAndCLI(unittest.TestCase):
             self.assertEqual(entry["page_count"], 2)
             self.assertTrue(any("pdfinfo" in d for d in entry["disclosures"]))
 
+    @unittest.skipUnless(_HAS_POPPLER, "Requires Poppler pdfinfo, pdftotext, and pdfimages")
     def test_cli_prepare_and_read_cache_end_to_end(self) -> None:
         from scripts import inventory, subject_state
 
