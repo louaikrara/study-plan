@@ -265,6 +265,70 @@ class TestModuleProgressNotesAndUndo(unittest.TestCase):
             self.assertIn("T01", fresh_imp["merged_checked"])
             self.assertIn("T02", fresh_imp["merged_checked"])
 
+    def test_progress_parser_ignores_localized_missing_foundation_callouts(self) -> None:
+        cases = (
+            (
+                "en_md",
+                "# Trees Study Plan\nRevision: 1\n\n## Essential — 80/20\n\n### 1. BST\n\n"
+                "- [x] T01 Read **[Course](Course.pdf#page=1)**\n"
+                "  - Note — Review node structure\n"
+                "\n**Missing foundation:** Supplied materials skip basic tree terminology.\n\n"
+                "- [ ] T02 Solve **[TD](TD.pdf#page=1)**\n"
+                "  - **Missing foundation:** Indented callout should be ignored too.\n",
+                {"T01": ["Review node structure"]},
+            ),
+            (
+                "fr_md",
+                "# Plan d'étude Arbres\nRevision: 1\n\n## Essentiel — 80/20\n\n### 1. ABR\n\n"
+                "- [x] T01 Lire **[Cours](Cours.pdf#page=1)**\n"
+                "  - Remarque — Revoir les pointeurs\n"
+                "**Base manquante :** Les supports omettent la récursivité.\n"
+                "- [ ] T02 Résoudre **[TD](TD.pdf#page=1)**\n",
+                {"T01": ["Revoir les pointeurs"]},
+            ),
+            (
+                "ar_md",
+                "# خطة دراسة الأشجار\nRevision: 1\n\n## الأساسي — 80/20\n\n### 1. أشجار\n\n"
+                "- [x] T01 اقرأ **[درس](درس.pdf#page=1)**\n"
+                "  - ملاحظة — راجع التعريف\n"
+                "\u200f**أساس مفقود:** المواد لا تغطي مفاهيم العقدة والجذر.\n"
+                "- [ ] T02 حلّ **[تمرين](تمرين.pdf#page=1)**\n",
+                {"T01": ["راجع التعريف"]},
+            ),
+            (
+                "en_txt",
+                "Trees Study Plan\nRevision: 1\n\nEssential — 80/20\n\n1. BST\n"
+                "[x] T01 Read Course.pdf\n"
+                "  Note: Keep my note\n"
+                "  Missing foundation: Indented generated callout\n"
+                "    wrapped continuation line\n"
+                "Missing foundation: Unindented generated callout\n"
+                "[ ] T02 Solve TD.pdf\n",
+                {"T01": ["Keep my note"]},
+            ),
+            (
+                "fr_txt",
+                "Plan d'étude Arbres\nRevision: 1\n\nEssentiel — 80/20\n\n1. ABR\n"
+                "[ ] T01 Lire Cours.pdf\n"
+                "Base manquante : Les supports omettent la récursivité.\n"
+                "[ ] T02 Résoudre TD.pdf\n",
+                {},
+            ),
+            (
+                "ar_txt",
+                "خطة دراسة الأشجار\nRevision: 1\n\nالأساسي — 80/20\n\n1. أشجار\n"
+                "[ ] T01 اقرأ درس.pdf\n"
+                "أساس مفقود: المواد لا تغطي مفاهيم العقدة.\n"
+                "[ ] T02 حلّ تمرين.pdf\n",
+                {},
+            ),
+        )
+        for label, content, expected_notes in cases:
+            with self.subTest(case=label):
+                parsed = progress.parse_checklist_progress(content)
+                self.assertEqual(parsed["task_ids"], ["T01", "T02"])
+                self.assertEqual(parsed["notes"], expected_notes)
+
 
 class TestLegacyMigrationToModuleOutputs(unittest.TestCase):
     def test_unrelated_legacy_id_cannot_complete_new_reading(self):
@@ -604,11 +668,100 @@ class TestIncrementalRefreshAndLinkRepair(unittest.TestCase):
         self.assertEqual(refreshed["unreadable_sources"], [])
 
     def test_priority_or_guidance_or_strategy_change_reopens_approvals_and_requires_review(self) -> None:
-        for kind in ("exam_guidance", "strategy", "priority_order"):
+        for kind in ("exam_guidance", "strategy", "priority_order", "mastered_topics"):
             cls = updates.classify_update([kind])
             self.assertEqual(cls["classification"], "material", kind)
             self.assertTrue(cls["requires_new_draft"], kind)
             self.assertTrue(cls["requires_independent_reviewer"], kind)
+
+    def test_newly_declared_mastered_topic_triggers_material_update_without_rereading_sources(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            course_rel = "Courses/Course 03.pdf"
+            td_rel = "TD/TD 04.pdf"
+            poly_rel = "Courses/Course 04.pdf"
+            for rel, body in (
+                (course_rel, b"%PDF-1.4\n%c3\n%%EOF\n"),
+                (td_rel, b"%PDF-1.4\n%td4\n%%EOF\n"),
+                (poly_rel, b"%PDF-1.4\n%c4\n%%EOF\n"),
+            ):
+                p = root / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(body)
+
+            state_dir = subject_state.ensure_state_dir(root)
+            subject_state.StateManifest(root).init(subject_name="POO", phase="published")
+            intake.init_approval_gates(root, execution="interactive")
+            intake.approve_gate(root, "intake", revision=1)
+            intake.approve_gate(root, "adjudicated_plan", revision=1)
+            intake.approve_gate(root, "checklists", revision=1)
+            profile = {"schema_version": "1.2.0", "module_name": "POO", "subject": "POO"}
+            subject_state.atomic_write_json(state_dir / "student-profile.json", profile)
+            inv = inventory.scan_inventory(root, write=True)
+
+            cm = _make_course_map(course_rel, td_rel, poly_rel)
+            cm["topics"][0]["bridging_exercises"] = [
+                {"source_id": "S002", "locator": td_rel, "pages": [1, 1], "exercise": "Warm-up 1", "title": "Basic inheritance warm-up"}
+            ]
+            subject_state.atomic_write_json(state_dir / "course-map.json", cm)
+            cm_bytes = (state_dir / "course-map.json").read_bytes()
+
+            syn = synthesis.synthesize_evidence(
+                {"assessments": [], "question_bank": [], "exclusions": [], "unreadable_sources": []},
+                course_map=cm,
+                root=root,
+                write=True,
+            )
+            plan1 = synthesis.build_study_plan(syn, course_map=cm, profile=profile, root=root, write=True)
+            inh_read_id = next(t["id"] for t in plan1["tasks"] if t["topic_id"] == "inheritance" and t["kind"] == "read")
+            inh_bridge_id = next(t["id"] for t in plan1["tasks"] if t["topic_id"] == "inheritance" and t["kind"] == "bridging")
+            poly_read_id = next(t["id"] for t in plan1["tasks"] + plan1["optional_tasks"] if t["topic_id"] == "polymorphism" and t["kind"] == "read")
+
+            review_for_publication(root)
+            checklist.publish_module_outputs(
+                root, module_name="POO", study_plan=plan1, synthesis_products=syn, completed_ids=[inh_read_id]
+            )
+
+            # Student declares polymorphism mastered (unchanged source files, inh_read_id already checked)
+            new_profile = dict(profile, mastered_topics=["polymorphism", "inheritance"])
+            subject_state.atomic_write_json(state_dir / "student-profile.json", new_profile)
+
+            # Auto-detected by rescan_and_plan comparing profile.mastered_topics vs study-plan.json
+            upd = updates.rescan_and_plan(root)
+            self.assertEqual(upd["classification"], "material")
+            self.assertIn("mastered_topics", upd["change_kinds"])
+            self.assertEqual(upd["sources_to_extract"], [])
+            self.assertTrue(upd["course_map_preserved"])
+            self.assertEqual((state_dir / "course-map.json").read_bytes(), cm_bytes)
+            gates = intake.get_gate_status(root)["approvals"]
+            self.assertEqual(gates["adjudicated_plan"]["status"], "pending")
+            self.assertEqual(gates["checklists"]["status"], "invalidated")
+
+            # Also verify build_update_plan detects newly declared mastered_topics via profile args
+            inv_unchanged = inventory.scan_inventory(root, write=False)
+            upd_explicit = updates.build_update_plan(
+                inv, inv_unchanged, previous_profile=profile, current_profile=new_profile, completed_task_ids=[inh_read_id]
+            )
+            self.assertEqual(upd_explicit["classification"], "material")
+            self.assertEqual(upd_explicit["sources_to_extract"], [])
+            self.assertEqual(upd_explicit["completed_tasks_preserved"], [inh_read_id])
+
+            # Rebuild affected sections and republish: checked inh_read_id preserved, unchecked bridge & poly_read skipped
+            plan2 = synthesis.build_study_plan(
+                syn, course_map=cm, profile=new_profile, previous_plan=plan1, root=root, write=True
+            )
+            rev = intake.get_gate_status(root)["gate_revision"]
+            intake.approve_gate(root, "adjudicated_plan", revision=rev)
+            intake.approve_gate(root, "checklists", revision=rev)
+            review_for_publication(root)
+            pub2 = checklist.publish_module_outputs(
+                root, module_name="POO", study_plan=plan2, synthesis_products=syn
+            )
+            plan_md2 = (root / "POO plan.md").read_text(encoding="utf-8")
+            self.assertIn(f"- [x] {inh_read_id} ", plan_md2)
+            self.assertNotIn(f" {inh_bridge_id} ", plan_md2)
+            self.assertNotIn(f" {poly_read_id} ", plan_md2)
+            self.assertIn(inh_read_id, pub2["preserved_checked"])
 
 
 class TestEndToEndIssue25Workflows(unittest.TestCase):

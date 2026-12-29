@@ -3701,6 +3701,11 @@ def task_identity_key(task: dict[str, Any]) -> str:
     topic_id = str(task.get("topic_id") or "").strip().casefold()
     if kind == "read":
         return f"read:{topic_id}"
+    if kind == "bridging":
+        src_ref = str(task.get("source_id") or task.get("source_locator") or "bridge").strip().casefold()
+        item = str(task.get("item_id") or task.get("exercise") or task.get("title") or "").strip().casefold()
+        sub = _exercise_part(task).casefold()
+        return f"bridging:{topic_id}:{src_ref}:{item}:{sub}"
     if kind == "td_tp":
         src_ref = str(task.get("source_id") or task.get("source_kind") or "td").strip().casefold()
         item = str(task.get("item_id") or task.get("exercise") or "").strip().casefold()
@@ -3732,6 +3737,7 @@ _GAP_TRANSLATIONS = {
         "indeterminate_exam_evidence": "Les sujets illisibles ou incertains sont exclus du dénominateur ({papers} épreuves, {sources} sources non attribuées).",
         "missing_exam_denominator": "Aucune épreuve lisible et comparable ne permet de calculer la récurrence.",
         "missing_reading_evidence": "Référence de lecture introuvable pour {target}.",
+        "missing_foundation": "Les supports fournis omettent {target} ; révisez cette base avant cette tâche.",
         "missing_td_tp_practice": "Aucun exercice de TD ou TP correspondant à {target}.",
         "missing_td_tp_bridge": "Aucun lien avec un TD ou TP pour {target}.",
         "indeterminate_sittings": "Nombre de sujets incertains pour {target} — {count}.",
@@ -3742,6 +3748,7 @@ _GAP_TRANSLATIONS = {
         "indeterminate_exam_evidence": "استُبعدت الأدلة غير المقروءة أو غير المؤكدة من المقام ({papers} امتحانات، {sources} مصادر غير منسوبة).",
         "missing_exam_denominator": "لا يوجد امتحان مقروء وقابل للمقارنة لحساب التكرار.",
         "missing_reading_evidence": "لم يُعثر على مرجع للقراءة في موضوع {target}.",
+        "missing_foundation": "المواد لا تغطي {target}؛ راجعه قبل هذه المهمة.",
         "missing_td_tp_practice": "لا يوجد تمرين تطبيقي مناسب لموضوع {target}.",
         "missing_td_tp_bridge": "لا يوجد رابط بتمرين تطبيقي لموضوع {target}.",
         "indeterminate_sittings": "عدد الامتحانات غير المؤكدة لموضوع {target} — {count}.",
@@ -3751,9 +3758,11 @@ _GAP_TRANSLATIONS = {
 
 
 def gap_detail(gap: dict, language: str) -> str:
+    if gap.get("custom_detail"):
+        return str(gap.get("original_detail") or gap.get("detail") or gap.get("kind") or "gap")
     template = _GAP_TRANSLATIONS.get(language, {}).get(gap.get("kind"))
     if template:
-        return template.format(target=gap.get("title") or gap.get("target"), count=gap.get("count", "؟"),
+        return template.format(target=gap.get("foundation") or gap.get("title") or gap.get("target"), count=gap.get("count", "؟"),
                                papers=gap.get("papers", "؟"), sources=gap.get("sources", "؟"))
     return gap.get("original_detail") or gap.get("detail") or gap.get("kind") or "gap"
 
@@ -3791,6 +3800,105 @@ def _matches_exam_format(item: dict, requested: str) -> bool:
     return bool(actual & wanted) if actual else "only" not in requested.casefold()
 
 
+def _resolve_mastered_topic_ids(
+    profile: dict[str, Any] | None,
+    cm_topics: dict[str, dict[str, Any]],
+    by_topic_freq: dict[str, Any],
+) -> tuple[list[str], set[str]]:
+    """Resolve opportunistic mastered_topics from profile against known topic IDs and titles."""
+    prof = profile if isinstance(profile, dict) else {}
+    raw_tokens = _split_guidance_tokens(prof.get("mastered_topics"))
+    if not raw_tokens:
+        return ([], set())
+
+    lookup: dict[str, str] = {}
+    for tid, cm_t in cm_topics.items():
+        lookup[tid.casefold()] = tid
+        title = str(cm_t.get("title") or "").strip()
+        if title:
+            lookup[title.casefold()] = tid
+    for tid, entry in by_topic_freq.items():
+        lookup.setdefault(str(tid).casefold(), str(tid))
+        if isinstance(entry, dict):
+            title = str(entry.get("title") or "").strip()
+            if title:
+                lookup.setdefault(title.casefold(), str(tid))
+
+    resolved: set[str] = set()
+    for tok in raw_tokens:
+        low = tok.casefold()
+        if low in lookup:
+            resolved.add(lookup[low])
+            continue
+        for key, tid in lookup.items():
+            if len(low) >= 4 and (low in key or key in low):
+                resolved.add(tid)
+    return (raw_tokens, resolved)
+
+
+def _collect_completed_task_ids(
+    root: str | Path | None,
+    profile: dict[str, Any] | None,
+    prev_plan: dict[str, Any] | None,
+    explicit_completed: set[str] | list[str] | tuple[str, ...] | None,
+) -> set[str]:
+    """Collect already-checked task IDs from explicit input, profile, previous plan, and current on-disk checklists."""
+    completed: set[str] = {
+        str(x).strip() for x in (explicit_completed or ()) if isinstance(x, str) and str(x).strip()
+    }
+    prof = profile if isinstance(profile, dict) else {}
+    for x in prof.get("completed") or ():
+        if isinstance(x, str) and x.strip():
+            completed.add(x.strip())
+    for rec in prof.get("completed_records") or ():
+        if isinstance(rec, dict) and isinstance(rec.get("id"), str) and rec["id"].strip():
+            completed.add(rec["id"].strip())
+    if isinstance(prev_plan, dict):
+        for list_key in ("tasks", "optional_tasks"):
+            for pt in prev_plan.get(list_key) or ():
+                if isinstance(pt, dict) and pt.get("checked") is True and isinstance(pt.get("id"), str):
+                    completed.add(pt["id"].strip())
+        for blk_key in ("core_topics", "optional_topics"):
+            for blk in prev_plan.get(blk_key) or ():
+                if isinstance(blk, dict):
+                    for pt in blk.get("tasks") or ():
+                        if isinstance(pt, dict) and pt.get("checked") is True and isinstance(pt.get("id"), str):
+                            completed.add(pt["id"].strip())
+    if root is not None:
+        try:
+            canonical = subject_state.resolve_subject_root(root)
+            state_dir = canonical / subject_state.STATE_DIR_NAME
+            candidates: list[Path] = [
+                canonical / "STUDY_CHECKLIST.md",
+                canonical / "STUDY_CHECKLIST_MOBILE.txt",
+            ]
+            mod_name = str(prof.get("module_name") or prof.get("subject") or "").strip()
+            if not mod_name and (state_dir / "student-profile.json").is_file():
+                disk_prof = json.loads((state_dir / "student-profile.json").read_text(encoding="utf-8"))
+                if isinstance(disk_prof, dict):
+                    mod_name = str(disk_prof.get("module_name") or disk_prof.get("subject") or "").strip()
+            if mod_name:
+                names = subject_state.module_output_names(mod_name, include_report=False)
+                candidates.extend([canonical / names["plan"], canonical / names["mobile"]])
+            existing_disk = [p for p in candidates if p.is_file()]
+            if existing_disk:
+                for p in existing_disk:
+                    parsed = progress.parse_checklist_progress(p.read_text(encoding="utf-8-sig"))
+                    for tid in parsed.get("checked") or ():
+                        completed.add(str(tid).strip())
+            else:
+                prog_path = state_dir / "progress.json"
+                if prog_path.is_file():
+                    loaded_prog = json.loads(prog_path.read_text(encoding="utf-8"))
+                    if isinstance(loaded_prog, dict):
+                        for tid in loaded_prog.get("exported_checked") or ():
+                            if isinstance(tid, str) and tid.strip():
+                                completed.add(tid.strip())
+        except (OSError, ValueError, json.JSONDecodeError):
+            pass
+    return completed
+
+
 def build_study_plan(
     synthesis_products: dict[str, dict[str, Any]],
     *,
@@ -3800,6 +3908,7 @@ def build_study_plan(
     profile: dict[str, Any] | None = None,
     previous_plan: dict[str, Any] | None = None,
     task_id_map: dict[str, str] | None = None,
+    completed_ids: set[str] | list[str] | tuple[str, ...] | None = None,
     root: str | Path | None = None,
     write: bool = False,
     owner_role: str = "parent",
@@ -4086,12 +4195,25 @@ def build_study_plan(
             if isinstance(k, str) and isinstance(v, str) and k.strip() and v.strip():
                 known_id_map[k.strip()] = v.strip()
 
+    mastered_raw, mastered_tids = _resolve_mastered_topic_ids(profile, cm_topics, by_topic_freq)
+    mastered_raw_lower = {r.casefold() for r in mastered_raw}
+    completed_set = _collect_completed_task_ids(root, profile, eff_prev_plan, completed_ids)
+    skipped_mastered_topics: list[str] = []
+    top_missing_foundations: dict[str, list[dict[str, Any]]] = {}
+    for mf in ((course_map or {}).get("missing_foundations") or ()):
+        if isinstance(mf, dict) and mf.get("topic_id"):
+            top_missing_foundations.setdefault(str(mf["topic_id"]).strip(), []).append(mf)
+
     legacy = progress.legacy_task_labels(subject_state.resolve_subject_root(root) / subject_state.STATE_DIR_NAME) if root else {}
     reserved = set(known_id_map.values()) | set(legacy)
     task_counter = max((_parse_task_num(v) for v in reserved), default=0)
     assigned_this_plan: set[str] = set()
     scheduled_questions: set[str] = set()
     updated_id_map: dict[str, str] = dict(known_id_map)
+
+    def _is_already_checked(task_candidate: dict[str, Any]) -> bool:
+        existing_id = known_id_map.get(task_identity_key(task_candidate))
+        return bool(existing_id and existing_id in completed_set)
 
     def _assign_task_id(task_obj: dict[str, Any]) -> dict[str, Any]:
         nonlocal task_counter
@@ -4107,6 +4229,8 @@ def build_study_plan(
         assigned_this_plan.add(tid_val)
         task_obj["id"] = tid_val
         task_obj["task_key"] = tkey
+        if tid_val in completed_set:
+            task_obj["checked"] = True
         updated_id_map[tkey] = tid_val
         return task_obj
 
@@ -4119,14 +4243,15 @@ def build_study_plan(
         ]
         t_fams.sort(key=lambda p: (int(p.get("rank", 999)), str(p.get("family_id") or "")))
         title = str(cm_t.get("title") or t_freq.get("title") or tid)
+        is_mastered = tid in mastered_tids
 
         topic_tasks: list[dict[str, Any]] = []
         extra_opt_tasks: list[dict[str, Any]] = []
 
-        # 1. Precise reading from course_map
+        # 1. Precise reading from course_map (skip unchecked intro reading for mastered topics)
         reading_loc = str(cm_t.get("locator") or "").strip()
         if reading_loc:
-            topic_tasks.append(_assign_task_id({
+            read_cand: dict[str, Any] = {
                 "kind": "read",
                 "section": section,
                 "topic_id": tid,
@@ -4136,9 +4261,36 @@ def build_study_plan(
                 "pages": copy.deepcopy(cm_t.get("pages")),
                 "span": str(cm_t.get("span") or "").strip() or None,
                 "worked_examples": copy.deepcopy(cm_t.get("worked_examples") or []),
-            }))
-        else:
+            }
+            if not is_mastered or _is_already_checked(read_cand):
+                topic_tasks.append(_assign_task_id(read_cand))
+        elif not is_mastered:
             _add_gap("missing_reading_evidence", tid, f"No course reading locator found for topic {tid} ({title}).", title=title)
+
+        # 1b. Simple bridging exercise(s) from course_map (skip unchecked bridging for mastered topics)
+        raw_bridging: list[Any] = list(cm_t.get("bridging_exercises") or ())
+        if isinstance(cm_t.get("bridging_exercise"), dict):
+            raw_bridging.append(cm_t["bridging_exercise"])
+        for br in raw_bridging:
+            if not isinstance(br, dict):
+                continue
+            br_cand: dict[str, Any] = {
+                "kind": "bridging",
+                "section": section,
+                "topic_id": tid,
+                "is_bridging": True,
+                "is_foundation": True,
+                "title": str(br.get("title") or f"Bridge exercise for {title}").strip(),
+                "source_id": br.get("source_id"),
+                "source_locator": str(br.get("locator") or br.get("source_locator") or "").strip(),
+                "pages": copy.deepcopy(br.get("pages")),
+                "span": str(br.get("span") or "").strip() or None,
+                "exercise": str(br.get("exercise") or br.get("item_id") or "").strip() or None,
+                "subpart": str(br.get("subpart") or "").strip() or None,
+                "item_id": br.get("item_id") or br.get("bridge_id") or br.get("exercise"),
+            }
+            if not is_mastered or _is_already_checked(br_cand):
+                topic_tasks.append(_assign_task_id(br_cand))
 
         prerequisite_only = bool(scope and tid not in scope)
         if prerequisite_only:
@@ -4155,7 +4307,10 @@ def build_study_plan(
             if (loc, ex_id, part) not in seen_td and (loc or ex_id):
                 seen_td.add((loc, ex_id, part))
                 seen_td.add((loc, str(link.get("td_id") or link.get("tp_id") or ex_id), part))
-                td_candidates.append({
+                role_low = str(link.get("role") or "").strip().casefold()
+                is_found = bool(link.get("is_foundation") or role_low in {"foundation", "intro", "introductory", "bridging"})
+                is_br = bool(link.get("is_bridging") or role_low == "bridging")
+                cand: dict[str, Any] = {
                     "source_kind": "tp" if link.get("tp_id") else "td",
                     "source_id": link.get("source_id"),
                     "source_locator": loc,
@@ -4164,7 +4319,12 @@ def build_study_plan(
                     "exercise": str(link.get("exercise") or link.get("td_id") or link.get("tp_id") or "").strip() or None,
                     "subpart": str(link.get("subpart") or "").strip() or None,
                     "item_id": link.get("td_id") or link.get("tp_id"),
-                })
+                }
+                if is_found:
+                    cand["is_foundation"] = True
+                if is_br:
+                    cand["is_bridging"] = True
+                td_candidates.append(cand)
         for p in t_fams:
             fid = str(p.get("family_id") or "")
             for br in bridges_by_fid.get(fid, ()):
@@ -4189,22 +4349,28 @@ def build_study_plan(
             selected_td = td_candidates if full_variants else td_candidates[:2]
             deferred_td = [] if full_variants else td_candidates[2:]
             for cand in selected_td:
-                topic_tasks.append(_assign_task_id({
+                td_task: dict[str, Any] = {
                     "kind": "td_tp",
                     "section": section,
                     "topic_id": tid,
                     "title": f"Solve {cand['exercise'] or cand['source_kind'].upper()} for {title}",
                     **cand,
-                }))
+                }
+                if is_mastered and (td_task.get("is_foundation") or td_task.get("is_bridging")) and not _is_already_checked(td_task):
+                    continue
+                topic_tasks.append(_assign_task_id(td_task))
             for cand in deferred_td:
-                extra_opt_tasks.append(_assign_task_id({
+                td_opt: dict[str, Any] = {
                     "kind": "td_tp",
                     "section": "optional",
                     "topic_id": tid,
                     "title": f"Solve {cand['exercise'] or cand['source_kind'].upper()} for {title}",
                     **cand,
-                }))
-        elif not prerequisite_only:
+                }
+                if is_mastered and (td_opt.get("is_foundation") or td_opt.get("is_bridging")) and not _is_already_checked(td_opt):
+                    continue
+                extra_opt_tasks.append(_assign_task_id(td_opt))
+        elif not prerequisite_only and not is_mastered:
             _add_gap("missing_td_tp_practice", tid, f"No matching TD/TP exercise found for topic {tid} ({title}).", title=title)
 
         # 3. Representative past questions & variations with distinct learning value
@@ -4245,6 +4411,88 @@ def build_study_plan(
                         topic_tasks.append(task_obj)
                     else:
                         extra_opt_tasks.append(task_obj)
+
+        # 4. Missing foundational concepts: attach inline callout to dependent task and record in gaps
+        candidate_mfs: list[dict[str, Any]] = []
+        explicit_foundations_low: set[str] = set()
+        for raw_mf in list(cm_t.get("missing_foundations") or ()) + list(top_missing_foundations.get(tid) or ()):
+            if isinstance(raw_mf, str) and raw_mf.strip():
+                f_name = raw_mf.strip()
+                explicit_foundations_low.add(f_name.casefold())
+                candidate_mfs.append({
+                    "foundation": f_name,
+                    "detail": f"Supplied materials skip {f_name}; review this foundation before starting this task.",
+                    "custom_detail": False,
+                })
+            elif isinstance(raw_mf, dict):
+                f_name = str(raw_mf.get("foundation") or raw_mf.get("prerequisite") or raw_mf.get("title") or "").strip()
+                raw_detail = str(raw_mf.get("detail") or "").strip()
+                if not f_name and not raw_detail:
+                    continue
+                if f_name:
+                    explicit_foundations_low.add(f_name.casefold())
+                item: dict[str, Any] = {
+                    "foundation": f_name or raw_detail,
+                    "detail": raw_detail or f"Supplied materials skip {f_name}; review this foundation before starting this task.",
+                    "custom_detail": bool(raw_detail),
+                }
+                for match_key in ("dependent_task_id", "dependent_task_kind", "exercise", "question_id"):
+                    if raw_mf.get(match_key):
+                        item[match_key] = str(raw_mf[match_key]).strip()
+                candidate_mfs.append(item)
+
+        if not is_mastered:
+            for pr in prereqs_by_tid.get(tid, ()):
+                pr_low = pr.casefold()
+                if pr in mastered_tids or pr_low in mastered_raw_lower or pr_low in explicit_foundations_low:
+                    continue
+                pr_cm = cm_topics.get(pr)
+                pr_title = str((pr_cm or {}).get("title") or pr).strip()
+                if pr_title.casefold() in explicit_foundations_low:
+                    continue
+                if pr_cm is None or not str(pr_cm.get("locator") or "").strip():
+                    candidate_mfs.append({
+                        "foundation": pr_title,
+                        "prerequisite_id": pr,
+                        "detail": f"Supplied materials skip {pr_title}; review this foundation before starting this task.",
+                        "custom_detail": False,
+                    })
+
+        all_block_tasks = topic_tasks + extra_opt_tasks
+        for mf_item in candidate_mfs:
+            dep_task: dict[str, Any] | None = None
+            if mf_item.get("dependent_task_id"):
+                dep_task = next((t for t in all_block_tasks if t.get("id") == mf_item["dependent_task_id"]), None)
+            if dep_task is None and mf_item.get("question_id"):
+                dep_task = next((t for t in all_block_tasks if t.get("question_id") == mf_item["question_id"]), None)
+            if dep_task is None and mf_item.get("exercise"):
+                ex_low = mf_item["exercise"].casefold()
+                dep_task = next((t for t in all_block_tasks if str(t.get("exercise") or "").casefold() == ex_low), None)
+            if dep_task is None and mf_item.get("dependent_task_kind"):
+                kind_low = mf_item["dependent_task_kind"].casefold()
+                dep_task = next((t for t in all_block_tasks if str(t.get("kind") or "").casefold() == kind_low), None)
+            if dep_task is None and all_block_tasks:
+                dep_task = all_block_tasks[0]
+
+            callout_entry: dict[str, Any] = {
+                "foundation": mf_item["foundation"],
+                "detail": mf_item["detail"],
+                "custom_detail": mf_item["custom_detail"],
+            }
+            if dep_task is not None:
+                callout_entry["dependent_task_id"] = dep_task["id"]
+                dep_task.setdefault("missing_foundations", []).append(callout_entry)
+            gap_target = f"{tid}:{mf_item['foundation']}"
+            _add_gap(
+                "missing_foundation",
+                gap_target,
+                mf_item["detail"],
+                topic_id=tid,
+                title=title,
+                foundation=mf_item["foundation"],
+                dependent_task_id=dep_task["id"] if dep_task is not None else None,
+                custom_detail=mf_item["custom_detail"],
+            )
 
         # Build concise recurrence summary (distinct from exam guidance)
         if is_no_exam:
@@ -4297,15 +4545,24 @@ def build_study_plan(
     all_optional_tasks: list[dict[str, Any]] = []
     followup_blocks: list[dict[str, Any]] = []
 
-    for pos, tid in enumerate(core_ordered, start=1):
+    core_pos = 1
+    for tid in core_ordered:
         block, extra_opt = _build_topic_block(
             tid,
             section="core",
             full_variants=False,
         )
-        block["order"] = pos
-        core_topics.append(block)
-        all_active_tasks.extend(block["tasks"])
+        if block["tasks"]:
+            block["order"] = core_pos
+            core_pos += 1
+            core_topics.append(block)
+            all_active_tasks.extend(block["tasks"])
+        elif tid in mastered_tids:
+            skipped_mastered_topics.append(tid)
+        else:
+            block["order"] = core_pos
+            core_pos += 1
+            core_topics.append(block)
         if extra_opt:
             followup_blocks.append({
                 "topic_id": tid,
@@ -4335,6 +4592,9 @@ def build_study_plan(
         )
         if extra_opt:
             block["tasks"].extend(extra_opt)
+        if not block["tasks"] and tid in mastered_tids:
+            skipped_mastered_topics.append(tid)
+            continue
         block["order"] = next_pos
         next_pos += 1
         optional_topics.append(block)
@@ -4366,6 +4626,13 @@ def build_study_plan(
         if localized != gap["detail"]:
             gap["original_detail"] = gap["detail"]
             gap["detail"] = localized
+    for task in all_active_tasks + all_optional_tasks:
+        for mf in task.get("missing_foundations") or ():
+            if isinstance(mf, dict) and not mf.get("custom_detail"):
+                localized = gap_detail({"kind": "missing_foundation", **mf}, lang_cfg["base"])
+                if localized != mf.get("detail"):
+                    mf["original_detail"] = mf.get("detail")
+                    mf["detail"] = localized
     plan: dict[str, Any] = {
         "schema_version": SYNTHESIS_SCHEMA_VERSION,
         "planning_mode": "simplified",
@@ -4397,6 +4664,10 @@ def build_study_plan(
     }
     if lang_cfg["mix_instructions"]:
         plan["language_mix_instructions"] = lang_cfg["mix_instructions"]
+    if mastered_raw:
+        plan["mastered_topics"] = mastered_raw
+    if skipped_mastered_topics:
+        plan["skipped_mastered_topics"] = skipped_mastered_topics
 
     if write and root is not None:
         canonical_root = subject_state.resolve_subject_root(root)

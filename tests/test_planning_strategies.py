@@ -648,6 +648,179 @@ class TestStudyPlanStrategies(unittest.TestCase):
         inherit = next(t for t in plan["core_topics"] + plan["optional_topics"] if t["topic_id"] == "TOP-INHERIT")
         self.assertEqual(inherit["recurrence"]["ratio"], "insufficient_evidence")
 
+    def test_zero_prior_knowledge_orders_prereqs_and_bridging_in_both_sections(self) -> None:
+        course_map, reconciled = _make_six_paper_fixture()
+        # Add a multi-hop prerequisite chain strictly inside Road to Excellence
+        course_map["topics"].extend([
+            {
+                "topic_id": "TOP-BASICS-OPT",
+                "title": "Lambda Basics",
+                "source_id": "C07",
+                "locator": "Course 07 - Lambdas.pdf",
+                "span": "pp. 1-4",
+                "pages": [1, 4],
+                "prerequisites": [],
+                "emphasized": False,
+                "bridging_exercises": [
+                    {
+                        "source_id": "TD07",
+                        "locator": "TD 07.pdf",
+                        "pages": [1, 1],
+                        "exercise": "Warm-up 1",
+                        "title": "Convert anonymous class to lambda",
+                    }
+                ],
+                "td_links": [],
+                "tp_links": [],
+            },
+            {
+                "topic_id": "TOP-STREAMS-OPT",
+                "title": "Stream Pipelines",
+                "source_id": "C08",
+                "locator": "Course 08 - Streams.pdf",
+                "span": "pp. 5-10",
+                "pages": [5, 10],
+                "prerequisites": ["TOP-BASICS-OPT"],
+                "emphasized": False,
+                "td_links": [],
+                "tp_links": [],
+            },
+        ])
+        reconciled["question_bank"].append({
+            "canonical_id": "Q25-STR",
+            "canonical_assessment_id": "EX-2025",
+            "sitting_id": "EX-2025",
+            "year": 2025,
+            "family_id": "FAM-STREAMS",
+            "pattern_label": "Trace stream pipeline",
+            "action": "trace",
+            "topic_ids": ["TOP-STREAMS-OPT"],
+            "source_locator": "exam_2025.pdf",
+            "exercise": "Exercise 5",
+            "subpart": "part 1",
+            "pages": [5, 5],
+            "variant_id": "VAR-STREAM",
+            "constraints": [],
+            "prompt": "Trace filter/map/collect",
+            "printed_marks": 3,
+            "final_scope": "in_scope",
+            "confidence": "high",
+        })
+        # Also attach a bridging exercise on TOP-CLASSES (Section 1 prerequisite)
+        course_map["topics"][0]["bridging_exercises"] = [
+            {
+                "source_id": "TD01",
+                "locator": "TD 01.pdf",
+                "pages": [1, 1],
+                "exercise": "Warm-up 0",
+                "title": "Identify class fields and constructor",
+            }
+        ]
+        synth = synthesis.synthesize_evidence(reconciled, course_map=course_map)
+        plan = synthesis.build_study_plan(synth, course_map=course_map)
+
+        core_ids = [t["topic_id"] for t in plan["core_topics"]]
+        opt_ids = [t["topic_id"] for t in plan["optional_topics"]]
+        self.assertEqual(core_ids.index("TOP-CLASSES") + 1, core_ids.index("TOP-INHERIT"))
+        self.assertIn("TOP-BASICS-OPT", opt_ids)
+        self.assertIn("TOP-STREAMS-OPT", opt_ids)
+        self.assertEqual(opt_ids.index("TOP-BASICS-OPT") + 1, opt_ids.index("TOP-STREAMS-OPT"))
+
+        classes_blk = next(t for t in plan["core_topics"] if t["topic_id"] == "TOP-CLASSES")
+        self.assertEqual([t["kind"] for t in classes_blk["tasks"][:3]], ["read", "bridging", "td_tp"])
+        self.assertTrue(classes_blk["tasks"][1]["is_bridging"])
+        self.assertTrue(classes_blk["tasks"][1]["is_foundation"])
+
+        basics_blk = next(t for t in plan["optional_topics"] if t["topic_id"] == "TOP-BASICS-OPT")
+        self.assertEqual([t["kind"] for t in basics_blk["tasks"]], ["read", "bridging"])
+
+    def test_mastered_topics_skips_unchecked_intro_keeps_checked_and_exam_practice_and_recurrence(self) -> None:
+        course_map, reconciled = _make_six_paper_fixture()
+        course_map["topics"][0]["bridging_exercises"] = [
+            {
+                "source_id": "TD01",
+                "locator": "TD 01.pdf",
+                "pages": [1, 1],
+                "exercise": "Warm-up 0",
+                "title": "Identify class fields and constructor",
+            }
+        ]
+        course_map["topics"][0]["td_links"][0]["is_foundation"] = True
+        synth = synthesis.synthesize_evidence(reconciled, course_map=course_map)
+        freq_before = copy.deepcopy(synth["frequency_matrix"])
+
+        first_plan = synthesis.build_study_plan(synth, course_map=course_map)
+        classes_first = next(t for t in first_plan["core_topics"] if t["topic_id"] == "TOP-CLASSES")
+        read_id = next(t["id"] for t in classes_first["tasks"] if t["kind"] == "read")
+        bridge_id = next(t["id"] for t in classes_first["tasks"] if t["kind"] == "bridging")
+        intro_td_id = next(t["id"] for t in classes_first["tasks"] if t["kind"] == "td_tp")
+        classes_exam_id = next(t["id"] for t in classes_first["tasks"] if t["kind"] == "exam_practice")
+
+        # 1. Declare mastered_topics (by title!) when none of TOP-CLASSES intro tasks are checked
+        profile_mastered = {
+            "mastered_topics": ["Classes and Encapsulation"],
+            "exclusions": [],
+        }
+        rebuilt = synthesis.build_study_plan(
+            synth,
+            course_map=course_map,
+            profile=profile_mastered,
+            previous_plan=first_plan,
+        )
+        all_rebuilt_ids = {t["id"] for t in rebuilt["tasks"] + rebuilt["optional_tasks"]}
+        self.assertNotIn(read_id, all_rebuilt_ids)
+        self.assertNotIn(bridge_id, all_rebuilt_ids)
+        self.assertNotIn(intro_td_id, all_rebuilt_ids)
+        # Dependent exam practice (both TOP-CLASSES's own exam question and TOP-INHERIT) remains intact!
+        self.assertIn(classes_exam_id, all_rebuilt_ids)
+        self.assertIn("TOP-INHERIT", [t["topic_id"] for t in rebuilt["core_topics"]])
+        # Mastered topic is NOT moved to excluded, and historical recurrence is untouched
+        self.assertNotIn("TOP-CLASSES", [e["topic_id"] for e in rebuilt["excluded"]])
+        self.assertEqual(synth["frequency_matrix"], freq_before)
+        # No spurious missing_reading_evidence gap for mastered topic
+        self.assertNotIn(
+            ("missing_reading_evidence", "TOP-CLASSES"),
+            {(g["kind"], g["target"]) for g in rebuilt["gaps"]},
+        )
+
+        # 2. If the reading task was ALREADY checked, preserve it while still skipping unchecked bridging/intro
+        rebuilt_checked = synthesis.build_study_plan(
+            synth,
+            course_map=course_map,
+            profile=profile_mastered,
+            previous_plan=first_plan,
+            completed_ids={read_id},
+        )
+        checked_tasks = {t["id"]: t for t in rebuilt_checked["tasks"] + rebuilt_checked["optional_tasks"]}
+        self.assertIn(read_id, checked_tasks)
+        self.assertTrue(checked_tasks[read_id].get("checked"))
+        self.assertNotIn(bridge_id, checked_tasks)
+        self.assertNotIn(intro_td_id, checked_tasks)
+        self.assertIn(classes_exam_id, checked_tasks)
+
+        # 3. A pure prerequisite mastered topic with zero remaining tasks is omitted cleanly
+        course_map["topics"].append({
+            "topic_id": "TOP-PURE-PRE",
+            "title": "Object Syntax Primer",
+            "source_id": "C00",
+            "locator": "Course 00 - Primer.pdf",
+            "pages": [1, 2],
+            "prerequisites": [],
+            "td_links": [],
+            "tp_links": [],
+        })
+        course_map["topics"][1]["prerequisites"].append("TOP-PURE-PRE")
+        synth2 = synthesis.synthesize_evidence(reconciled, course_map=course_map)
+        rebuilt_pure = synthesis.build_study_plan(
+            synth2,
+            course_map=course_map,
+            profile={"mastered_topics": ["TOP-PURE-PRE"]},
+            previous_plan=first_plan,
+        )
+        self.assertNotIn("TOP-PURE-PRE", [t["topic_id"] for t in rebuilt_pure["core_topics"] + rebuilt_pure["optional_topics"]])
+        self.assertIn("TOP-PURE-PRE", rebuilt_pure["skipped_mastered_topics"])
+        self.assertIn("TOP-INHERIT", [t["topic_id"] for t in rebuilt_pure["core_topics"]])
+
 
 class TestBudgetFreePlanningAndReviewFlow(unittest.TestCase):
     def _caps(self) -> dict:
