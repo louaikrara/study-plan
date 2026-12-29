@@ -5207,7 +5207,7 @@ def build_prerequisite_graph(
     return graph
 
 
-_VAGUE_SELECTION_TOKENS: frozenset[str] = frozenset({
+_BASE_VAGUE_TOKENS: frozenset[str] = frozenset({
     "placeholder",
     "required",
     "necessary",
@@ -5228,6 +5228,10 @@ _VAGUE_SELECTION_TOKENS: frozenset[str] = frozenset({
     "lgtm",
     "no issues",
     "nothing found",
+    "todo",
+})
+
+_VAGUE_SELECTION_TOKENS: frozenset[str] = _BASE_VAGUE_TOKENS | frozenset({
     "same",
     "extra",
     "extra practice",
@@ -5239,8 +5243,16 @@ _VAGUE_SELECTION_TOKENS: frozenset[str] = frozenset({
     "representative",
     "distinct_variation",
     "distinct variation",
-    "todo",
 })
+
+_BOILERPLATE_SELECTION_PREFIXES: tuple[str, ...] = (
+    "extra practice",
+    "more practice",
+    "placeholder",
+    "same as",
+    "to be determined",
+    "tbd ",
+)
 
 
 def _is_concrete_rationale_text(value: Any) -> bool:
@@ -5250,7 +5262,43 @@ def _is_concrete_rationale_text(value: Any) -> bool:
     if len(cleaned) < 8:
         return False
     low = cleaned.casefold().rstrip(".!")
-    return low not in _VAGUE_SELECTION_TOKENS
+    if low in _VAGUE_SELECTION_TOKENS:
+        return False
+    return not low.startswith(_BOILERPLATE_SELECTION_PREFIXES)
+
+
+def _is_explicitly_repetitive(entry: dict[str, Any]) -> bool:
+    if not isinstance(entry, dict):
+        return False
+    return bool(
+        entry.get("is_repetitive") is True
+        or entry.get("repetitive") is True
+        or str(entry.get("learning_value") or "").strip().casefold() in {"repetitive", "repetition"}
+    )
+
+
+def _record_and_find_duplicate(
+    tid: str,
+    skill_keys: list[str],
+    phys_keys: list[str],
+    seen_skill_keys: dict[str, str],
+    seen_phys_keys: dict[str, str],
+) -> str | None:
+    """Track canonical skill and physical keys and return the first matching task ID if duplicated."""
+    duplicate_of: str | None = None
+    for sk in skill_keys:
+        if sk in seen_skill_keys:
+            if duplicate_of is None:
+                duplicate_of = seen_skill_keys[sk]
+        else:
+            seen_skill_keys[sk] = tid
+    for pk in phys_keys:
+        if pk in seen_phys_keys:
+            if duplicate_of is None:
+                duplicate_of = seen_phys_keys[pk]
+        else:
+            seen_phys_keys[pk] = tid
+    return duplicate_of
 
 
 def _exercise_skill_key(entry: dict[str, Any]) -> str:
@@ -5465,11 +5513,14 @@ def validate_selection_rationale(
                 task_id=tid,
             )
 
-        merged: dict[str, Any] = {**plan_task, **entry}
+        # Keep authoritative study_plan task metadata non-shadowable by selection-rationale.json.
+        merged: dict[str, Any] = {**entry, **plan_task} if plan_task else dict(entry)
         section = _normalize_section_label(merged.get("section"))
         ex_by_id[tid] = merged
 
-        dlv = merged.get("distinct_learning_value")
+        dlv = entry.get("distinct_learning_value")
+        if not dlv and plan_task:
+            dlv = plan_task.get("distinct_learning_value")
         if not _is_concrete_rationale_text(dlv):
             _fail(
                 "missing_distinct_learning_value",
@@ -5478,33 +5529,26 @@ def validate_selection_rationale(
                 section=section,
             )
 
-        skill_key = _exercise_skill_key(merged)
-        phys_key = _exercise_physical_key(merged)
-        lv_low = str(merged.get("learning_value") or "").strip().casefold()
-        explicit_rep = bool(
-            merged.get("is_repetitive") is True
-            or merged.get("repetitive") is True
-            or lv_low in {"repetitive", "repetition"}
-        )
+        # Detect collisions across both authoritative study_plan fields and any explicit entry overrides.
+        skill_keys: list[str] = []
+        for candidate_key in (_exercise_skill_key(plan_task) if plan_task else "", _exercise_skill_key(entry)):
+            if candidate_key and candidate_key not in skill_keys:
+                skill_keys.append(candidate_key)
+        phys_keys: list[str] = []
+        for candidate_pk in (_exercise_physical_key(plan_task) if plan_task else "", _exercise_physical_key(entry)):
+            if candidate_pk and candidate_pk not in phys_keys:
+                phys_keys.append(candidate_pk)
 
-        duplicate_of: str | None = None
-        if skill_key:
-            if skill_key in first_by_skill_key:
-                duplicate_of = first_by_skill_key[skill_key]
-            else:
-                first_by_skill_key[skill_key] = tid
-        if duplicate_of is None and phys_key:
-            if phys_key in first_by_phys_key:
-                duplicate_of = first_by_phys_key[phys_key]
-            else:
-                first_by_phys_key[phys_key] = tid
-        elif phys_key and phys_key not in first_by_phys_key:
-            first_by_phys_key[phys_key] = tid
+        explicit_rep = _is_explicitly_repetitive(plan_task) or _is_explicitly_repetitive(entry)
+        duplicate_of = _record_and_find_duplicate(tid, skill_keys, phys_keys, first_by_skill_key, first_by_phys_key)
 
         is_repeat = explicit_rep or duplicate_of is not None
-        rep_reason = entry.get("repetition_reason")
-        if not rep_reason and plan_task:
+        if "repetition_reason" in entry:
+            rep_reason = entry.get("repetition_reason")
+        elif plan_task:
             rep_reason = plan_task.get("repetition_reason")
+        else:
+            rep_reason = None
 
         if is_repeat:
             if _is_concrete_rationale_text(rep_reason):
@@ -5597,6 +5641,13 @@ def validate_selection_rationale(
                 drill_id=drill_id,
                 covered_by_task_id=covered_id,
             )
+        elif not skip_skill and not skip_fam and not skip_topic:
+            _fail(
+                "covering_task_skill_mismatch",
+                f"Skipped drill {drill_id!r} lacks skill_key, family_id, and topic_id metadata to verify coverage by {covered_id!r}.",
+                drill_id=drill_id,
+                covered_by_task_id=covered_id,
+            )
 
     return _finalize(
         reading_count=len(readings),
@@ -5660,28 +5711,17 @@ def build_selection_rationale(
 
         skill_key = _exercise_skill_key(task)
         phys_key = _exercise_physical_key(task)
-        duplicate_of: str | None = None
-        if skill_key:
-            if skill_key in seen_skill_keys:
-                duplicate_of = seen_skill_keys[skill_key]
-            else:
-                seen_skill_keys[skill_key] = tid
-        if duplicate_of is None and phys_key:
-            if phys_key in seen_phys_keys:
-                duplicate_of = seen_phys_keys[phys_key]
-            else:
-                seen_phys_keys[phys_key] = tid
-        elif phys_key and phys_key not in seen_phys_keys:
-            seen_phys_keys[phys_key] = tid
+        duplicate_of = _record_and_find_duplicate(
+            tid,
+            [skill_key] if skill_key else [],
+            [phys_key] if phys_key else [],
+            seen_skill_keys,
+            seen_phys_keys,
+        )
 
         rep_reason_raw = task.get("repetition_reason")
         rep_reason = str(rep_reason_raw).strip() if isinstance(rep_reason_raw, str) and rep_reason_raw.strip() else None
-        is_rep = bool(
-            task.get("is_repetitive") is True
-            or task.get("repetitive") is True
-            or str(task.get("learning_value") or "").strip().casefold() in {"repetitive", "repetition"}
-            or duplicate_of is not None
-        )
+        is_rep = _is_explicitly_repetitive(task) or duplicate_of is not None
         ex_entry: dict[str, Any] = {
             "task_id": tid,
             "kind": kind or "exercise",
@@ -6727,10 +6767,13 @@ def build_study_plan(
 
     if write and root is not None:
         # Resolve skipped repetitive drills against final locked task IDs.
+        task_by_id: dict[str, dict[str, Any]] = {}
         task_id_by_question_id: dict[str, str] = {}
         for t_obj in all_plan_tasks:
             q_id = str(t_obj.get("question_id") or "").strip()
             t_id = str(t_obj.get("id") or "").strip()
+            if t_id:
+                task_by_id[t_id] = t_obj
             if q_id and t_id:
                 task_id_by_question_id[q_id] = t_id
         resolved_skipped_drills: list[dict[str, Any]] = []
@@ -6745,6 +6788,7 @@ def build_study_plan(
                     cov_task_id = str(assigned_ref.get("id") or "").strip()
             if not cov_task_id or cov_task_id not in live_task_ids:
                 continue
+            cov_task = task_by_id.get(cov_task_id) or {}
             dedup_key = (str(sk.get("drill_id") or ""), str(sk.get("topic_id") or ""), cov_task_id)
             if dedup_key in seen_skipped_keys:
                 continue
@@ -6752,12 +6796,10 @@ def build_study_plan(
             clean_sk = {k: v for k, v in sk.items() if not k.startswith("_")}
             clean_sk["covered_by_task_id"] = cov_task_id
             if clean_sk.get("kind") == "exam_practice":
-                clean_sk["skill_key"] = _exercise_skill_key(clean_sk) or None
+                # Use the covering task's skill_key when a multi-topic question was assigned under a sibling topic.
+                cov_skill = _exercise_skill_key(cov_task)
+                clean_sk["skill_key"] = cov_skill or _exercise_skill_key(clean_sk) or None
             resolved_skipped_drills.append(clean_sk)
-
-        # Strip temporary cand->task back-references from emitted tasks before serializing.
-        for t_obj in all_plan_tasks:
-            t_obj.pop("_assigned_task", None)
 
         plan["prerequisite_graph_rel"] = PREREQUISITE_GRAPH_REL
         plan["requires_prerequisite_graph"] = True
@@ -6794,9 +6836,6 @@ def build_study_plan(
                 requires_selection_rationale=True,
                 selection_rationale_rel=SELECTION_RATIONALE_REL,
             )
-    else:
-        for t_obj in all_plan_tasks:
-            t_obj.pop("_assigned_task", None)
 
     return plan
 
@@ -7381,7 +7420,14 @@ def main(argv: list[str] | None = None) -> int:
                 _emit({"ok": False, "error": f"Missing study plan: {plan_path.as_posix()}"}, as_json=args.as_json)
                 return 2
             if args.skipped:
-                skipped_obj = _load_json_if_exists(Path(args.skipped))
+                skipped_path = Path(args.skipped)
+                if not skipped_path.is_file():
+                    _emit({"ok": False, "error": f"Missing skipped-drills file: {skipped_path.as_posix()}"}, as_json=args.as_json)
+                    return 2
+                skipped_obj = json.loads(skipped_path.read_text(encoding="utf-8"))
+                if not isinstance(skipped_obj, list):
+                    _emit({"ok": False, "error": f"Skipped-drills file must contain a JSON list: {skipped_path.as_posix()}"}, as_json=args.as_json)
+                    return 2
             else:
                 existing_sel = _load_json_if_exists(root / SELECTION_RATIONALE_REL)
                 skipped_obj = existing_sel.get("skipped_drills") if isinstance(existing_sel, dict) else None

@@ -180,6 +180,21 @@ def _run_cli(args: list[str]) -> tuple[int, dict]:
     return code, json.loads(buf.getvalue())
 
 
+def _init_interactive_subject(root: Path, profile: dict) -> Path:
+    state_dir = subject_state.ensure_state_dir(root)
+    subject_state.atomic_write_json(state_dir / "student-profile.json", profile)
+    subject_state.StateManifest(root).init(subject_name="Linear Algebra")
+    manifest = subject_state.StateManifest(root)
+    st = manifest.load()
+    st["execution"] = "interactive"
+    st["gate_revision"] = 1
+    st.setdefault("approvals", {})["draft"] = {"revision": 1, "status": "approved", "note": "ok"}
+    st["approvals"]["adjudicated_plan"] = {"revision": 1, "status": "approved", "note": "ok"}
+    st["approvals"]["checklists"] = {"revision": 1, "status": "approved", "note": "ok"}
+    manifest.save(st)
+    return state_dir
+
+
 class TestSelectionRationalePersistence(unittest.TestCase):
     def test_build_study_plan_persists_valid_selection_rationale_and_records_skipped_drills(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -377,7 +392,7 @@ class TestRepetitiveDrillGuardAndCoverage(unittest.TestCase):
         self.assertIn("unexcused_repetitive_drill", [v["kind"] for v in res["violations"]])
 
     def test_rejects_vague_distinct_learning_value_and_incomplete_reading_minimality(self) -> None:
-        for bad_dlv in ("", "ok", "representative", "distinct_variation", "extra practice", "todo"):
+        for bad_dlv in ("", "ok", "representative", "distinct_variation", "extra practice", "extra practice for exam", "placeholder text", "todo"):
             with self.subTest(bad_dlv=bad_dlv):
                 doc = {
                     "readings": [],
@@ -478,6 +493,14 @@ class TestRepetitiveDrillGuardAndCoverage(unittest.TestCase):
                     "covered_by_task_id": "T02",
                 },
             ),
+            (
+                "covering_task_skill_mismatch",
+                {
+                    "drill_id": "q-dup-6",
+                    "kind": "td_tp",
+                    "covered_by_task_id": "T02",
+                },
+            ),
         ]
         for expected_kind, skipped_entry in cases:
             with self.subTest(expected_kind=expected_kind, drill_id=skipped_entry["drill_id"]):
@@ -529,6 +552,102 @@ class TestRepetitiveDrillGuardAndCoverage(unittest.TestCase):
             self.assertEqual(code_regen, 0)
             self.assertTrue(res_regen["validation"]["ok"])
 
+            # CLI selection --skipped rejects missing or non-list files instead of silently ignoring them.
+            code_miss, res_miss = _run_cli(["selection", "--root", str(root), "--skipped", str(root / "missing.json"), "--json"])
+            self.assertEqual(code_miss, 2)
+            self.assertFalse(res_miss["ok"])
+            bad_skipped = root / "bad-skipped.json"
+            bad_skipped.write_text('{"not": "a list"}', encoding="utf-8")
+            code_bad_sk, res_bad_sk = _run_cli(["selection", "--root", str(root), "--skipped", str(bad_skipped), "--json"])
+            self.assertEqual(code_bad_sk, 2)
+            self.assertFalse(res_bad_sk["ok"])
+
+    def test_multi_topic_exam_question_produces_valid_skipped_drill_coverage(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            course_map, _, profile = _make_selection_fixture(root)
+            reconciled = {
+                "assessments": [
+                    {
+                        "canonical_assessment_id": f"a-{yr}",
+                        "sitting_id": f"a-{yr}",
+                        "year": yr,
+                        "assessment_type": "final",
+                        "instructor": "Prof A",
+                        "syllabus_period": "2023-2025",
+                        "readability": "readable",
+                        "statement_sources": [f"Exams/{yr}.pdf"],
+                        "source_locator": f"Exams/{yr}.pdf",
+                    }
+                    for yr in (2024, 2025)
+                ],
+                "question_bank": [
+                    {
+                        "canonical_id": "q-multi-2025",
+                        "canonical_assessment_id": "a-2025",
+                        "sitting_id": "a-2025",
+                        "year": 2025,
+                        "family_id": "FAM-shared",
+                        "pattern_label": "Compute eigenvalues and diagonalize a 3x3 matrix",
+                        "variant_id": "std",
+                        "constraints": ["real_roots"],
+                        "topic_ids": ["eigenvalues", "diagonalization"],
+                        "final_scope": "in_scope",
+                        "source_locator": "Exams/2025.pdf",
+                        "pages": [1, 1],
+                        "exercise": "Exercise 1",
+                    },
+                    {
+                        "canonical_id": "q-multi-2024",
+                        "canonical_assessment_id": "a-2024",
+                        "sitting_id": "a-2024",
+                        "year": 2024,
+                        "family_id": "FAM-shared",
+                        "pattern_label": "Compute eigenvalues and diagonalize a 3x3 matrix",
+                        "variant_id": "std",
+                        "constraints": ["real_roots"],
+                        "topic_ids": ["eigenvalues", "diagonalization"],
+                        "final_scope": "in_scope",
+                        "source_locator": "Exams/2024.pdf",
+                        "pages": [1, 1],
+                        "exercise": "Exercise 1",
+                    },
+                ],
+            }
+            products = synthesis.synthesize_evidence(reconciled, course_map=course_map)
+            plan = synthesis.build_study_plan(products, course_map=course_map, profile=profile, root=root, write=True)
+            rationale = synthesis.load_selection_rationale(root)
+            res = synthesis.validate_selection_rationale(rationale, study_plan=plan)
+            self.assertTrue(res["ok"], res["violations"])
+            self.assertTrue(any(s["drill_id"] == "q-multi-2024" for s in rationale["skipped_drills"]))
+
+    def test_rationale_cannot_shadow_plan_repetition_flags_or_bypass_cleared_reason(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            course_map, products, profile = _make_selection_fixture(root)
+            plan = synthesis.build_study_plan(products, course_map=course_map, profile=profile, root=root, write=True)
+            rationale = synthesis.load_selection_rationale(root)
+
+            # Mark a task repetitive in study_plan with a valid repetition_reason.
+            target_task = next(t for t in plan["optional_tasks"] if t["kind"] == "exam_practice")
+            target_task["is_repetitive"] = True
+            target_task["repetition_reason"] = "Exam-speed fluency under timed conditions."
+
+            # Shadowing is_repetitive=False and clearing repetition_reason="" in rationale MUST fail validation.
+            tampered = json.loads(json.dumps(rationale))
+            entry = next(e for e in tampered["selected_exercises"] if e["task_id"] == target_task["id"])
+            entry["is_repetitive"] = False
+            entry["repetition_reason"] = ""
+            res = synthesis.validate_selection_rationale(tampered, study_plan=plan)
+            self.assertFalse(res["ok"])
+            self.assertIn("unexcused_repetitive_drill", [v["kind"] for v in res["violations"]])
+
+            # Keeping a concrete repetition_reason allows it end-to-end.
+            entry["is_repetitive"] = True
+            entry["repetition_reason"] = "Exam-speed fluency under timed conditions."
+            res_ok = synthesis.validate_selection_rationale(tampered, study_plan=plan)
+            self.assertTrue(res_ok["ok"], res_ok["violations"])
+
 
 class TestSelectionRationaleReviewAndPublicationGates(unittest.TestCase):
     def test_fresh_run_requires_valid_selection_rationale_before_review_and_publication(self) -> None:
@@ -538,17 +657,7 @@ class TestSelectionRationaleReviewAndPublicationGates(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             course_map, products, profile = _make_selection_fixture(root)
-            state_dir = subject_state.ensure_state_dir(root)
-            subject_state.atomic_write_json(state_dir / "student-profile.json", profile)
-            subject_state.StateManifest(root).init(subject_name="Linear Algebra")
-            manifest = subject_state.StateManifest(root)
-            st = manifest.load()
-            st["execution"] = "interactive"
-            st["gate_revision"] = 1
-            st.setdefault("approvals", {})["draft"] = {"revision": 1, "status": "approved", "note": "ok"}
-            st["approvals"]["adjudicated_plan"] = {"revision": 1, "status": "approved", "note": "ok"}
-            st["approvals"]["checklists"] = {"revision": 1, "status": "approved", "note": "ok"}
-            manifest.save(st)
+            _init_interactive_subject(root, profile)
 
             plan = synthesis.build_study_plan(products, course_map=course_map, profile=profile, root=root, write=True)
             brief = synthesis.build_planner_brief(products, profile=profile, study_plan=plan, root=root, write=True)
@@ -656,17 +765,7 @@ class TestSelectionRationaleReviewAndPublicationGates(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             course_map, products, profile = _make_selection_fixture(root)
-            state_dir = subject_state.ensure_state_dir(root)
-            subject_state.atomic_write_json(state_dir / "student-profile.json", profile)
-            subject_state.StateManifest(root).init(subject_name="Linear Algebra")
-            manifest = subject_state.StateManifest(root)
-            st = manifest.load()
-            st["execution"] = "interactive"
-            st["gate_revision"] = 1
-            st.setdefault("approvals", {})["draft"] = {"revision": 1, "status": "approved", "note": "ok"}
-            st["approvals"]["adjudicated_plan"] = {"revision": 1, "status": "approved", "note": "ok"}
-            st["approvals"]["checklists"] = {"revision": 1, "status": "approved", "note": "ok"}
-            manifest.save(st)
+            state_dir = _init_interactive_subject(root, profile)
 
             # Legacy v2.0.0 plan written directly without selection-rationale.json or markers.
             plan = synthesis.build_study_plan(products, course_map=course_map, profile=profile, write=False)
@@ -734,4 +833,86 @@ class TestSelectionRationaleReviewAndPublicationGates(unittest.TestCase):
                     budget_free=True,
                     require_selection_rationale=True,
                 )
+
+    def test_end_to_end_repetition_reason_exception_and_unexcused_repeat_block(self) -> None:
+        from tests.publication_fixture import READING_AUDIT, review_for_publication
+        from tests.test_intake import make_base_capabilities
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            course_map, products, profile = _make_selection_fixture(root)
+            state_dir = _init_interactive_subject(root, profile)
+            plan = synthesis.build_study_plan(products, course_map=course_map, profile=profile, root=root, write=True)
+
+            # Inject a repeated exam_practice drill into Road to Excellence WITHOUT repetition_reason.
+            first_exam = next(t for t in plan["tasks"] if t["kind"] == "exam_practice")
+            unexcused_dup = {
+                **first_exam,
+                "id": "T90",
+                "section": "optional",
+                "question_id": "q-2024-1",
+                "source_locator": "Exams/2024.pdf",
+                "is_repetitive": True,
+                "repetition_reason": None,
+            }
+            plan["optional_tasks"].append(unexcused_dup)
+            plan["optional_topics"][0]["tasks"].append(unexcused_dup)
+            subject_state.atomic_write_json(state_dir / "planning" / "study-plan.json", plan)
+            synthesis.build_prerequisite_graph(
+                products,
+                course_map=course_map,
+                profile=profile,
+                study_plan=plan,
+                root=root,
+                write=True,
+            )
+            synthesis.build_selection_rationale(plan, root=root, write=True)
+
+            brief = synthesis.build_planner_brief(products, profile=profile, study_plan=plan, root=root, write=True)
+            dispatch = review_flow.prepare_planner_dispatch(root, brief=brief, capabilities=make_base_capabilities(), write=True)
+            draft = {
+                "author_role": "fresh_planner",
+                "planning_mode": "simplified",
+                "complete": True,
+                "study_plan": plan,
+                "omissions": [],
+                "tradeoffs": ["Test unexcused repeat vs explicit repetition_reason."],
+            }
+            with self.assertRaisesRegex(review_flow.ReviewerBundleError, "unexcused|repetition_reason"):
+                review_flow.prepare_reviewer_bundle(
+                    root,
+                    draft=draft,
+                    student_requirements=profile,
+                    course_map=course_map,
+                    evidence_products=products,
+                    raw_subparts=[],
+                    planner_context_id=dispatch["context_id"],
+                    simplified_planning=True,
+                )
+
+            # Tagging the repeated drill with a concrete repetition_reason unblocks review and publication.
+            unexcused_dup["repetition_reason"] = "Exam-speed fluency under timed conditions."
+            subject_state.atomic_write_json(state_dir / "planning" / "study-plan.json", plan)
+            synthesis.build_selection_rationale(plan, root=root, write=True, require_valid=True)
+
+            bundle = review_flow.prepare_reviewer_bundle(
+                root,
+                draft=draft,
+                student_requirements=profile,
+                course_map=course_map,
+                evidence_products=products,
+                raw_subparts=[],
+                planner_context_id=dispatch["context_id"],
+                simplified_planning=True,
+                write=True,
+            )
+            self.assertEqual(bundle["selection_rationale"]["summary"]["excused_repetitive_count"], 1)
+            review_for_publication(root, plan)
+            pub = checklist.publish_module_outputs(
+                root,
+                module_name="Linear Algebra",
+                study_plan=plan,
+                synthesis_products=products,
+            )
+            self.assertTrue(pub["ok"])
 

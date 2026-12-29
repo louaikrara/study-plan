@@ -635,15 +635,22 @@ def _extract_reading_justifications(draft: dict[str, Any]) -> dict[str, dict[str
     return out
 
 
-def _check_prerequisite_graph_gate(
+def _check_planning_artifact_gate(
     root: Path,
     draft_or_plan: dict[str, Any] | None,
     *,
+    rel_path: str,
+    label: str,
+    require_key: str,
+    rel_key: str,
+    inline_key: str,
+    loader: Any,
+    validator: Any,
     require: bool = False,
 ) -> dict[str, Any] | None:
-    """Enforce a valid persisted prerequisite graph on fresh runs while keeping legacy v2.0.0 readable."""
+    """Enforce a valid persisted planning artifact on fresh runs while keeping legacy v2.0.0 readable."""
     canonical_root = subject_state.resolve_subject_root(root)
-    graph_path = canonical_root / synthesis.PREREQUISITE_GRAPH_REL
+    artifact_path = canonical_root / rel_path
 
     sources: list[dict[str, Any]] = []
     if isinstance(draft_or_plan, dict):
@@ -665,15 +672,15 @@ def _check_prerequisite_graph_gate(
                     saved_study_plan = loaded
 
     has_marker = any(
-        src.get("requires_prerequisite_graph") is True
-        or bool(src.get("prerequisite_graph_rel"))
-        or bool(src.get("prerequisite_graph"))
+        src.get(require_key) is True
+        or bool(src.get(rel_key))
+        or bool(src.get(inline_key))
         for src in sources
     )
-    if not require and not graph_path.is_file() and not has_marker:
+    if not require and not artifact_path.is_file() and not has_marker:
         return None
-    if not graph_path.is_file():
-        raise ValueError(f"Missing required prerequisite graph at {synthesis.PREREQUISITE_GRAPH_REL}.")
+    if not artifact_path.is_file():
+        raise ValueError(f"Missing required {label} at {rel_path}.")
 
     study_plan: dict[str, Any] | None = saved_study_plan
     if isinstance(draft_or_plan, dict):
@@ -683,9 +690,30 @@ def _check_prerequisite_graph_gate(
         elif "tasks" in draft_or_plan or "core_topics" in draft_or_plan:
             study_plan = draft_or_plan
 
-    graph = synthesis.load_prerequisite_graph(canonical_root)
-    synthesis.validate_prerequisite_graph(graph, study_plan=study_plan, raise_on_error=True)
-    return graph
+    doc = loader(canonical_root)
+    validator(doc, study_plan=study_plan, raise_on_error=True)
+    return doc
+
+
+def _check_prerequisite_graph_gate(
+    root: Path,
+    draft_or_plan: dict[str, Any] | None,
+    *,
+    require: bool = False,
+) -> dict[str, Any] | None:
+    """Enforce a valid persisted prerequisite graph on fresh runs while keeping legacy v2.0.0 readable."""
+    return _check_planning_artifact_gate(
+        root,
+        draft_or_plan,
+        rel_path=synthesis.PREREQUISITE_GRAPH_REL,
+        label="prerequisite graph",
+        require_key="requires_prerequisite_graph",
+        rel_key="prerequisite_graph_rel",
+        inline_key="prerequisite_graph",
+        loader=synthesis.load_prerequisite_graph,
+        validator=synthesis.validate_prerequisite_graph,
+        require=require,
+    )
 
 
 def _check_selection_rationale_gate(
@@ -695,50 +723,18 @@ def _check_selection_rationale_gate(
     require: bool = False,
 ) -> dict[str, Any] | None:
     """Enforce a valid persisted selection-rationale artifact on fresh runs while keeping legacy v2.0.0 readable."""
-    canonical_root = subject_state.resolve_subject_root(root)
-    rationale_path = canonical_root / synthesis.SELECTION_RATIONALE_REL
-
-    sources: list[dict[str, Any]] = []
-    if isinstance(draft_or_plan, dict):
-        sources.append(draft_or_plan)
-        if isinstance(draft_or_plan.get("study_plan"), dict):
-            sources.append(draft_or_plan["study_plan"])
-
-    saved_study_plan: dict[str, Any] | None = None
-    for rel in ("planning/study-plan.json", "state.json"):
-        p = canonical_root / subject_state.STATE_DIR_NAME / rel
-        if p.is_file():
-            try:
-                loaded = json.loads(p.read_text(encoding="utf-8"))
-            except (OSError, ValueError, json.JSONDecodeError):
-                loaded = None
-            if isinstance(loaded, dict):
-                sources.append(loaded)
-                if rel == "planning/study-plan.json":
-                    saved_study_plan = loaded
-
-    has_marker = any(
-        src.get("requires_selection_rationale") is True
-        or bool(src.get("selection_rationale_rel"))
-        or bool(src.get("selection_rationale"))
-        for src in sources
+    return _check_planning_artifact_gate(
+        root,
+        draft_or_plan,
+        rel_path=synthesis.SELECTION_RATIONALE_REL,
+        label="selection rationale",
+        require_key="requires_selection_rationale",
+        rel_key="selection_rationale_rel",
+        inline_key="selection_rationale",
+        loader=synthesis.load_selection_rationale,
+        validator=synthesis.validate_selection_rationale,
+        require=require,
     )
-    if not require and not rationale_path.is_file() and not has_marker:
-        return None
-    if not rationale_path.is_file():
-        raise ValueError(f"Missing required selection rationale at {synthesis.SELECTION_RATIONALE_REL}.")
-
-    study_plan: dict[str, Any] | None = saved_study_plan
-    if isinstance(draft_or_plan, dict):
-        nested = draft_or_plan.get("study_plan")
-        if isinstance(nested, dict):
-            study_plan = nested
-        elif "tasks" in draft_or_plan or "core_topics" in draft_or_plan:
-            study_plan = draft_or_plan
-
-    rationale = synthesis.load_selection_rationale(canonical_root)
-    synthesis.validate_selection_rationale(rationale, study_plan=study_plan, raise_on_error=True)
-    return rationale
 
 
 def prepare_reviewer_bundle(
