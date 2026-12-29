@@ -2302,6 +2302,23 @@ def _dedupe_append(target: list[str], value: str) -> None:
         target.append(value)
 
 
+def _merge_passage(passages: list[dict[str, Any]], incoming: dict[str, Any]) -> None:
+    """A later chunk can add rationale to an already identified reading."""
+    rationale = ("without_it", "justification", "needed_by_task_ids")
+
+    def identity(passage: dict[str, Any]) -> dict[str, Any]:
+        return {k: v for k, v in passage.items() if k not in rationale}
+
+    key = identity(incoming)
+    for passage in passages:
+        if identity(passage) == key:
+            for field in rationale:
+                if incoming.get(field) and not passage.get(field):
+                    passage[field] = incoming[field]
+            return
+    passages.append(incoming)
+
+
 def _merge_reading_evidence(topic: dict[str, Any], raw: dict[str, Any], locator: str, source_id: str) -> None:
     """Keep passage-specific evidence attached to its source across overlapping chunks."""
     for key in ("without_it", "justification", "needed_by_task_ids", "passage_title", "section_heading"):
@@ -2321,6 +2338,8 @@ def _merge_reading_evidence(topic: dict[str, Any], raw: dict[str, Any], locator:
                 if (entry.get("locator") or entry.get("source_locator")) == locator:
                     entry.setdefault("source_id", source_id)
                 entry.update(_material_reference(entry))
+                _merge_passage(topic.setdefault(key, []), entry)
+                continue
             bucket = topic.setdefault(key, [])
             if entry not in bucket:
                 bucket.append(entry)

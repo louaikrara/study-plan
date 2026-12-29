@@ -164,8 +164,9 @@ class TestDisjointReadingPassagesAndKeys(unittest.TestCase):
             course, products, profile = _make_disjoint_fixture(root)
             topic = course["topics"][0]
             first, second, third = topic["passages"]
+            partial = {k: v for k, v in second.items() if k != "justification"}
             chunks = [
-                {"topics": [dict(topic, passages=[first, second])]},
+                {"topics": [dict(topic, passages=[first, partial])]},
                 {"topics": [dict(topic, passages=[second, third], missing_foundations=["place value"])]},
             ]
             reconciled = curriculum.reconcile_material_findings(root, material_chunks=chunks)
