@@ -31,7 +31,8 @@ _MD_LINK_TARGET_RE = re.compile(r"\]\(([^)]*)\)")
 _VALID_MD_LINK_RE = re.compile(r"\[[^\[\]]*\]\([^)]*\)")
 _CHECKBOX_PREFIX_RE = re.compile(r"^(\s*(?:[-*+] )?)\[[xX ]\] ")
 _PDF_PAGE_FRAGMENT_RE = re.compile(r"^page=([1-9]\d*)$")
-_URI_SCHEME_RE = re.compile(r"^([A-Za-z][A-Za-z0-9+.-]+):")
+_URI_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
+_REFERENCE_URI_RE = re.compile(r"^ {0,3}\[[^\[\]]+\]:\s*<?([A-Za-z][A-Za-z0-9+.-]*:[^\s>]+)")
 
 RLM = "\u200f"
 LRM = "\u200e"
@@ -849,6 +850,9 @@ def lint_markdown(
             targets = _MD_LINK_TARGET_RE.findall(link_scan)
             if link_scan.count("](") != len(targets):
                 violations.append(_violation("broken_link_syntax", "Broken Markdown link syntax.", line=lineno))
+            definition = _REFERENCE_URI_RE.match(link_scan)
+            if definition:
+                targets.append(definition.group(1))
             for target in targets:
                 links.append(target)
                 if _URI_SCHEME_RE.match(target):

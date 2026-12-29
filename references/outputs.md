@@ -29,7 +29,7 @@ python3 "$S/scripts/zed_preview.py" gate --root "$ROOT"
 
 ### Optional Linux + Zed + Okular native PDF navigation (#43)
 
-Default `publish-module` output stays 100% portable with zero custom-scheme links and zero desktop setup. On **Linux + Zed + Okular only** (Windows and macOS are out of scope for v1), students can explicitly opt in to one-click page jumps using a dedicated `study-plan-pdf://` scheme (`x-scheme-handler/study-plan-pdf`) without modifying `application/pdf` or any pre-existing scheme handler:
+Without opt-in, `publish-module` produces portable links and requires no desktop setup. Registration enables native links on later publishes at the registered root. Use `--portable-only` to override that preference for one publish. On **Linux + Zed + Okular only** (Windows and macOS are out of scope for v1), students can explicitly opt in to one-click page jumps using a dedicated `study-plan-pdf://` scheme (`x-scheme-handler/study-plan-pdf`) without modifying `application/pdf` or any pre-existing scheme handler:
 
 ```sh
 python3 "$S/scripts/native_pdf.py" status

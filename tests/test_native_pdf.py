@@ -336,6 +336,8 @@ class TestNativePdfLifecycle(unittest.TestCase):
 
             # Register two distinct subjects concurrently
             reg_a = native_pdf.register_subject(subj_a, env=sandbox.env)
+            state = json.loads((subj_a / ".exam-prep/state.json").read_text(encoding="utf-8"))
+            self.assertEqual(state["phase"], "init")
             reg_b = native_pdf.register_subject(subj_b, env=sandbox.env)
             self.assertTrue(reg_a["ok"])
             self.assertTrue(reg_b["ok"])
@@ -384,6 +386,26 @@ class TestNativePdfLifecycle(unittest.TestCase):
             # Re-setup after uninstall works cleanly
             self.assertTrue(native_pdf.setup_native_pdf(env=sandbox.env)["ok"])
             self.assertTrue(launcher.is_file())
+            self.assertTrue(desktop.is_file())
+
+    def test_uninstall_removes_kde_associations_only_for_managed_desktop(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            sandbox = _IsolatedNativeEnv(Path(td))
+            native_pdf.setup_native_pdf(env=sandbox.env)
+            entry = "x-scheme-handler/study-plan-pdf=study-plan-pdf.desktop"
+            with sandbox.mimeapps_path.open("a", encoding="utf-8") as stream:
+                stream.write(f"\n[Added Associations]\n{entry};other.desktop;\n")
+            native_pdf.uninstall_native_pdf(env=sandbox.env)
+            remaining = sandbox.mimeapps_path.read_text(encoding="utf-8")
+            self.assertNotIn("study-plan-pdf.desktop", remaining)
+            self.assertIn("x-scheme-handler/study-plan-pdf=other.desktop", remaining)
+
+            desktop = sandbox.data_home / "applications" / "study-plan-pdf.desktop"
+            desktop.write_text("[Desktop Entry]\nName=Foreign\n", encoding="utf-8")
+            foreign = f"[Default Applications]\n{entry}\n"
+            sandbox.mimeapps_path.write_text(foreign, encoding="utf-8")
+            native_pdf.uninstall_native_pdf(env=sandbox.env)
+            self.assertEqual(sandbox.mimeapps_path.read_text(encoding="utf-8"), foreign)
             self.assertTrue(desktop.is_file())
 
     def test_setup_refuses_when_okular_or_pdfinfo_missing(self) -> None:
@@ -822,6 +844,14 @@ class TestNativePdfRuntimeOpen(unittest.TestCase):
 class TestNativePdfMarkdownLint(unittest.TestCase):
     """Seam 4: markdown_lint strict validation of study-plan-pdf:// links and format_source_ref_md."""
 
+    def test_reference_definitions_obey_native_link_policy(self) -> None:
+        uri = "study-plan-pdf://open?subject=s&file=a.pdf&page=2"
+        body = f"[open][ref]\n\n[ref]: {uri}\n"
+        self.assertFalse(markdown_lint.lint_markdown(body)["ok"])
+        self.assertTrue(markdown_lint.lint_markdown(body, allow_native_pdf_links=True)["ok"])
+        invalid = body.replace("page=2", "page=0")
+        self.assertFalse(markdown_lint.lint_markdown(invalid, allow_native_pdf_links=True)["ok"])
+
     def test_lint_rejects_custom_scheme_by_default_and_validates_strictly_when_enabled(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -851,6 +881,7 @@ class TestNativePdfMarkdownLint(unittest.TestCase):
 
             # Enabled opt-in lint MUST still reject foreign schemes, bad hosts, extra params, missing PDFs, page 0
             bad_targets = [
+                "study-plan-pdf://[?subject=subj-abc123&file=Notes.pdf&page=2",
                 "study-plan-pdf://open?subject=subj-abc123&file=Lecture Notes %5BSeries A%5D.pdf&page=2",
                 "study-plan-pdf://open?subject=subj-abc123&file=Lecture Notes [Series A].pdf&page=2",
                 "okular://open?subject=subj-abc123&file=Lecture%20Notes%20%5BSeries%20A%5D.pdf&page=2",

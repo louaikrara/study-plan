@@ -212,7 +212,10 @@ def parse_native_pdf_uri(uri: str, *, strict_encoding: bool = False) -> ParsedNa
     if not uri.startswith(f"{SCHEME}://"):
         raise NativePdfError(EXIT_INVALID_URI, f"Unsupported URI scheme (expected {SCHEME}://)")
 
-    parsed = urlsplit(uri)
+    try:
+        parsed = urlsplit(uri)
+    except ValueError as exc:
+        raise NativePdfError(EXIT_INVALID_URI, "Malformed native PDF URI") from exc
     if parsed.scheme != SCHEME:
         raise NativePdfError(EXIT_INVALID_URI, f"Unsupported URI scheme: {parsed.scheme!r}")
     if parsed.netloc != HOST:
@@ -323,22 +326,6 @@ def _read_json_dict_safe(path: Path, label: str, *, exit_code: int = EXIT_UNAUTH
     return data
 
 
-def _default_state_doc(canonical_root: Path, *, subject_id: str | None = None) -> dict[str, Any]:
-    return {
-        "schema_version": "1.2.0",
-        "subject_id": subject_id or generate_subject_id(),
-        "subject_name": canonical_root.name,
-        "subject_root": canonical_root.as_posix(),
-        "input_revision": 0,
-        "output_revision": 0,
-        "phase": "active",
-        "status": "active",
-        "approvals": {},
-        "attempt_ids": [],
-        "owner_role": "parent",
-    }
-
-
 def _read_managed_marker(path: Path, marker: str) -> tuple[bool, bool]:
     """Return (exists_or_symlink, is_managed_regular_file)."""
     try:
@@ -374,7 +361,7 @@ def _read_mimeapps_lines(mimeapps_path: Path, *, allow_missing: bool) -> list[st
         raise NativePdfError(EXIT_CONFLICT, f"Unable to read {mimeapps_path.name}: {exc}") from exc
 
 
-def _update_mimeapps_default_section(
+def _update_mimeapps_sections(
     lines: list[str],
     mime_type: str,
     *,
@@ -383,6 +370,7 @@ def _update_mimeapps_default_section(
 ) -> tuple[list[str], bool]:
     out: list[str] = []
     in_default = False
+    in_added = False
     seen_default = False
     handled = False
     changed = False
@@ -395,11 +383,12 @@ def _update_mimeapps_default_section(
                 handled = True
                 changed = True
             in_default = stripped == "[Default Applications]"
+            in_added = stripped == "[Added Associations]"
             if in_default:
                 seen_default = True
             out.append(line)
             continue
-        if in_default and "=" in stripped:
+        if (in_default or (in_added and remove_desktop_id is not None)) and "=" in stripped:
             key, val = stripped.split("=", 1)
             if key.strip() == mime_type:
                 if set_desktop_id is not None:
@@ -415,7 +404,8 @@ def _update_mimeapps_default_section(
                         remaining = [item for item in entries if item != remove_desktop_id]
                         changed = True
                         if remaining:
-                            out.append(f"{mime_type}={';'.join(remaining)}")
+                            trailing = ";" if val.endswith(";") else ""
+                            out.append(f"{mime_type}={';'.join(remaining)}{trailing}")
                         continue
         out.append(line)
 
@@ -483,19 +473,19 @@ def _query_mime_default(mime_type: str, *, paths: HostPaths, env: dict[str, str]
 def _set_mimeapps_default_direct(mimeapps_path: Path, mime_type: str, desktop_id: str) -> None:
     lines = _read_mimeapps_lines(mimeapps_path, allow_missing=True)
     assert lines is not None
-    updated, _ = _update_mimeapps_default_section(lines, mime_type, set_desktop_id=desktop_id)
+    updated, _ = _update_mimeapps_sections(lines, mime_type, set_desktop_id=desktop_id)
     _atomic_write_text(mimeapps_path, "\n".join(updated) + "\n")
 
 
 def _remove_managed_mimeapps_entry(mimeapps_path: Path, mime_type: str, desktop_id: str) -> bool:
-    """Remove only our desktop_id from mime_type in [Default Applications], leaving all other lines untouched."""
+    """Remove only our desktop_id from mime_type in default and KDE added associations."""
     try:
         lines = _read_mimeapps_lines(mimeapps_path, allow_missing=False)
     except NativePdfError:
         return False
     if lines is None:
         return False
-    updated, changed = _update_mimeapps_default_section(lines, mime_type, remove_desktop_id=desktop_id)
+    updated, changed = _update_mimeapps_sections(lines, mime_type, remove_desktop_id=desktop_id)
     if not changed:
         return False
     new_text = ("\n".join(updated) + "\n") if updated else ""
@@ -829,7 +819,13 @@ def _validate_registered_subject_root(
     elif require_state_exists:
         raise NativePdfError(error_code_on_missing, "Subject .exam-prep/state.json is missing")
     else:
-        state_doc = _default_state_doc(canonical_root)
+        # Only registration initializes state. The isolated open launcher
+        # loads this helper by path and needs no sibling module imports.
+        if __package__:
+            from .subject_state import StateManifest
+        else:
+            from subject_state import StateManifest
+        state_doc = StateManifest(canonical_root).initial_record(subject_name=canonical_root.name)
 
     if expected_subject_id is not None and state_doc.get("subject_id") != expected_subject_id:
         raise NativePdfError(
@@ -1007,7 +1003,9 @@ def uninstall_native_pdf(*, env: Mapping[str, str] | None = None) -> dict[str, A
         paths.desktop_path.unlink()
         removed_desktop = True
 
-    removed_mime = _remove_managed_mimeapps_entry(paths.mimeapps_path, MIME_TYPE, DESKTOP_ID)
+    removed_mime = desktop_managed and _remove_managed_mimeapps_entry(
+        paths.mimeapps_path, MIME_TYPE, DESKTOP_ID
+    )
     db_updated = _refresh_desktop_database(paths.applications_dir, env=eff)
 
     removed_registry = False
