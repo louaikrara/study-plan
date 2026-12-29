@@ -635,6 +635,59 @@ def _extract_reading_justifications(draft: dict[str, Any]) -> dict[str, dict[str
     return out
 
 
+def _check_prerequisite_graph_gate(
+    root: Path,
+    draft_or_plan: dict[str, Any] | None,
+    *,
+    require: bool = False,
+) -> dict[str, Any] | None:
+    """Enforce a valid persisted prerequisite graph on fresh runs while keeping legacy v2.0.0 readable."""
+    canonical_root = subject_state.resolve_subject_root(root)
+    graph_path = canonical_root / synthesis.PREREQUISITE_GRAPH_REL
+
+    sources: list[dict[str, Any]] = []
+    if isinstance(draft_or_plan, dict):
+        sources.append(draft_or_plan)
+        if isinstance(draft_or_plan.get("study_plan"), dict):
+            sources.append(draft_or_plan["study_plan"])
+
+    saved_study_plan: dict[str, Any] | None = None
+    for rel in ("planning/study-plan.json", "state.json"):
+        p = canonical_root / subject_state.STATE_DIR_NAME / rel
+        if p.is_file():
+            try:
+                loaded = json.loads(p.read_text(encoding="utf-8"))
+            except (OSError, ValueError, json.JSONDecodeError):
+                loaded = None
+            if isinstance(loaded, dict):
+                sources.append(loaded)
+                if rel == "planning/study-plan.json":
+                    saved_study_plan = loaded
+
+    has_marker = any(
+        src.get("requires_prerequisite_graph") is True
+        or bool(src.get("prerequisite_graph_rel"))
+        or bool(src.get("prerequisite_graph"))
+        for src in sources
+    )
+    if not require and not graph_path.is_file() and not has_marker:
+        return None
+    if not graph_path.is_file():
+        raise ValueError(f"Missing required prerequisite graph at {synthesis.PREREQUISITE_GRAPH_REL}.")
+
+    study_plan: dict[str, Any] | None = saved_study_plan
+    if isinstance(draft_or_plan, dict):
+        nested = draft_or_plan.get("study_plan")
+        if isinstance(nested, dict):
+            study_plan = nested
+        elif "tasks" in draft_or_plan or "core_topics" in draft_or_plan:
+            study_plan = draft_or_plan
+
+    graph = synthesis.load_prerequisite_graph(canonical_root)
+    synthesis.validate_prerequisite_graph(graph, study_plan=study_plan, raise_on_error=True)
+    return graph
+
+
 def prepare_reviewer_bundle(
     root: str | Path,
     *,
@@ -653,6 +706,7 @@ def prepare_reviewer_bundle(
     reviewer_config: dict[str, Any] | None = None,
     reviewer_context_id: str | None = None,
     simplified_planning: bool = False,
+    require_prerequisite_graph: bool = False,
     write: bool = False,
     owner_role: str = "parent",
 ) -> dict[str, Any]:
@@ -669,6 +723,14 @@ def prepare_reviewer_bundle(
     if is_simplified and mock is not None:
         raise ReviewerBundleError("Mocks are dropped from simplified planning and cannot be included in the reviewer bundle.")
     _validate_complete_draft(draft, simplified_planning=is_simplified)
+    try:
+        prereq_graph = _check_prerequisite_graph_gate(
+            canonical_root,
+            draft,
+            require=require_prerequisite_graph,
+        )
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        raise ReviewerBundleError(str(exc)) from exc
 
     if not isinstance(student_requirements, dict) or not isinstance(course_map, dict) or not isinstance(evidence_products, dict):
         raise ReviewerBundleError(
@@ -744,6 +806,9 @@ def prepare_reviewer_bundle(
     }
     if is_simplified or reading_justifications:
         bundle["reading_justifications"] = reading_justifications
+    if prereq_graph is not None:
+        bundle["prerequisite_graph_rel"] = synthesis.PREREQUISITE_GRAPH_REL
+        bundle["prerequisite_graph"] = copy.deepcopy(prereq_graph)
 
     if write:
         plan_dir = subject_state.ensure_state_dir(canonical_root) / "planning"
@@ -1114,6 +1179,7 @@ def record_adjudication(
     next_revision: int | None = None,
     force_major_rewrite: bool = False,
     budget_free: bool = False,
+    require_prerequisite_graph: bool = False,
     write: bool = False,
     owner_role: str = "parent",
 ) -> dict[str, Any]:
@@ -1123,6 +1189,14 @@ def record_adjudication(
 
     canonical_root = subject_state.resolve_subject_root(root)
     context = _review_draft(canonical_root, draft)
+    try:
+        _check_prerequisite_graph_gate(
+            canonical_root,
+            context,
+            require=require_prerequisite_graph,
+        )
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        raise ReviewerValidationError([str(exc)]) from exc
     is_budget_free = budget_free or _simplified(context)
     validated = validate_reviewer_output(
         review_output, draft=context, budget_free=is_budget_free, raise_on_error=True
@@ -1494,6 +1568,7 @@ def require_verified_publication(base: Path, state: dict, profile: dict, plan: d
         if errors:
             raise ValueError("Publication blocked: " + "; ".join(errors))
         _require_reading_evidence(plan)
+    _check_prerequisite_graph_gate(base.parent, plan)
     if any(type(value) is not int or value != revision for value in (
         review.get("revision"), route.get("revision"), outcome.get("revision"), outcome.get("verified_revision")
     )):
@@ -1702,6 +1777,7 @@ def main(argv: list[str] | None = None) -> int:
     p_rev.add_argument("--input", required=True, help="Path or inline JSON containing bundle inputs.")
     p_rev.add_argument("--revision", type=int, default=1)
     p_rev.add_argument("--simplified", action="store_true", dest="simplified")
+    p_rev.add_argument("--require-prerequisite-graph", action="store_true", dest="require_prerequisite_graph")
     p_rev.add_argument("--write", action="store_true")
     p_rev.add_argument("--owner-role", default="parent", dest="owner_role")
     p_rev.add_argument("--json", action="store_true", dest="as_json")
@@ -1721,6 +1797,7 @@ def main(argv: list[str] | None = None) -> int:
     p_adj.add_argument("--draft", default=None)
     p_adj.add_argument("--revision", type=int, default=1)
     p_adj.add_argument("--budget-free", action="store_true", dest="budget_free")
+    p_adj.add_argument("--require-prerequisite-graph", action="store_true", dest="require_prerequisite_graph")
     p_adj.add_argument("--write", action="store_true")
     p_adj.add_argument("--owner-role", default="parent", dest="owner_role")
     p_adj.add_argument("--json", action="store_true", dest="as_json")
@@ -1789,6 +1866,7 @@ def main(argv: list[str] | None = None) -> int:
                 planner_context_id=data.get("planner_context_id"),
                 reviewer_config=data.get("reviewer_config"),
                 simplified_planning=bool(args.simplified),
+                require_prerequisite_graph=bool(args.require_prerequisite_graph),
                 write=bool(args.write),
                 owner_role=args.owner_role,
             )
@@ -1813,6 +1891,7 @@ def main(argv: list[str] | None = None) -> int:
                 draft=_load_json_arg(args.draft),
                 revision=args.revision,
                 budget_free=bool(args.budget_free),
+                require_prerequisite_graph=bool(args.require_prerequisite_graph),
                 write=bool(args.write),
                 owner_role=args.owner_role,
             )

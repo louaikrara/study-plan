@@ -20,11 +20,19 @@ except ImportError:
     import subject_state
 
 SYNTHESIS_SCHEMA_VERSION = "1.2.0"
+PREREQUISITE_GRAPH_SCHEMA_VERSION = "1.3.0"
 SYNTHESIS_DIR_REL = ".exam-prep/synthesis"
 PLANNING_DIR_REL = ".exam-prep/planning"
+PREREQUISITE_GRAPH_FILENAME = "prerequisite-graph.json"
+PREREQUISITE_GRAPH_REL = f"{PLANNING_DIR_REL}/{PREREQUISITE_GRAPH_FILENAME}"
 EXAM_PATTERNS_FILENAME = "EXAM_PATTERNS.md"
 INSUFFICIENT_EVIDENCE = "insufficient_evidence"
 UNAVAILABLE = "unavailable"
+PREREQUISITE_TERMINATION_KINDS: tuple[str, ...] = (
+    "source_backed_foundation",
+    "mastered_topic",
+    "missing_foundation_gap",
+)
 
 SYNTHESIS_FILENAMES: dict[str, str] = {
     "question_bank": "question-bank.json",
@@ -78,6 +86,15 @@ class TraceabilityError(ValueError):
 
 class SpoilerLeakError(ValueError):
     """Raised when protected mock statements, keys, or locators leak into student-facing text."""
+
+
+class PrerequisiteGraphError(ValueError):
+    """Raised when a prerequisite graph is missing, cyclic, dangling, or ungrounded."""
+
+    def __init__(self, violations: list[dict[str, Any]]) -> None:
+        self.violations = list(violations)
+        summary = "; ".join(str(v.get("message") or v.get("kind") or "") for v in self.violations)
+        super().__init__(f"Prerequisite graph validation failed: {summary}")
 
 
 _SECTION_PREFIX_RE = re.compile(
@@ -4252,6 +4269,916 @@ def _collect_completed_task_ids(
     )["checked"]
 
 
+_MAX_CHAINS_PER_TARGET = 64
+
+
+def _topic_node_id(topic_id: str) -> str:
+    return f"topic:{topic_id}"
+
+
+def _qt_node_id(family_id: str) -> str:
+    return f"qt:{family_id}"
+
+
+def _task_node_id(task_id: str) -> str:
+    return f"task:{task_id}"
+
+
+def _concept_node_id(label: str, *, scope_suffix: str = "") -> str:
+    base = f"concept:{_slug_node_token(label)}"
+    if scope_suffix:
+        return f"{base}:{_slug_node_token(scope_suffix)}"
+    return base
+
+
+def _is_mastered_terminal(node: dict[str, Any]) -> bool:
+    return node.get("mastered") is True and node.get("termination") in (None, "mastered_topic")
+
+
+def _iter_plan_tasks(study_plan: dict[str, Any]) -> list[dict[str, Any]]:
+    """Collect tasks in plan order across flat lists and nested topic blocks without duplicate IDs."""
+    ordered: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+
+    def _add(task: Any) -> None:
+        if not isinstance(task, dict):
+            return
+        task_id = str(task.get("id") or "").strip()
+        if not task_id or task_id in seen_ids:
+            return
+        seen_ids.add(task_id)
+        ordered.append(task)
+
+    for key in ("tasks", "optional_tasks"):
+        for task in study_plan.get(key) or ():
+            _add(task)
+    for blk_key in ("core_topics", "optional_topics"):
+        for blk in study_plan.get(blk_key) or ():
+            if isinstance(blk, dict):
+                for task in blk.get("tasks") or ():
+                    _add(task)
+    return ordered
+
+
+def _normalize_missing_foundation(raw_mf: Any) -> dict[str, Any] | None:
+    if isinstance(raw_mf, str) and raw_mf.strip():
+        f_name = raw_mf.strip()
+        return {
+            "foundation": f_name,
+            "detail": f"Supplied materials skip {f_name}; review this foundation before starting this task.",
+            "custom_detail": False,
+            "task_scoped": False,
+        }
+    if isinstance(raw_mf, dict):
+        f_name = str(raw_mf.get("foundation") or raw_mf.get("prerequisite") or raw_mf.get("title") or "").strip()
+        raw_detail = str(raw_mf.get("detail") or "").strip()
+        if not f_name and not raw_detail:
+            return None
+        entry: dict[str, Any] = {
+            "foundation": f_name or raw_detail,
+            "detail": raw_detail or f"Supplied materials skip {f_name}; review this foundation before starting this task.",
+            "custom_detail": bool(raw_detail),
+            "task_scoped": any(
+                bool(raw_mf.get(k)) for k in ("dependent_task_id", "dependent_task_kind", "exercise", "question_id")
+            ),
+        }
+        for match_key in ("dependent_task_id", "dependent_task_kind", "exercise", "question_id", "prerequisite_id"):
+            if raw_mf.get(match_key):
+                entry[match_key] = str(raw_mf[match_key]).strip()
+        return entry
+    return None
+
+
+def _match_dependent_task(mf_entry: dict[str, Any], block_tasks: list[dict[str, Any]]) -> dict[str, Any] | None:
+    if mf_entry.get("dependent_task_id"):
+        found = next((t for t in block_tasks if t.get("id") == mf_entry["dependent_task_id"]), None)
+        if found is not None:
+            return found
+    if mf_entry.get("question_id"):
+        found = next((t for t in block_tasks if t.get("question_id") == mf_entry["question_id"]), None)
+        if found is not None:
+            return found
+    if mf_entry.get("exercise"):
+        ex_low = mf_entry["exercise"].casefold()
+        found = next((t for t in block_tasks if str(t.get("exercise") or "").casefold() == ex_low), None)
+        if found is not None:
+            return found
+    if mf_entry.get("dependent_task_kind"):
+        kind_low = mf_entry["dependent_task_kind"].casefold()
+        found = next((t for t in block_tasks if str(t.get("kind") or "").casefold() == kind_low), None)
+        if found is not None:
+            return found
+    return block_tasks[0] if block_tasks else None
+
+
+def _resolve_planning_scope(
+    synthesis_products: dict[str, dict[str, Any]],
+    *,
+    course_map: dict[str, Any] | None,
+    exam_guidance: dict[str, Any] | None,
+    profile: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Resolve guidance, mastered topics, allowed prerequisite closure, and in-scope topics."""
+    tp = synthesis_products.get("topic_priorities") or {}
+    freq = synthesis_products.get("frequency_matrix") or {}
+    prof = profile if isinstance(profile, dict) else {}
+
+    guidance = dict(tp.get("exam_guidance") or {})
+    for key in ("scope_topics", "exam_format"):
+        if key in prof:
+            guidance[key] = prof[key]
+    guidance.update(prof.get("exam_guidance") or {})
+    norm_guidance = _normalize_exam_guidance(
+        exam_guidance if exam_guidance is not None else guidance,
+        prof,
+        course_map,
+    )
+    g_excl_topics = set(norm_guidance["excluded_topics"])
+    g_excl_fams = set(norm_guidance["excluded_families"])
+    scope = set(norm_guidance["scope_topics"])
+
+    cm_topics: dict[str, dict[str, Any]] = {}
+    for t in ((course_map or {}).get("topics") or ()):
+        if isinstance(t, dict) and t.get("topic_id"):
+            cm_topics[str(t["topic_id"]).strip()] = t
+    by_topic_freq = freq.get("by_topic") or {}
+    priorities_list = [p for p in (tp.get("priorities") or ()) if isinstance(p, dict)]
+
+    mastered_raw, mastered_tids = _resolve_mastered_topic_ids(prof, cm_topics, by_topic_freq)
+    mastered_raw_lower = {r.casefold() for r in mastered_raw}
+
+    def _is_topic_mastered(tid: str) -> bool:
+        cm_t = cm_topics.get(tid) or {}
+        title = str(cm_t.get("title") or (by_topic_freq.get(tid) or {}).get("title") or tid).strip()
+        return (
+            tid in mastered_tids
+            or tid.casefold() in mastered_raw_lower
+            or title.casefold() in mastered_raw_lower
+        )
+
+    allowed_topics = scope.copy()
+    pending = list(scope - g_excl_topics)
+    while pending:
+        current = pending.pop()
+        if _is_topic_mastered(current):
+            continue
+        deps = list(cm_topics.get(current, {}).get("prerequisites") or ())
+        for pri in priorities_list:
+            if current in (pri.get("topic_ids") or ()):
+                deps.extend(pri.get("prerequisites") or ())
+        for dep in deps:
+            if dep not in allowed_topics and dep not in g_excl_topics:
+                allowed_topics.add(dep)
+                pending.append(dep)
+
+    fams_by_tid: dict[str, list[dict[str, Any]]] = {}
+    for pri in priorities_list:
+        tids = [str(t).strip() for t in (pri.get("topic_ids") or ()) if str(t).strip()]
+        if not tids:
+            tids = [str(pri.get("family_id") or "unknown")]
+        for tid in tids:
+            fams_by_tid.setdefault(tid, []).append(pri)
+
+    all_tids = sorted(set(cm_topics.keys()) | set(by_topic_freq.keys()) | set(fams_by_tid.keys()))
+    in_scope_tids: list[str] = []
+    for tid in all_tids:
+        cm_t = cm_topics.get(tid) or {}
+        t_fams = fams_by_tid.get(tid, [])
+        is_excl = bool(
+            cm_t.get("excluded")
+            or tid in g_excl_topics
+            or (scope and tid not in allowed_topics)
+            or (t_fams and all(
+                p.get("tier") == "omitted"
+                or p.get("guidance_excluded")
+                or str(p.get("family_id") or "") in g_excl_fams
+                for p in t_fams
+            ))
+        )
+        if not is_excl:
+            in_scope_tids.append(tid)
+
+    referenced_as_prereq: set[str] = set()
+    for tid in in_scope_tids:
+        if _is_topic_mastered(tid):
+            continue
+        cm_t = cm_topics.get(tid) or {}
+        for pr in cm_t.get("prerequisites") or ():
+            pr_s = str(pr).strip()
+            if pr_s:
+                referenced_as_prereq.add(pr_s)
+        for pri in fams_by_tid.get(tid, ()):
+            for pr in pri.get("prerequisites") or ():
+                pr_s = str(pr).strip()
+                if pr_s:
+                    referenced_as_prereq.add(pr_s)
+    for pri in priorities_list:
+        if pri.get("tier") == "omitted" or pri.get("guidance_excluded") or str(pri.get("family_id") or "") in g_excl_fams:
+            continue
+        for pr in pri.get("prerequisites") or ():
+            pr_s = str(pr).strip()
+            if pr_s:
+                referenced_as_prereq.add(pr_s)
+
+    return {
+        "tp": tp,
+        "freq": freq,
+        "is_no_exam": bool(tp.get("is_no_exam") or freq.get("is_no_exam")),
+        "norm_guidance": norm_guidance,
+        "g_excl_topics": g_excl_topics,
+        "g_excl_fams": g_excl_fams,
+        "scope": scope,
+        "allowed_topics": allowed_topics,
+        "cm_topics": cm_topics,
+        "by_topic_freq": by_topic_freq,
+        "priorities_list": priorities_list,
+        "fams_by_tid": fams_by_tid,
+        "all_tids": all_tids,
+        "in_scope_tids": in_scope_tids,
+        "mastered_raw": mastered_raw,
+        "mastered_tids": mastered_tids,
+        "mastered_raw_lower": mastered_raw_lower,
+        "is_topic_mastered": _is_topic_mastered,
+        "referenced_as_prereq": referenced_as_prereq,
+    }
+
+
+def _topic_source_locator(cm_topic: dict[str, Any] | None) -> tuple[str, Any, Any]:
+    """Return (locator, pages, source_id) from a course_map topic or its passages."""
+    if not isinstance(cm_topic, dict):
+        return ("", None, None)
+    loc = str(cm_topic.get("locator") or "").strip()
+    if loc:
+        return (loc, copy.deepcopy(cm_topic.get("pages")), cm_topic.get("source_id"))
+    for passage in cm_topic.get("passages") or ():
+        if isinstance(passage, dict):
+            p_loc = str(passage.get("locator") or passage.get("source_locator") or "").strip()
+            if p_loc:
+                return (
+                    p_loc,
+                    copy.deepcopy(passage.get("pages")),
+                    passage.get("source_id") if passage.get("source_id") is not None else cm_topic.get("source_id"),
+                )
+    return ("", None, cm_topic.get("source_id"))
+
+
+def _slug_node_token(raw: str) -> str:
+    cleaned = re.sub(r"[^a-z0-9]+", "_", str(raw or "").strip().casefold()).strip("_")
+    return cleaned or "unnamed"
+
+
+def _is_valid_missing_foundation_gap(gap: Any) -> bool:
+    return (
+        isinstance(gap, dict)
+        and str(gap.get("kind") or "").strip() == "missing_foundation"
+        and bool(str(gap.get("foundation") or "").strip())
+        and bool(str(gap.get("detail") or "").strip())
+    )
+
+
+def _collect_target_chains(
+    start_id: str,
+    nodes: dict[str, dict[str, Any]],
+) -> tuple[list[list[str]], bool]:
+    """Return deduplicated simple chains from start_id to terminal endpoints."""
+    chains: list[list[str]] = []
+    seen: set[tuple[str, ...]] = set()
+    truncated = False
+
+    def _walk(node_id: str, path: list[str]) -> None:
+        nonlocal truncated
+        if truncated:
+            return
+        node = nodes.get(node_id)
+        if not isinstance(node, dict):
+            return
+        if _is_mastered_terminal(node):
+            tup = tuple(path)
+            if tup not in seen:
+                seen.add(tup)
+                chains.append(list(tup))
+            return
+        prereqs = [str(p) for p in (node.get("prerequisites") or ()) if str(p) in nodes and str(p) not in path]
+        if not prereqs:
+            tup = tuple(path)
+            if tup not in seen:
+                seen.add(tup)
+                chains.append(list(tup))
+                if len(chains) >= _MAX_CHAINS_PER_TARGET:
+                    truncated = True
+            return
+        for prereq in prereqs:
+            if len(chains) >= _MAX_CHAINS_PER_TARGET:
+                truncated = True
+                return
+            _walk(prereq, path + [prereq])
+
+    _walk(start_id, [start_id])
+    return (chains, truncated)
+
+
+def load_prerequisite_graph(root: str | Path) -> dict[str, Any] | None:
+    """Load persisted .exam-prep/planning/prerequisite-graph.json or return None if absent."""
+    canonical_root = subject_state.resolve_subject_root(root)
+    path = canonical_root / PREREQUISITE_GRAPH_REL
+    if not path.is_file():
+        return None
+    doc = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(doc, dict):
+        raise ValueError(f"Invalid prerequisite graph document at {PREREQUISITE_GRAPH_REL}")
+    return doc
+
+
+def validate_prerequisite_graph(
+    graph: Any,
+    *,
+    study_plan: dict[str, Any] | None = None,
+    raise_on_error: bool = False,
+) -> dict[str, Any]:
+    """Validate cycles, dangling refs, and zero-prior-knowledge endpoints deterministically."""
+    violations: list[dict[str, Any]] = []
+
+    def _fail(kind: str, message: str, **ctx: Any) -> None:
+        violations.append({"kind": kind, "message": message, **ctx})
+
+    def _finalize(
+        *,
+        source_backed: list[str] | None = None,
+        mastered_nodes: list[str] | None = None,
+        gap_nodes: list[str] | None = None,
+        checked_targets: int = 0,
+    ) -> dict[str, Any]:
+        result = {
+            "ok": len(violations) == 0,
+            "violations": violations,
+            "terminal_endpoints": {
+                "source_backed_foundations": source_backed or [],
+                "mastered_topics": mastered_nodes or [],
+                "missing_foundation_gaps": gap_nodes or [],
+            },
+            "checked_targets": checked_targets,
+        }
+        if raise_on_error and violations:
+            raise PrerequisiteGraphError(violations)
+        return result
+
+    if not isinstance(graph, dict):
+        _fail("invalid_schema", "Prerequisite graph must be a JSON object.")
+        return _finalize()
+
+    raw_nodes = graph.get("nodes")
+    if not isinstance(raw_nodes, dict):
+        _fail("invalid_schema", "Prerequisite graph 'nodes' must be an object.")
+        return _finalize()
+
+    nodes: dict[str, dict[str, Any]] = {}
+    for nid, nval in raw_nodes.items():
+        if not isinstance(nid, str) or not nid.strip() or not isinstance(nval, dict):
+            _fail("invalid_schema", f"Node entry {nid!r} must map a non-empty ID to an object.")
+            continue
+        nodes[nid] = nval
+
+    # 1. Dangling prerequisite references and target references.
+    for nid in sorted(nodes):
+        node = nodes[nid]
+        if _is_mastered_terminal(node):
+            continue
+        prereqs = node.get("prerequisites")
+        if prereqs is None:
+            continue
+        if not isinstance(prereqs, list):
+            _fail("invalid_schema", f"Node {nid!r} 'prerequisites' must be a list.", node_id=nid)
+            continue
+        for prereq in prereqs:
+            pr_id = str(prereq or "").strip()
+            if not pr_id or pr_id not in nodes:
+                _fail(
+                    "dangling_reference",
+                    f"Node {nid!r} references missing prerequisite {prereq!r}.",
+                    node_id=nid,
+                    missing_prerequisite=pr_id,
+                )
+
+    targets = graph.get("targets") if isinstance(graph.get("targets"), dict) else {}
+    target_ids: list[str] = []
+    for t_group in ("question_types", "study_tasks"):
+        raw_list = targets.get(t_group) or []
+        if not isinstance(raw_list, list):
+            _fail("invalid_schema", f"targets.{t_group} must be a list.")
+            continue
+        for tid in raw_list:
+            tid_s = str(tid or "").strip()
+            if not tid_s or tid_s not in nodes:
+                _fail(
+                    "dangling_reference",
+                    f"targets.{t_group} references missing node {tid!r}.",
+                    target_id=tid_s,
+                    group=t_group,
+                )
+            else:
+                target_ids.append(tid_s)
+
+    # 2. Cycle detection (recursion stops at mastered_topic nodes).
+    visiting: set[str] = set()
+    visited: set[str] = set()
+
+    def _dfs(nid: str, stack: list[str]) -> None:
+        visiting.add(nid)
+        stack.append(nid)
+        node = nodes[nid]
+        if not _is_mastered_terminal(node):
+            for prereq in node.get("prerequisites") or ():
+                pr_id = str(prereq or "").strip()
+                if pr_id not in nodes:
+                    continue
+                if pr_id in visiting:
+                    start = stack.index(pr_id)
+                    cycle = stack[start:] + [pr_id]
+                    _fail(
+                        "cycle",
+                        "Cyclic prerequisite dependency detected: " + " -> ".join(cycle),
+                        cycle=cycle,
+                    )
+                elif pr_id not in visited:
+                    _dfs(pr_id, stack)
+        stack.pop()
+        visiting.remove(nid)
+        visited.add(nid)
+
+    for nid in sorted(nodes):
+        if nid not in visited:
+            _dfs(nid, [])
+
+    # 3. Terminal endpoint grounding checks.
+    source_backed: list[str] = []
+    mastered_nodes: list[str] = []
+    gap_nodes: list[str] = []
+    for nid in sorted(nodes):
+        node = nodes[nid]
+        term = node.get("termination")
+        is_target_kind = node.get("kind") in {"study_task", "question_type"}
+        has_locator = bool(str(node.get("source_locator") or "").strip())
+        has_gap = _is_valid_missing_foundation_gap(node.get("evidence_gap"))
+        prereqs = node.get("prerequisites") if isinstance(node.get("prerequisites"), list) else []
+
+        if term is not None and term not in PREREQUISITE_TERMINATION_KINDS:
+            _fail("invalid_termination", f"Node {nid!r} has invalid termination {term!r}.", node_id=nid)
+            continue
+
+        if node.get("mastered") is True:
+            if not _is_mastered_terminal(node):
+                _fail("invalid_termination", f"Mastered node {nid!r} must terminate as 'mastered_topic'.", node_id=nid)
+            else:
+                mastered_nodes.append(nid)
+            continue
+
+        if not prereqs:
+            if term == "source_backed_foundation":
+                if not has_locator or is_target_kind:
+                    _fail(
+                        "invalid_termination",
+                        f"Node {nid!r} cannot terminate as 'source_backed_foundation' without a foundational source_locator.",
+                        node_id=nid,
+                    )
+                else:
+                    source_backed.append(nid)
+            elif term == "mastered_topic":
+                _fail(
+                    "invalid_termination",
+                    f"Node {nid!r} claims 'mastered_topic' without mastered=true.",
+                    node_id=nid,
+                )
+            elif term == "missing_foundation_gap":
+                if not has_gap:
+                    _fail(
+                        "invalid_termination",
+                        f"Node {nid!r} claims 'missing_foundation_gap' without valid evidence_gap.",
+                        node_id=nid,
+                    )
+                else:
+                    gap_nodes.append(nid)
+            elif has_locator and not is_target_kind:
+                source_backed.append(nid)
+            elif has_gap:
+                gap_nodes.append(nid)
+            else:
+                _fail(
+                    "ungrounded_prerequisite",
+                    f"Prerequisite chain node {nid!r} has no source-backed foundation, mastered topic, or evidence gap.",
+                    node_id=nid,
+                )
+        elif term is not None:
+            _fail(
+                "invalid_termination",
+                f"Non-terminal node {nid!r} with prerequisites cannot claim termination {term!r}.",
+                node_id=nid,
+            )
+
+    # 4. When study_plan is supplied, verify task coverage and inline evidence-gap callouts in plan order.
+    if isinstance(study_plan, dict):
+        plan_tasks = _iter_plan_tasks(study_plan)
+        study_task_targets = set(str(x) for x in (targets.get("study_tasks") or ()))
+        for task in plan_tasks:
+            task_id = str(task["id"]).strip()
+            task_node_id = _task_node_id(task_id)
+            if task_node_id not in nodes or task_node_id not in study_task_targets:
+                _fail(
+                    "missing_task_node",
+                    f"Study task {task_id!r} is missing from prerequisite graph.",
+                    task_id=task_id,
+                )
+
+        # Nodes referenced as prerequisites by another topic (or question_type outside its own topic_ids)
+        # cannot downgrade to missing_reading_evidence.
+        prereq_of_other_node: set[str] = set()
+        for node in nodes.values():
+            kind = node.get("kind")
+            if kind not in {"topic", "question_type"} or _is_mastered_terminal(node):
+                continue
+            own_topic_nodes = {
+                _topic_node_id(str(t).strip())
+                for t in (node.get("topic_ids") or ())
+                if str(t).strip()
+            }
+            for prereq in node.get("prerequisites") or ():
+                prereq_id = str(prereq).strip()
+                if kind == "question_type" and prereq_id in own_topic_nodes:
+                    continue
+                prereq_of_other_node.add(prereq_id)
+
+        def _gap_tokens(gap_node_id: str) -> set[str]:
+            gap_node = nodes.get(gap_node_id) or {}
+            evidence_gap = gap_node.get("evidence_gap") if isinstance(gap_node.get("evidence_gap"), dict) else {}
+            tokens = set()
+            for raw in (
+                gap_node_id,
+                gap_node_id.split(":", 1)[-1],
+                gap_node.get("topic_id"),
+                gap_node.get("label"),
+                evidence_gap.get("foundation"),
+                evidence_gap.get("prerequisite_id"),
+            ):
+                tok = str(raw or "").strip().casefold()
+                if tok:
+                    tokens.add(tok)
+            return tokens
+
+        def _reachable_gap_nodes(start_node_id: str) -> list[str]:
+            found: list[str] = []
+            seen_walk: set[str] = set()
+            stack = [start_node_id]
+            while stack:
+                current_id = stack.pop()
+                if current_id in seen_walk or current_id not in nodes:
+                    continue
+                seen_walk.add(current_id)
+                current_node = nodes[current_id]
+                if _is_mastered_terminal(current_node):
+                    continue
+                if current_node.get("termination") == "missing_foundation_gap" or _is_valid_missing_foundation_gap(current_node.get("evidence_gap")):
+                    found.append(current_id)
+                    continue
+                for prereq in current_node.get("prerequisites") or ():
+                    stack.append(str(prereq).strip())
+            return sorted(set(found))
+
+        plan_reading_gap_targets = {
+            str(g.get("target") or "").strip().casefold()
+            for g in (study_plan.get("gaps") or ())
+            if isinstance(g, dict) and g.get("kind") == "missing_reading_evidence"
+        }
+        plan_reading_gap_topics = {
+            str(g.get("topic_id") or "").strip().casefold()
+            for g in (study_plan.get("gaps") or ())
+            if isinstance(g, dict) and g.get("kind") == "missing_reading_evidence" and g.get("topic_id")
+        }
+
+        seen_callout_tokens: set[str] = set()
+        for task in plan_tasks:
+            for callout in task.get("missing_foundations") or ():
+                if isinstance(callout, str) and callout.strip():
+                    seen_callout_tokens.add(callout.strip().casefold())
+                elif isinstance(callout, dict) and str(callout.get("detail") or "").strip():
+                    for key in ("foundation", "prerequisite_id", "node_id"):
+                        val = str(callout.get(key) or "").strip().casefold()
+                        if val:
+                            seen_callout_tokens.add(val)
+            task_id = str(task["id"]).strip()
+            task_node_id = _task_node_id(task_id)
+            if task_node_id not in nodes:
+                continue
+            for gap_node_id in _reachable_gap_nodes(task_node_id):
+                gap_node = nodes[gap_node_id]
+                evidence_gap = gap_node.get("evidence_gap") if isinstance(gap_node.get("evidence_gap"), dict) else {}
+                if (
+                    evidence_gap.get("gap_kind") == "missing_reading_evidence"
+                    and gap_node_id not in prereq_of_other_node
+                ):
+                    gap_topic_id = str(gap_node.get("topic_id") or "").strip().casefold()
+                    if (
+                        gap_topic_id in plan_reading_gap_targets
+                        or gap_topic_id in plan_reading_gap_topics
+                        or any(t.startswith(f"{gap_topic_id}:") for t in plan_reading_gap_targets if gap_topic_id)
+                    ):
+                        continue
+                if not (_gap_tokens(gap_node_id) & seen_callout_tokens):
+                    _fail(
+                        "unflagged_missing_foundation",
+                        f"Study task {task_id!r} depends on missing foundation {gap_node_id!r} without an inline evidence gap callout at or before this task.",
+                        task_id=task_id,
+                        gap_node_id=gap_node_id,
+                    )
+
+    return _finalize(
+        source_backed=source_backed,
+        mastered_nodes=mastered_nodes,
+        gap_nodes=gap_nodes,
+        checked_targets=len(set(target_ids)),
+    )
+
+
+def build_prerequisite_graph(
+    synthesis_products: dict[str, dict[str, Any]],
+    *,
+    course_map: dict[str, Any] | None = None,
+    exam_guidance: dict[str, Any] | None = None,
+    profile: dict[str, Any] | None = None,
+    study_plan: dict[str, Any] | None = None,
+    root: str | Path | None = None,
+    write: bool = False,
+    owner_role: str = "parent",
+) -> dict[str, Any]:
+    """Build, validate, and optionally persist the recursive prerequisite graph."""
+    if write:
+        checkpoints.require_parent_writer(owner_role, "prerequisite graph")
+        if root is None:
+            raise ValueError("root is required when write=True")
+
+    resolved = _resolve_planning_scope(
+        synthesis_products,
+        course_map=course_map,
+        exam_guidance=exam_guidance,
+        profile=profile,
+    )
+    is_no_exam = resolved["is_no_exam"]
+    g_excl_fams = resolved["g_excl_fams"]
+    scope = resolved["scope"]
+    cm_topics = resolved["cm_topics"]
+    by_topic_freq = resolved["by_topic_freq"]
+    priorities_list = resolved["priorities_list"]
+    fams_by_tid = resolved["fams_by_tid"]
+    in_scope_tids = resolved["in_scope_tids"]
+    in_scope_set = set(in_scope_tids)
+    mastered_raw = resolved["mastered_raw"]
+    is_topic_mastered = resolved["is_topic_mastered"]
+    referenced_as_prereq = resolved["referenced_as_prereq"]
+
+    # Index explicit missing_foundations from course_map (per-topic and top-level).
+    explicit_mfs_by_tid: dict[str, list[dict[str, Any]]] = {}
+    for tid, cm_t in cm_topics.items():
+        for raw_mf in cm_t.get("missing_foundations") or ():
+            norm_mf = _normalize_missing_foundation(raw_mf)
+            if norm_mf is not None:
+                explicit_mfs_by_tid.setdefault(tid, []).append(norm_mf)
+    for raw_mf in (course_map or {}).get("missing_foundations") or ():
+        if isinstance(raw_mf, dict) and raw_mf.get("topic_id"):
+            norm_mf = _normalize_missing_foundation(raw_mf)
+            if norm_mf is not None:
+                explicit_mfs_by_tid.setdefault(str(raw_mf["topic_id"]).strip(), []).append(norm_mf)
+
+    nodes: dict[str, dict[str, Any]] = {}
+    qt_targets: list[str] = []
+    task_targets: list[str] = []
+
+    def _ensure_concept_gap_node(mf_entry: dict[str, Any], *, scope_suffix: str = "") -> str:
+        cnid = _concept_node_id(mf_entry["foundation"])
+        existing = nodes.get(cnid)
+        if existing is not None:
+            existing_detail = str((existing.get("evidence_gap") or {}).get("detail") or "").strip()
+            if existing_detail != mf_entry["detail"] and scope_suffix:
+                cnid = _concept_node_id(mf_entry["foundation"], scope_suffix=scope_suffix)
+        if cnid not in nodes:
+            nodes[cnid] = {
+                "id": cnid,
+                "kind": "concept",
+                "label": mf_entry["foundation"],
+                "prerequisites": [],
+                "mastered": False,
+                "evidence_gap": {
+                    "kind": "missing_foundation",
+                    "foundation": mf_entry["foundation"],
+                    "detail": mf_entry["detail"],
+                },
+                "termination": "missing_foundation_gap",
+            }
+            if mf_entry.get("prerequisite_id"):
+                nodes[cnid]["evidence_gap"]["prerequisite_id"] = mf_entry["prerequisite_id"]
+        return cnid
+
+    def _ensure_topic_node(tid: str) -> str:
+        nid = _topic_node_id(tid)
+        if nid in nodes:
+            return nid
+        cm_t = cm_topics.get(tid) or {}
+        t_freq = by_topic_freq.get(tid) or {}
+        title = str(cm_t.get("title") or t_freq.get("title") or tid).strip()
+        is_mastered = is_topic_mastered(tid)
+        loc, pages, src_id = _topic_source_locator(cm_t)
+        raw_prereqs: list[str] = []
+        for pr in cm_t.get("prerequisites") or ():
+            pr_s = str(pr).strip()
+            if pr_s and pr_s not in raw_prereqs:
+                raw_prereqs.append(pr_s)
+        for pri in fams_by_tid.get(tid, ()):
+            for pr in pri.get("prerequisites") or ():
+                pr_s = str(pr).strip()
+                if pr_s and pr_s not in raw_prereqs:
+                    raw_prereqs.append(pr_s)
+        node: dict[str, Any] = {
+            "id": nid,
+            "kind": "topic",
+            "label": title,
+            "topic_id": tid,
+            "prerequisites": [] if is_mastered else [_topic_node_id(p) for p in raw_prereqs],
+            "mastered": is_mastered,
+            "evidence_gap": None,
+            "termination": "mastered_topic" if is_mastered else None,
+        }
+        if is_mastered and raw_prereqs:
+            node["stopped_prerequisites"] = list(raw_prereqs)
+        if loc:
+            node["source_locator"] = loc
+        if pages is not None:
+            node["pages"] = pages
+        if src_id is not None:
+            node["source_id"] = src_id
+        nodes[nid] = node
+        if is_mastered:
+            return nid
+        for pr in raw_prereqs:
+            _ensure_topic_node(pr)
+        # Attach explicit missing_foundations (task-scoped entries attach to tasks when study_plan is supplied).
+        for mf_entry in explicit_mfs_by_tid.get(tid, ()):
+            if mf_entry["task_scoped"] and isinstance(study_plan, dict):
+                continue
+            cnid = _ensure_concept_gap_node(mf_entry, scope_suffix=tid)
+            if cnid not in node["prerequisites"]:
+                node["prerequisites"].append(cnid)
+        if not node["prerequisites"]:
+            if loc:
+                node["termination"] = "source_backed_foundation"
+            elif tid in referenced_as_prereq:
+                node["evidence_gap"] = {
+                    "kind": "missing_foundation",
+                    "foundation": title,
+                    "prerequisite_id": tid,
+                    "detail": f"Supplied materials skip {title}; review this foundation before starting this task.",
+                }
+                node["termination"] = "missing_foundation_gap"
+            else:
+                node["evidence_gap"] = {
+                    "kind": "missing_foundation",
+                    "gap_kind": "missing_reading_evidence",
+                    "foundation": title,
+                    "detail": f"No course reading locator found for {title}.",
+                }
+                node["termination"] = "missing_foundation_gap"
+        return nid
+
+    for tid in in_scope_tids:
+        _ensure_topic_node(tid)
+    # Build question-type target nodes.
+    for pri in sorted(priorities_list, key=lambda p: (int(p.get("rank", 999)), str(p.get("family_id") or ""))):
+        fid = str(pri.get("family_id") or "").strip()
+        if not fid or pri.get("tier") == "omitted" or pri.get("guidance_excluded") or fid in g_excl_fams:
+            continue
+        tids = [str(t).strip() for t in (pri.get("topic_ids") or ()) if str(t).strip()]
+        if scope and tids and not (set(tids) & in_scope_set):
+            continue
+        q_prereqs: list[str] = []
+        for tid in tids:
+            if tid in in_scope_set or _topic_node_id(tid) in nodes:
+                q_prereqs.append(_ensure_topic_node(tid))
+        for pr in pri.get("prerequisites") or ():
+            pr_s = str(pr).strip()
+            if pr_s:
+                pr_nid = _ensure_topic_node(pr_s)
+                if pr_nid not in q_prereqs:
+                    q_prereqs.append(pr_nid)
+        qnid = _qt_node_id(fid)
+        nodes[qnid] = {
+            "id": qnid,
+            "kind": "question_type",
+            "label": str(pri.get("label") or fid).strip(),
+            "family_id": fid,
+            "topic_ids": tids,
+            "prerequisites": q_prereqs,
+            "mastered": False,
+            "evidence_gap": None,
+            "termination": None,
+        }
+        qt_targets.append(qnid)
+
+    # Build study-task target nodes when a drafted study_plan is provided.
+    if isinstance(study_plan, dict):
+        all_tasks = _iter_plan_tasks(study_plan)
+        for task in all_tasks:
+            task_id = str(task["id"]).strip()
+            tnid = _task_node_id(task_id)
+            task_prereqs: list[str] = []
+            fam_id = str(task.get("family_id") or "").strip()
+            topic_id = str(task.get("topic_id") or "").strip()
+            if fam_id and _qt_node_id(fam_id) in nodes:
+                task_prereqs.append(_qt_node_id(fam_id))
+            elif topic_id:
+                task_prereqs.append(_ensure_topic_node(topic_id))
+            task_node: dict[str, Any] = {
+                "id": tnid,
+                "kind": "study_task",
+                "label": str(task.get("title") or task_id).strip(),
+                "task_id": task_id,
+                "topic_id": topic_id or None,
+                "family_id": fam_id or None,
+                "prerequisites": task_prereqs,
+                "mastered": False,
+                "evidence_gap": None,
+                "termination": None,
+            }
+            if str(task.get("source_locator") or "").strip():
+                task_node["source_locator"] = str(task["source_locator"]).strip()
+            nodes[tnid] = task_node
+            task_targets.append(tnid)
+
+        # Bind task-scoped explicit missing_foundations to their matching study_task node(s).
+        tasks_by_tid: dict[str, list[dict[str, Any]]] = {}
+        for task in all_tasks:
+            t_tid = str(task.get("topic_id") or "").strip()
+            if t_tid:
+                tasks_by_tid.setdefault(t_tid, []).append(task)
+        for tid, entries in explicit_mfs_by_tid.items():
+            block_tasks = tasks_by_tid.get(tid, [])
+            for mf_entry in entries:
+                if not mf_entry["task_scoped"]:
+                    continue
+                dep_task = _match_dependent_task(mf_entry, block_tasks)
+                if dep_task is not None:
+                    dep_task_id = str(dep_task["id"]).strip()
+                    cnid = _ensure_concept_gap_node(mf_entry, scope_suffix=f"{tid}_{dep_task_id}")
+                    eg = nodes[cnid]["evidence_gap"]
+                    eg.setdefault("inline_before_task_id", dep_task_id)
+                    id_list = eg.setdefault("inline_before_task_ids", [])
+                    if dep_task_id not in id_list:
+                        id_list.append(dep_task_id)
+                    dep_tnid = _task_node_id(dep_task_id)
+                    if cnid not in nodes[dep_tnid]["prerequisites"]:
+                        nodes[dep_tnid]["prerequisites"].append(cnid)
+
+    validation = validate_prerequisite_graph(
+        {
+            "nodes": nodes,
+            "targets": {"question_types": qt_targets, "study_tasks": task_targets},
+        },
+        study_plan=study_plan,
+        raise_on_error=True,
+    )
+
+    chains: dict[str, list[list[str]]] = {}
+    truncated_targets: list[str] = []
+    for target_id in qt_targets + task_targets:
+        target_chains, was_truncated = _collect_target_chains(target_id, nodes)
+        chains[target_id] = target_chains
+        if was_truncated:
+            truncated_targets.append(target_id)
+
+    graph: dict[str, Any] = {
+        "schema_version": PREREQUISITE_GRAPH_SCHEMA_VERSION,
+        "stage": "prerequisite_graph",
+        "is_no_exam": is_no_exam,
+        "mastered_topics": mastered_raw,
+        "nodes": nodes,
+        "targets": {
+            "question_types": qt_targets,
+            "study_tasks": task_targets,
+        },
+        "chains": chains,
+        "terminal_endpoints": validation["terminal_endpoints"],
+        "validation": {
+            "ok": validation["ok"],
+            "violations": validation["violations"],
+        },
+    }
+    if truncated_targets:
+        graph["chains_truncated_targets"] = truncated_targets
+
+    if write and root is not None:
+        canonical_root = subject_state.resolve_subject_root(root)
+        plan_dir = subject_state.ensure_state_dir(canonical_root) / "planning"
+        plan_dir.mkdir(parents=True, exist_ok=True)
+        subject_state.atomic_write_json(plan_dir / PREREQUISITE_GRAPH_FILENAME, graph)
+
+    return graph
+
+
 def build_study_plan(
     synthesis_products: dict[str, dict[str, Any]],
     *,
@@ -4260,6 +5187,7 @@ def build_study_plan(
     exam_guidance: dict[str, Any] | None = None,
     profile: dict[str, Any] | None = None,
     previous_plan: dict[str, Any] | None = None,
+    prerequisite_graph: dict[str, Any] | None = None,
     task_id_map: dict[str, str] | None = None,
     completed_ids: set[str] | list[str] | tuple[str, ...] | None = None,
     root: str | Path | None = None,
@@ -4273,61 +5201,46 @@ def build_study_plan(
         if root is None:
             raise ValueError("root is required when write=True")
 
-    tp = synthesis_products.get("topic_priorities") or {}
-    freq = synthesis_products.get("frequency_matrix") or {}
+    if prerequisite_graph is not None:
+        validate_prerequisite_graph(prerequisite_graph, raise_on_error=True)
+    if write and root is not None:
+        # Validate the pre-draft prerequisite graph before drafting without clobbering last-known-good state on failure.
+        build_prerequisite_graph(
+            synthesis_products,
+            course_map=course_map,
+            exam_guidance=exam_guidance,
+            profile=profile,
+            write=False,
+            owner_role=owner_role,
+        )
+
+    resolved_scope = _resolve_planning_scope(
+        synthesis_products,
+        course_map=course_map,
+        exam_guidance=exam_guidance,
+        profile=profile,
+    )
+    tp = resolved_scope["tp"]
+    freq = resolved_scope["freq"]
     td_tp = synthesis_products.get("td_tp_mapping") or {}
     qb = synthesis_products.get("question_bank") or {}
     patterns = synthesis_products.get("exercise_patterns") or {}
-    is_no_exam = bool(tp.get("is_no_exam") or freq.get("is_no_exam"))
-
-    guidance = dict(tp.get("exam_guidance") or {})
-    for key in ("scope_topics", "exam_format"):
-        if key in (profile or {}):
-            guidance[key] = profile[key]
-    guidance.update((profile or {}).get("exam_guidance") or {})
-    norm_guidance = _normalize_exam_guidance(
-        exam_guidance if exam_guidance is not None else guidance, profile, course_map,
-    )
+    is_no_exam = resolved_scope["is_no_exam"]
+    norm_guidance = resolved_scope["norm_guidance"]
     g_emph_topics = set(norm_guidance["emphasized_topics"])
     g_emph_fams = set(norm_guidance["emphasized_families"])
-    g_excl_topics = set(norm_guidance["excluded_topics"])
-    g_excl_fams = set(norm_guidance["excluded_families"])
-
-    by_topic_freq = freq.get("by_topic") or {}
+    g_excl_topics = resolved_scope["g_excl_topics"]
+    g_excl_fams = resolved_scope["g_excl_fams"]
+    by_topic_freq = resolved_scope["by_topic_freq"]
     by_family_freq = freq.get("by_family") or {}
-    priorities_list = [p for p in (tp.get("priorities") or ()) if isinstance(p, dict)]
-
-    # Index course_map topics
-    cm_topics: dict[str, dict[str, Any]] = {}
-    for t in ((course_map or {}).get("topics") or ()):
-        if isinstance(t, dict) and t.get("topic_id"):
-            cm_topics[str(t["topic_id"]).strip()] = t
-
-    scope = set(norm_guidance["scope_topics"])
-    allowed_topics = scope.copy()
-    pending = list(scope - g_excl_topics)
-    while pending:
-        current = pending.pop()
-        deps = list(cm_topics.get(current, {}).get("prerequisites") or ())
-        for pri in priorities_list:
-            if current in (pri.get("topic_ids") or ()):
-                deps.extend(pri.get("prerequisites") or ())
-        for dep in deps:
-            if dep not in allowed_topics and dep not in g_excl_topics:
-                allowed_topics.add(dep)
-                pending.append(dep)
+    priorities_list = resolved_scope["priorities_list"]
+    cm_topics = resolved_scope["cm_topics"]
+    scope = resolved_scope["scope"]
+    allowed_topics = resolved_scope["allowed_topics"]
     exam_format = norm_guidance["exam_format"]
-
-    # Index families by topic_id
-    fams_by_tid: dict[str, list[dict[str, Any]]] = {}
-    for pri in priorities_list:
-        tids = [str(t).strip() for t in (pri.get("topic_ids") or ()) if str(t).strip()]
-        if not tids:
-            tids = [str(pri.get("family_id") or "unknown")]
-        for tid in tids:
-            fams_by_tid.setdefault(tid, []).append(pri)
-
-    all_tids = sorted(set(cm_topics.keys()) | set(by_topic_freq.keys()) | set(fams_by_tid.keys()))
+    fams_by_tid = resolved_scope["fams_by_tid"]
+    all_tids = resolved_scope["all_tids"]
+    referenced_as_prereq = resolved_scope["referenced_as_prereq"]
 
     # Index TD/TP bridges by family_id
     bridges_by_fid: dict[str, list[dict[str, Any]]] = {}
@@ -4871,32 +5784,27 @@ def build_study_plan(
         candidate_mfs: list[dict[str, Any]] = []
         explicit_foundations_low: set[str] = set()
         for raw_mf in list(cm_t.get("missing_foundations") or ()) + list(top_missing_foundations.get(tid) or ()):
-            if isinstance(raw_mf, str) and raw_mf.strip():
-                f_name = raw_mf.strip()
-                explicit_foundations_low.add(f_name.casefold())
-                candidate_mfs.append({
-                    "foundation": f_name,
-                    "detail": f"Supplied materials skip {f_name}; review this foundation before starting this task.",
-                    "custom_detail": False,
-                })
-            elif isinstance(raw_mf, dict):
-                f_name = str(raw_mf.get("foundation") or raw_mf.get("prerequisite") or raw_mf.get("title") or "").strip()
-                raw_detail = str(raw_mf.get("detail") or "").strip()
-                if not f_name and not raw_detail:
-                    continue
-                if f_name:
-                    explicit_foundations_low.add(f_name.casefold())
-                item: dict[str, Any] = {
-                    "foundation": f_name or raw_detail,
-                    "detail": raw_detail or f"Supplied materials skip {f_name}; review this foundation before starting this task.",
-                    "custom_detail": bool(raw_detail),
-                }
-                for match_key in ("dependent_task_id", "dependent_task_kind", "exercise", "question_id"):
-                    if raw_mf.get(match_key):
-                        item[match_key] = str(raw_mf[match_key]).strip()
-                candidate_mfs.append(item)
+            norm_mf = _normalize_missing_foundation(raw_mf)
+            if norm_mf is None:
+                continue
+            explicit_foundations_low.add(norm_mf["foundation"].casefold())
+            candidate_mfs.append(norm_mf)
 
         if not is_mastered:
+            if (
+                tid in referenced_as_prereq
+                and not prereqs_by_tid.get(tid)
+                and not _topic_source_locator(cm_t)[0]
+                and tid.casefold() not in explicit_foundations_low
+                and title.casefold() not in explicit_foundations_low
+            ):
+                candidate_mfs.append({
+                    "foundation": title,
+                    "prerequisite_id": tid,
+                    "detail": f"Supplied materials skip {title}; review this foundation before starting this task.",
+                    "custom_detail": False,
+                    "task_scoped": False,
+                })
             for pr in prereqs_by_tid.get(tid, ()):
                 pr_low = pr.casefold()
                 if pr in mastered_tids or pr_low in mastered_raw_lower or pr_low in explicit_foundations_low:
@@ -4905,29 +5813,18 @@ def build_study_plan(
                 pr_title = str((pr_cm or {}).get("title") or pr).strip()
                 if pr_title.casefold() in explicit_foundations_low:
                     continue
-                if pr_cm is None or not str(pr_cm.get("locator") or "").strip():
+                if pr_cm is None or not _topic_source_locator(pr_cm)[0]:
                     candidate_mfs.append({
                         "foundation": pr_title,
                         "prerequisite_id": pr,
                         "detail": f"Supplied materials skip {pr_title}; review this foundation before starting this task.",
                         "custom_detail": False,
+                        "task_scoped": False,
                     })
 
         all_block_tasks = topic_tasks + extra_opt_tasks
         for mf_item in candidate_mfs:
-            dep_task: dict[str, Any] | None = None
-            if mf_item.get("dependent_task_id"):
-                dep_task = next((t for t in all_block_tasks if t.get("id") == mf_item["dependent_task_id"]), None)
-            if dep_task is None and mf_item.get("question_id"):
-                dep_task = next((t for t in all_block_tasks if t.get("question_id") == mf_item["question_id"]), None)
-            if dep_task is None and mf_item.get("exercise"):
-                ex_low = mf_item["exercise"].casefold()
-                dep_task = next((t for t in all_block_tasks if str(t.get("exercise") or "").casefold() == ex_low), None)
-            if dep_task is None and mf_item.get("dependent_task_kind"):
-                kind_low = mf_item["dependent_task_kind"].casefold()
-                dep_task = next((t for t in all_block_tasks if str(t.get("kind") or "").casefold() == kind_low), None)
-            if dep_task is None and all_block_tasks:
-                dep_task = all_block_tasks[0]
+            dep_task = _match_dependent_task(mf_item, all_block_tasks)
 
             callout_entry: dict[str, Any] = {
                 "foundation": mf_item["foundation"],
@@ -5197,12 +6094,50 @@ def build_study_plan(
     if lang_cfg["disclosure"]:
         plan["language_migration_disclosure"] = lang_cfg["disclosure"]
 
+    if prerequisite_graph is not None:
+        supplied_nodes = prerequisite_graph.get("nodes") if isinstance(prerequisite_graph.get("nodes"), dict) else {}
+        missing_for_plan: list[dict[str, Any]] = []
+        for task in _iter_plan_tasks(plan):
+            fam_id = str(task.get("family_id") or "").strip()
+            topic_id = str(task.get("topic_id") or "").strip()
+            if fam_id and _qt_node_id(fam_id) not in supplied_nodes:
+                missing_for_plan.append({
+                    "kind": "missing_question_type_node",
+                    "message": f"Supplied prerequisite graph lacks question type node {_qt_node_id(fam_id)!r} required by task {task['id']!r}.",
+                })
+            elif topic_id and _topic_node_id(topic_id) not in supplied_nodes:
+                missing_for_plan.append({
+                    "kind": "missing_topic_node",
+                    "message": f"Supplied prerequisite graph lacks topic node {_topic_node_id(topic_id)!r} required by task {task['id']!r}.",
+                })
+        if missing_for_plan:
+            raise PrerequisiteGraphError(missing_for_plan)
+
     if write and root is not None:
+        plan["prerequisite_graph_rel"] = PREREQUISITE_GRAPH_REL
+        plan["requires_prerequisite_graph"] = True
+        final_graph = build_prerequisite_graph(
+            synthesis_products,
+            course_map=course_map,
+            exam_guidance=exam_guidance,
+            profile=profile,
+            study_plan=plan,
+            write=False,
+            owner_role=owner_role,
+        )
         canonical_root = subject_state.resolve_subject_root(root)
+        # Snapshot last-known-good state before writing either prerequisite-graph.json or study-plan.json.
         subject_state.snapshot_subject(canonical_root)
         plan_dir = subject_state.ensure_state_dir(canonical_root) / "planning"
         plan_dir.mkdir(parents=True, exist_ok=True)
+        subject_state.atomic_write_json(plan_dir / PREREQUISITE_GRAPH_FILENAME, final_graph)
         subject_state.atomic_write_json(plan_dir / "study-plan.json", plan)
+        manifest = subject_state.StateManifest(canonical_root, owner_role=owner_role)
+        if manifest.exists():
+            manifest.update(
+                requires_prerequisite_graph=True,
+                prerequisite_graph_rel=PREREQUISITE_GRAPH_REL,
+            )
 
     return plan
 
@@ -5220,6 +6155,7 @@ def build_planner_brief(
     strategy: str | None = None,
     exam_guidance: dict[str, Any] | None = None,
     study_plan: dict[str, Any] | None = None,
+    prerequisite_graph: dict[str, Any] | None = None,
     root: str | Path | None = None,
     write: bool = False,
     owner_role: str = "parent",
@@ -5350,12 +6286,18 @@ def build_planner_brief(
         exclusions if exclusions is not None else (tp.get("exclusions") or qb.get("exclusions") or [])
     )
 
+    eff_prereq_graph = prerequisite_graph
+    if eff_prereq_graph is None and root is not None:
+        eff_prereq_graph = load_prerequisite_graph(root)
+
     lookups = list(deeper_lookups) if deeper_lookups is not None else [
         ".exam-prep/evidence/reconciled.json",
         ".exam-prep/evidence/raw/",
         *[f"{SYNTHESIS_DIR_REL}/{fname}" for fname in SYNTHESIS_FILENAMES.values()],
         ".exam-prep/course-map.json",
     ]
+    if isinstance(eff_prereq_graph, dict) and PREREQUISITE_GRAPH_REL not in lookups:
+        lookups.append(PREREQUISITE_GRAPH_REL)
 
     evidence_and_uncertainty = {
         "is_no_exam": is_no_exam,
@@ -5437,6 +6379,16 @@ def build_planner_brief(
     else:
         brief["budget_by_day"] = copy.deepcopy(daily_budgets if daily_budgets is not None else [])
         brief["protected_ids"] = sorted(held_set)
+    if isinstance(eff_prereq_graph, dict):
+        pg_targets = eff_prereq_graph.get("targets") if isinstance(eff_prereq_graph.get("targets"), dict) else {}
+        brief["prerequisite_graph_summary"] = {
+            "schema_version": eff_prereq_graph.get("schema_version"),
+            "node_count": len(eff_prereq_graph.get("nodes") or {}),
+            "question_type_count": len(pg_targets.get("question_types") or ()),
+            "study_task_count": len(pg_targets.get("study_tasks") or ()),
+            "terminal_endpoints": copy.deepcopy(eff_prereq_graph.get("terminal_endpoints") or {}),
+            "validation_ok": bool((eff_prereq_graph.get("validation") or {}).get("ok")),
+        }
 
     md_lines = [
         "# Planner Brief",
@@ -5588,6 +6540,22 @@ def main(argv: list[str] | None = None) -> int:
     p_br.add_argument("--owner-role", default="parent", dest="owner_role")
     p_br.add_argument("--json", action="store_true", dest="as_json")
 
+    p_pg = sub.add_parser("prerequisites", help="Build and validate persisted recursive prerequisite graph under .exam-prep/planning/.")
+    p_pg.add_argument("--root", default=None)
+    p_pg.add_argument("--course-map", default=None, dest="course_map")
+    p_pg.add_argument("--profile", default=None)
+    p_pg.add_argument("--guidance", default=None, help="Path to exam guidance JSON.")
+    p_pg.add_argument("--study-plan", default=None, dest="study_plan")
+    p_pg.add_argument("--write", action="store_true")
+    p_pg.add_argument("--owner-role", default="parent", dest="owner_role")
+    p_pg.add_argument("--json", action="store_true", dest="as_json")
+
+    p_vpg = sub.add_parser("validate-prerequisites", help="Validate persisted or supplied prerequisite-graph.json.")
+    p_vpg.add_argument("--root", default=None)
+    p_vpg.add_argument("--graph", default=None)
+    p_vpg.add_argument("--study-plan", default=None, dest="study_plan")
+    p_vpg.add_argument("--json", action="store_true", dest="as_json")
+
     p_plan = sub.add_parser("plan", help="Build budget-free progressive two-section study plan under .exam-prep/planning/.")
     p_plan.add_argument("--root", default=None)
     p_plan.add_argument("--course-map", default=None, dest="course_map")
@@ -5678,6 +6646,43 @@ def main(argv: list[str] | None = None) -> int:
             )
             _emit({"ok": True, "root": root.as_posix(), **brief}, as_json=args.as_json)
             return 0
+
+        if args.command == "prerequisites":
+            products = _load_synthesis_dir(root)
+            cm_path = Path(args.course_map) if args.course_map else root / subject_state.STATE_DIR_NAME / curriculum.COURSE_MAP_FILENAME
+            cm = _load_json_if_exists(cm_path)
+            prof_path = Path(args.profile) if args.profile else root / subject_state.STATE_DIR_NAME / "student-profile.json"
+            prof = _load_json_if_exists(prof_path)
+            guidance_obj = _load_json_if_exists(Path(args.guidance)) if args.guidance else None
+            plan_obj = _load_json_if_exists(Path(args.study_plan)) if args.study_plan else None
+            try:
+                graph = build_prerequisite_graph(
+                    products,
+                    course_map=cm,
+                    exam_guidance=guidance_obj,
+                    profile=prof,
+                    study_plan=plan_obj,
+                    root=root,
+                    write=bool(args.write),
+                    owner_role=args.owner_role,
+                )
+            except PrerequisiteGraphError as exc:
+                _emit({"ok": False, "error": str(exc), "violations": exc.violations}, as_json=args.as_json)
+                return 1
+            _emit({"ok": True, "root": root.as_posix(), **graph}, as_json=args.as_json)
+            return 0
+
+        if args.command == "validate-prerequisites":
+            graph_path = Path(args.graph) if args.graph else root / PREREQUISITE_GRAPH_REL
+            graph_obj = _load_json_if_exists(graph_path)
+            if graph_obj is None:
+                _emit({"ok": False, "error": f"Missing prerequisite graph: {graph_path.as_posix()}"}, as_json=args.as_json)
+                return 2
+            plan_path = Path(args.study_plan) if args.study_plan else root / PLANNING_DIR_REL / "study-plan.json"
+            plan_obj = _load_json_if_exists(plan_path)
+            res = validate_prerequisite_graph(graph_obj, study_plan=plan_obj)
+            _emit(res, as_json=args.as_json)
+            return 0 if res["ok"] else 1
 
         if args.command == "plan":
             products = _load_synthesis_dir(root)
