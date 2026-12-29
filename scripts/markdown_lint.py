@@ -484,6 +484,15 @@ def _doc_policy(
 _STUDENT_NOTE_LINE_RE = re.compile(r"^\s{2}-\s+(?:Note|Remarque|ملاحظة)\s+—\s+")
 
 
+def render_student_note(note: str) -> str:
+    """Protect literal mobile text that would violate Markdown prose rules."""
+    masked, _ = _strip_inline_code(note, 1, [])
+    if not ("$" in masked or "\\" in masked or "***" in masked or _HTML_TAG_RE.search(masked)):
+        return note
+    fence = "`" * (1 + max((len(run) for run in re.findall(r"`+", note)), default=0))
+    return f"{fence} {note} {fence}"
+
+
 def _strip_inline_code(line: str, lineno: int, violations: list[dict[str, Any]]) -> tuple[str, int]:
     """Parse balanced inline code spans (supporting multi-backtick runs) and mask their contents."""
     allow_literal_unpaired = bool(_STUDENT_NOTE_LINE_RE.match(line))

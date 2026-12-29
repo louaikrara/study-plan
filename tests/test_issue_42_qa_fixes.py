@@ -659,11 +659,13 @@ class TestMobileProgressNotesAndRepeatedRepublish(unittest.TestCase):
             body = mobile.read_text(encoding="utf-8")
             self.assertIn("  Part B, Energy bound", body)
             notes = ["Check `A`", "Check `a`", "Keep `$HOME`", "Use `vector<int>`"]
+            notes.extend(["Costs $5", "Keep vector<int>", r"Read C:\temp"])
             added = "".join(f"  Note — {n}\n" for n in notes)
             mobile.write_text(body.replace("\n[ ] T02", added + "\n[ ] T02"), encoding="utf-8")
             for _ in range(2):
                 progress.apply_import(root)
                 publish()
+                self.assertIn("  Note — Costs $5\n", mobile.read_text(encoding="utf-8"))
                 for path in (mobile, root / f"{name} plan.md"):
                     result = path.read_text(encoding="utf-8")
                     self.assertNotIn("Note — Part B", result)

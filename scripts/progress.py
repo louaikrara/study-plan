@@ -13,8 +13,9 @@ from pathlib import Path
 from typing import Any
 
 try:
-    from scripts import subject_state
+    from scripts import markdown_lint, subject_state
 except ImportError:
+    import markdown_lint
     import subject_state
 
 PROGRESS_FILENAME = "progress.json"
@@ -438,7 +439,14 @@ def parse_checklist_progress(
                 if is_missing_foundation_line(note):
                     continue
                 if note.startswith(("Note — ", "Remarque — ", "ملاحظة — ")):
-                    _add_note(current, note.partition(" — ")[2])
+                    text = note.partition(" — ")[2]
+                    # Undo only a wrapper we generated on the previous export.
+                    if text.startswith("`") and isinstance(exported_notes, dict):
+                        for original in exported_notes.get(current, ()):
+                            if isinstance(original, str) and markdown_lint.render_student_note(original) == text:
+                                text = original
+                                break
+                    _add_note(current, text)
                 elif body.startswith(gen_prefixes):
                     continue
                 elif _MD_LINK_RE.match(body.strip()):

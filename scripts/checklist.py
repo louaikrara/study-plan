@@ -2508,7 +2508,8 @@ def render_module_outputs(
                 seen_note_keys.add(key)
                 task_notes.append((clean_note, False))
         for note, is_generated_note in task_notes:
-            note_body = f"{tx['note']} — {note}"
+            desktop_note = note if is_generated_note else markdown_lint.render_student_note(note)
+            note_body = f"{tx['note']} — {desktop_note}"
             plan_lines.append(f"  - {note_body}")
             mobile_lines.extend(
                 _format_mobile_note_lines(
