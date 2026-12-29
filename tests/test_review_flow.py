@@ -1318,5 +1318,677 @@ class TestReviewFlowCLI(unittest.TestCase):
             self.assertTrue((root / review_flow.FINAL_CHECK_REL).is_file())
 
 
+def make_five_audits(**overrides: object) -> dict:
+    audits: dict = {
+        "evidence": {
+            "status": "pass",
+            "evidence": "Verified recurrence counts, question type merges, denominators, and citations against raw exam subparts.",
+            "checks": {
+                "recurrence_counts": {
+                    "status": "pass",
+                    "evidence": "Recounted 3/5 comparable finals for Gaussian elimination directly from raw subpart logs.",
+                },
+                "question_type_merges": {
+                    "status": "pass",
+                    "evidence": "Checked Q1a and Q1b share the same underlying row-reduction skill without merging determinant proofs.",
+                },
+                "denominators": {
+                    "status": "pass",
+                    "evidence": "Verified 5 readable finals in denominator and 2 illegible scans listed separately as evidence gaps.",
+                },
+                "old_syllabus_weighting": {
+                    "status": "pass",
+                    "evidence": "Confirmed removed 2022 Q9x item is excluded from ranking and weighting.",
+                },
+                "source_citations": {
+                    "status": "pass",
+                    "evidence": "Spot-checked course.pdf#page=4 and exam2024.pdf#page=2 citations match the quoted exercises.",
+                },
+            },
+        },
+        "foundations": {
+            "status": "pass",
+            "evidence": "Verified beginner reachability across every study task with no unflagged foundation jump.",
+            "checks": {
+                "beginner_reachability": {
+                    "status": "pass",
+                    "evidence": "Every study task depends only on preceding readings, exercises, or source-backed foundations.",
+                },
+                "mastered_topics": {
+                    "status": "pass",
+                    "evidence": "Only declared mastered topic TOP00 omits introductory reading; dependent exam tasks remain.",
+                },
+                "inline_evidence_gaps": {
+                    "status": "pass",
+                    "evidence": "Confirmed missing matrix-rank primer surfaces as an inline evidence gap above T04.",
+                },
+            },
+        },
+        "minimality": {
+            "status": "pass",
+            "evidence": "Audited every assigned reading task justification and confirmed passages are minimal.",
+            "checks": {
+                "shorten_passage": {
+                    "status": "pass",
+                    "evidence": "T01 pp. 3-5 cover only the definition and worked step needed by T02; no filler pages remain.",
+                },
+                "remove_unneeded_reading": {
+                    "status": "pass",
+                    "evidence": "Every reading task is cited by at least one live dependent study task.",
+                },
+                "replace_with_tighter_passage": {
+                    "status": "pass",
+                    "evidence": "No shorter lecture passage or worked example in Course 01 covers the same derivation steps.",
+                },
+            },
+        },
+        "coverage": {
+            "status": "pass",
+            "evidence": "Verified all important skills, meaningful variants, and distinct-learning-value exercises are covered.",
+            "checks": {
+                "important_skills": {
+                    "status": "pass",
+                    "evidence": "All priority question types map to at least one study task or explicit evidence gap.",
+                },
+                "missed_variants": {
+                    "status": "pass",
+                    "evidence": "Compared excluded and merged subparts; parametric-system variant is included in T05.",
+                },
+                "td_tp_transformations": {
+                    "status": "pass",
+                    "evidence": "Verified TD1 Q2 transformation onto 3x3 exam Q3 is retained as a bridging study task.",
+                },
+                "distinct_learning_value": {
+                    "status": "pass",
+                    "evidence": "Every selected exercise records a distinct skill or edge case in selection-rationale.json.",
+                },
+                "repetitive_drills_excluded": {
+                    "status": "pass",
+                    "evidence": "Repeated drill TD1 Q3 is excluded and points to covering study task T02 with no unexcused duplicates.",
+                },
+            },
+        },
+        "progression": {
+            "status": "pass",
+            "evidence": "Verified clean learning order from Essential (80/20) through Road to Excellence.",
+            "checks": {
+                "essential_to_excellence_order": {
+                    "status": "pass",
+                    "evidence": "Essential (80/20) holds core recurring question types before the milestone and Road to Excellence.",
+                },
+                "prerequisites_before_dependents": {
+                    "status": "pass",
+                    "evidence": "All prerequisite study tasks appear strictly before every dependent exercise across both sections.",
+                },
+                "cleanest_learning_order": {
+                    "status": "pass",
+                    "evidence": "Topics progress from row operations to rank to eigenvalues without backtracking.",
+                },
+            },
+        },
+    }
+    audits.update(overrides)
+    return audits
+
+
+class TestFiveMandatoryAudits(unittest.TestCase):
+    def test_validate_reviewer_output_requires_all_five_audits_status_and_concrete_evidence(self) -> None:
+        base_evidence = [
+            {"target": "exam2024.pdf#page=2", "check": "verified question type count and citation"},
+        ]
+
+        # Missing top-level audits fails when required.
+        missing = review_flow.validate_reviewer_output(
+            {"findings": [], "checked_evidence": base_evidence},
+            require_five_audits=True,
+        )
+        self.assertFalse(missing["ok"])
+        self.assertFalse(missing["clean_review"])
+        self.assertFalse(missing["all_audits_passed"])
+        self.assertEqual(
+            set(missing["missing_audits"]),
+            {"evidence", "foundations", "minimality", "coverage", "progression"},
+        )
+
+        # Valid complete five-audit submission passes cleanly (folding minimality checks).
+        ok_res = review_flow.validate_reviewer_output(
+            {
+                "findings": [],
+                "checked_evidence": base_evidence,
+                "audits": make_five_audits(),
+            },
+            require_five_audits=True,
+            require_reading_minimality=True,
+        )
+        self.assertTrue(ok_res["ok"], ok_res["errors"])
+        self.assertTrue(ok_res["clean_review"])
+        self.assertTrue(ok_res["all_audits_passed"])
+        self.assertEqual(ok_res["missing_audits"], [])
+        self.assertEqual(ok_res["failing_audits"], [])
+        self.assertEqual(ok_res["missing_reading_minimality_checks"], [])
+
+        # Missing single audit fails.
+        missing_one = make_five_audits()
+        del missing_one["progression"]
+        res_one = review_flow.validate_reviewer_output(
+            {"findings": [], "checked_evidence": base_evidence, "audits": missing_one},
+            require_five_audits=True,
+        )
+        self.assertFalse(res_one["ok"])
+        self.assertEqual(res_one["missing_audits"], ["progression"])
+
+        # Unknown top-level audit key fails.
+        with_unknown = make_five_audits()
+        with_unknown["extra_audit"] = {"status": "pass", "evidence": "Checked extra condition on exam 2024.", "checks": {}}
+        res_unknown = review_flow.validate_reviewer_output(
+            {"findings": [], "checked_evidence": base_evidence, "audits": with_unknown},
+            require_five_audits=True,
+        )
+        self.assertFalse(res_unknown["ok"])
+        self.assertTrue(any("extra_audit" in e for e in res_unknown["errors"]))
+
+        # Vague filler evidence rejected on both top-level audit and sub-check.
+        for filler in ("ok", "looks good", "Looks good!", "all good", "passed", "lgtm", "verified", "none", "tbd"):
+            vague_top = make_five_audits()
+            vague_top["evidence"]["evidence"] = filler
+            r_top = review_flow.validate_reviewer_output(
+                {"findings": [], "checked_evidence": base_evidence, "audits": vague_top},
+                require_five_audits=True,
+            )
+            self.assertFalse(r_top["ok"], f"Expected filler {filler!r} to fail on top-level audit")
+
+            vague_sub = make_five_audits()
+            vague_sub["foundations"]["checks"]["beginner_reachability"]["evidence"] = filler
+            r_sub = review_flow.validate_reviewer_output(
+                {"findings": [], "checked_evidence": base_evidence, "audits": vague_sub},
+                require_five_audits=True,
+            )
+            self.assertFalse(r_sub["ok"], f"Expected filler {filler!r} to fail on sub-check")
+
+        # Invalid status values rejected.
+        for bad_status in ("ok", "warning", "skipped", "", None, True):
+            bad = make_five_audits()
+            bad["coverage"]["status"] = bad_status
+            r_bad = review_flow.validate_reviewer_output(
+                {"findings": [], "checked_evidence": base_evidence, "audits": bad},
+                require_five_audits=True,
+            )
+            self.assertFalse(r_bad["ok"], f"Expected status {bad_status!r} to fail")
+
+        # Parent audit cannot claim 'pass' when a sub-check is 'fail'.
+        contradiction = make_five_audits()
+        contradiction["minimality"]["checks"]["shorten_passage"]["status"] = "fail"
+        contradiction["minimality"]["checks"]["shorten_passage"]["evidence"] = (
+            "T01 assigns pp. 1-10 even though pp. 1-4 repeat prerequisite notation already taught."
+        )
+        r_contra = review_flow.validate_reviewer_output(
+            {"findings": [], "checked_evidence": base_evidence, "audits": contradiction},
+            require_five_audits=True,
+        )
+        self.assertFalse(r_contra["ok"])
+        self.assertIn("minimality", r_contra["failing_audits"])
+        self.assertTrue(any("shorten_passage" in e for e in r_contra["errors"]))
+
+        # Valid failing audit is structurally valid (ok=True) yet NOT clean and NOT passed.
+        failing = make_five_audits()
+        failing["progression"]["status"] = "fail"
+        failing["progression"]["evidence"] = "Dependent task T05 appears before prerequisite task T02 in Essential (80/20)."
+        failing["progression"]["checks"]["prerequisites_before_dependents"]["status"] = "fail"
+        failing["progression"]["checks"]["prerequisites_before_dependents"]["evidence"] = (
+            "T05 requires Gaussian elimination taught in T02, which is placed later in Road to Excellence."
+        )
+        r_fail = review_flow.validate_reviewer_output(
+            {"findings": [], "checked_evidence": base_evidence, "audits": failing},
+            require_five_audits=True,
+        )
+        self.assertTrue(r_fail["ok"], r_fail["errors"])
+        self.assertFalse(r_fail["clean_review"])
+        self.assertFalse(r_fail["all_audits_passed"])
+        self.assertEqual(r_fail["failing_audits"], ["progression"])
+
+        # Legacy v2.0.0 review output without audits remains valid when not required.
+        legacy = review_flow.validate_reviewer_output({"findings": [], "checked_evidence": base_evidence})
+        self.assertTrue(legacy["ok"])
+        self.assertTrue(legacy["clean_review"])
+        self.assertIsNone(legacy["all_audits_passed"])
+
+    def test_reviewer_bundle_emits_unified_five_audits_with_canonical_terms(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "subj"
+            root.mkdir()
+            intake.init_approval_gates(root, execution="interactive", revision=1)
+            for stage in ("intake", "course_map", "evidence_synthesis", "draft"):
+                intake.approve_gate(root, stage, revision=1)
+
+            draft = {
+                "author_role": "fresh_planner",
+                "planning_mode": "simplified",
+                "complete": True,
+                "study_plan": {
+                    "planning_mode": "simplified",
+                    "tasks": [
+                        {
+                            "id": "T01",
+                            "kind": "read",
+                            "title": "Binary basics",
+                            "topic_id": "TOP01",
+                            "passage_label": "Section 1.1",
+                            "pages": [1, 2],
+                            "justification": {
+                                "needed_by_task_ids": ["T02"],
+                                "without_it": "Without Section 1.1, the student cannot convert operands in T02.",
+                            },
+                        },
+                        {"id": "T02", "kind": "td_tp", "title": "TD1 Q1", "topic_id": "TOP01"},
+                    ],
+                },
+                "omissions": [],
+                "tradeoffs": ["Kept reading minimal to two pages."],
+            }
+
+            bundle = review_flow.prepare_reviewer_bundle(
+                root,
+                draft=draft,
+                student_requirements={"execution": "interactive"},
+                course_map={"topics": [{"id": "TOP01", "title": "Binary"}]},
+                evidence_products={"topic_priorities": {"priorities": []}},
+                raw_subparts=[{"id": "Q1a", "source": "exam2024.pdf#page=1"}],
+                planner_context_id="ctx-planner-5",
+                simplified_planning=True,
+                require_five_audits=True,
+                write=True,
+            )
+            self.assertTrue(bundle["requires_five_audits"])
+            instructions = bundle["review_instructions"]
+            self.assertIn("audits", instructions)
+            self.assertNotIn("family_formation_audit", instructions)
+            self.assertEqual(
+                set(instructions["audits"]["required_audits"]),
+                {"evidence", "foundations", "minimality", "coverage", "progression"},
+            )
+            self.assertEqual(instructions["audits"]["allowed_statuses"], ["pass", "fail"])
+            self.assertTrue(instructions["audits"]["same_reviewer"])
+            self.assertTrue(instructions["audits"]["require_concrete_evidence"])
+            self.assertEqual(instructions["reading_minimality_audit"]["folded_into"], "audits.minimality")
+
+            serialized_instructions = json.dumps(instructions).casefold()
+            for retired in ("question family", "question families", "exercise family", "family formation"):
+                self.assertNotIn(retired, serialized_instructions)
+            for canonical in ("question type", "evidence gap", "study task", "essential (80/20)", "road to excellence"):
+                self.assertIn(canonical, serialized_instructions)
+
+            # Legacy v2.0.0 bundle (no require_five_audits flag or marker) preserves legacy shape.
+            legacy_bundle = review_flow.prepare_reviewer_bundle(
+                root,
+                draft=draft,
+                student_requirements={"execution": "interactive"},
+                course_map={"topics": [{"id": "TOP01", "title": "Binary"}]},
+                evidence_products={"topic_priorities": {"priorities": []}},
+                raw_subparts=[],
+                planner_context_id="ctx-planner-legacy",
+                simplified_planning=True,
+            )
+            self.assertFalse(legacy_bundle.get("requires_five_audits", False))
+            self.assertIn("family_formation_audit", legacy_bundle["review_instructions"])
+
+    def test_adjudication_and_publication_block_missing_or_failed_audits_and_allow_v2_reads(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "subj"
+            root.mkdir()
+            state_dir = subject_state.ensure_state_dir(root)
+            intake.init_approval_gates(root, execution="interactive", revision=1)
+            for stage in ("intake", "course_map", "evidence_synthesis", "draft", "adjudicated_plan", "checklists"):
+                intake.approve_gate(root, stage, revision=1)
+
+            profile = {"execution": "interactive", "final_check_policy": "automatic"}
+            plan = {
+                "planning_mode": "simplified",
+                "requires_five_audits": True,
+                "tasks": [
+                    {
+                        "id": "T01",
+                        "kind": "read",
+                        "title": "Binary basics",
+                        "topic_id": "TOP01",
+                        "passage_label": "Section 1.1",
+                        "pages": [1, 2],
+                        "justification": {
+                            "needed_by_task_ids": ["T02"],
+                            "without_it": "Without Section 1.1, the student cannot perform radix conversion in T02.",
+                        },
+                    },
+                    {"id": "T02", "kind": "td_tp", "title": "TD1 Q1", "topic_id": "TOP01"},
+                ],
+            }
+            draft = {
+                "author_role": "fresh_planner",
+                "planning_mode": "simplified",
+                "complete": True,
+                "study_plan": plan,
+                "omissions": [],
+                "tradeoffs": ["Minimal reading."],
+            }
+            base_ev = [{"target": "T01", "ref": "Course 01 p. 1-2", "check": "verified passage precedes T02"}]
+
+            # 1. Missing audits blocks adjudication approval.
+            with self.assertRaisesRegex(review_flow.ReviewerValidationError, "audits"):
+                review_flow.record_adjudication(
+                    root,
+                    review_output={"findings": [], "checked_evidence": base_ev},
+                    decisions=[],
+                    draft=draft,
+                    budget_free=True,
+                )
+
+            # 2. Clean review with a failing audit blocks approval.
+            failing_audits = make_five_audits()
+            failing_audits["foundations"]["status"] = "fail"
+            failing_audits["foundations"]["evidence"] = "T02 uses two's complement without teaching sign bits."
+            failing_audits["foundations"]["checks"]["beginner_reachability"]["status"] = "fail"
+            failing_audits["foundations"]["checks"]["beginner_reachability"]["evidence"] = (
+                "No preceding study task defines sign bits before T02."
+            )
+            with self.assertRaisesRegex(review_flow.AdjudicationError, "foundations"):
+                review_flow.record_adjudication(
+                    root,
+                    review_output={"findings": [], "checked_evidence": base_ev, "audits": failing_audits},
+                    decisions=[],
+                    draft=draft,
+                    budget_free=True,
+                )
+
+            # 3. Failing audit + rejected finding (not routing to re-review) still blocks approval.
+            finding = {
+                "id": "F1",
+                "impact": "high",
+                "location": "T02",
+                "evidence": "Sign bits are missing before T02.",
+                "smallest_fix": "Add inline sign-bit prerequisite before T02.",
+            }
+            with self.assertRaisesRegex(review_flow.AdjudicationError, "foundations"):
+                review_flow.record_adjudication(
+                    root,
+                    review_output={"findings": [finding], "checked_evidence": base_ev, "audits": failing_audits},
+                    decisions=[
+                        {
+                            "finding_id": "F1",
+                            "disposition": "reject",
+                            "reason": "Declaring resolved without re-review must not pass.",
+                            "evidence": "Course 01 p. 2",
+                        }
+                    ],
+                    draft=draft,
+                    budget_free=True,
+                )
+
+            # 4. Failing audit + material accepted finding routes to independent_rereview with approval_blocked=True.
+            routed = review_flow.record_adjudication(
+                root,
+                review_output={"findings": [finding], "checked_evidence": base_ev, "audits": failing_audits},
+                decisions=[
+                    {
+                        "finding_id": "F1",
+                        "disposition": "accept",
+                        "reason": "Adding sign-bit foundation requires re-review.",
+                        "evidence": "Course 01 p. 2",
+                        "material": True,
+                    }
+                ],
+                draft=draft,
+                revision=1,
+                budget_free=True,
+                write=True,
+            )
+            self.assertTrue(routed["approval_blocked"])
+            self.assertFalse(routed["all_audits_passed"])
+            self.assertEqual(routed["failing_audits"], ["foundations"])
+            self.assertEqual(routed["next_action"], "independent_rereview")
+            self.assertEqual(routed["target_revision"], 2)
+
+            # 5. All five audits passing (with list evidence on minimality sub-check) approves rev 2.
+            passing_audits = make_five_audits()
+            passing_audits["minimality"]["checks"]["shorten_passage"]["evidence"] = [
+                {"target": "T01", "ref": "Course 01 p. 1-2", "check": "both pages required for T02"},
+            ]
+            approved = review_flow.record_adjudication(
+                root,
+                review_output={"findings": [], "checked_evidence": base_ev, "audits": passing_audits},
+                decisions=[],
+                draft=draft,
+                revision=2,
+                budget_free=True,
+                write=True,
+            )
+            self.assertFalse(approved["approval_blocked"])
+            self.assertTrue(approved["all_audits_passed"])
+            self.assertTrue(approved["requires_five_audits"])
+            self.assertEqual(approved["failing_audits"], [])
+            self.assertEqual(
+                set(approved["reading_minimality_audit"]),
+                {"shorten_passage", "remove_unneeded_reading", "replace_with_tighter_passage"},
+            )
+            decisions_md = (root / review_flow.DECISIONS_MD_REL).read_text(encoding="utf-8")
+            self.assertIn("Five Audits", decisions_md)
+            self.assertIn("progression", decisions_md)
+
+            route = review_flow.decide_final_check_route("automatic", is_material_revision=True, revision=2)
+            review_flow.record_final_check_outcome(root, route_decision=route, revision=2, outcome="passed")
+            manifest = subject_state.StateManifest(root)
+            review_flow.require_verified_publication(state_dir, manifest.load(), profile, plan)
+
+            # 6. Tampering decisions.json to fail an audit or use vague filler blocks publication even if all_audits_passed=True.
+            decisions_path = root / review_flow.DECISIONS_REL
+            valid_decisions_bytes = decisions_path.read_bytes()
+            tampered_fail = json.loads(valid_decisions_bytes.decode("utf-8"))
+            tampered_fail["audits"]["coverage"]["status"] = "fail"
+            tampered_fail["all_audits_passed"] = True
+            decisions_path.write_text(json.dumps(tampered_fail), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "coverage"):
+                review_flow.require_verified_publication(state_dir, manifest.load(), profile, plan)
+
+            tampered_missing = json.loads(valid_decisions_bytes.decode("utf-8"))
+            tampered_missing.pop("audits")
+            decisions_path.write_text(json.dumps(tampered_missing), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "audits"):
+                review_flow.require_verified_publication(state_dir, manifest.load(), profile, plan)
+
+            tampered_vague = json.loads(valid_decisions_bytes.decode("utf-8"))
+            tampered_vague["audits"]["evidence"]["evidence"] = "looks good"
+            decisions_path.write_text(json.dumps(tampered_vague), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "evidence"):
+                review_flow.require_verified_publication(state_dir, manifest.load(), profile, plan)
+
+            decisions_path.write_bytes(valid_decisions_bytes)
+
+            # 7. CLI --require-five-audits enforces five audits on validate-review and adjudicate.
+            proc_bad = subprocess.run(
+                [
+                    sys.executable,
+                    str(REPO_ROOT / "scripts" / "review_flow.py"),
+                    "validate-review",
+                    "--root", str(root),
+                    "--review", json.dumps({"findings": [], "checked_evidence": base_ev}),
+                    "--require-five-audits",
+                    "--json",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc_bad.returncode, 1)
+            self.assertEqual(len(json.loads(proc_bad.stdout)["missing_audits"]), 5)
+
+            proc_ok = subprocess.run(
+                [
+                    sys.executable,
+                    str(REPO_ROOT / "scripts" / "review_flow.py"),
+                    "adjudicate",
+                    "--root", str(root),
+                    "--review", json.dumps({"findings": [], "checked_evidence": base_ev, "audits": passing_audits}),
+                    "--decisions", "[]",
+                    "--draft", json.dumps(draft),
+                    "--revision", "2",
+                    "--budget-free",
+                    "--require-five-audits",
+                    "--json",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc_ok.returncode, 0, proc_ok.stderr + proc_ok.stdout)
+            self.assertTrue(json.loads(proc_ok.stdout)["all_audits_passed"])
+
+        # 8. Historical v2.0.0 review record without audits remains readable through publication gate.
+        with tempfile.TemporaryDirectory() as tmp_legacy:
+            lroot = Path(tmp_legacy) / "legacy"
+            lroot.mkdir()
+            lstate_dir = subject_state.ensure_state_dir(lroot)
+            intake.init_approval_gates(lroot, execution="interactive", revision=1)
+            for stage in ("intake", "course_map", "evidence_synthesis", "draft", "adjudicated_plan", "checklists"):
+                intake.approve_gate(lroot, stage, revision=1)
+            lprofile = {"execution": "interactive", "final_check_policy": "automatic"}
+            lplan = {
+                "planning_mode": "simplified",
+                "tasks": [{"id": "T01", "kind": "td_tp", "title": "TD1 Q1", "topic_id": "TOP01"}],
+            }
+            review_flow.record_adjudication(
+                lroot,
+                review_output={
+                    "findings": [],
+                    "checked_evidence": [{"target": "T01", "check": "Verified v2.0.0 legacy task"}],
+                },
+                decisions=[],
+                draft={"planning_mode": "simplified", "study_plan": lplan},
+                revision=1,
+                budget_free=True,
+                write=True,
+            )
+            lroute = review_flow.decide_final_check_route("automatic", revision=1)
+            review_flow.record_final_check_outcome(lroot, route_decision=lroute, revision=1, outcome="passed")
+            review_flow.require_verified_publication(
+                lstate_dir, subject_state.StateManifest(lroot).load(), lprofile, lplan
+            )
+
+    def test_fresh_build_study_plan_automatically_enforces_five_audits_end_to_end(self) -> None:
+        from scripts import synthesis
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "subj"
+            root.mkdir()
+            course_map = {
+                "schema_version": "1.2.0",
+                "topics": [
+                    {
+                        "id": "TOP01",
+                        "title": "Binary basics",
+                        "prerequisites": [],
+                        "source_ref": "course1.pdf#page=1",
+                        "passages": [
+                            {
+                                "label": "Section 1.1",
+                                "pages": [1, 2],
+                                "source_ref": "course1.pdf#page=1",
+                                "covers": ["binary conversion"],
+                            }
+                        ],
+                    }
+                ],
+            }
+            products = {
+                "topic_priorities": {
+                    "schema_version": "1.2.0",
+                    "priorities": [
+                        {
+                            "family_id": "FAM01",
+                            "topic_id": "TOP01",
+                            "topic_ids": ["TOP01"],
+                            "label": "Convert decimal to binary",
+                            "tier": "core",
+                            "high_value": True,
+                            "recurrence": "2/2",
+                        }
+                    ],
+                },
+                "frequency_matrix": {
+                    "schema_version": "1.2.0",
+                    "total_comparable_exams": 2,
+                    "by_topic": {"TOP01": {"count": 2, "denominator": 2}},
+                    "by_family": {"FAM01": {"count": 2, "denominator": 2}},
+                },
+                "td_tp_mapping": {
+                    "schema_version": "1.2.0",
+                    "mappings": [
+                        {
+                            "family_id": "FAM01",
+                            "topic_id": "TOP01",
+                            "source_ref": "td1.pdf#page=1",
+                            "exercise_label": "TD1 Ex1",
+                            "skill": "binary conversion",
+                        }
+                    ],
+                },
+            }
+            profile = {"execution": "interactive", "final_check_policy": "automatic", "output_language": "english"}
+            intake.init_approval_gates(root, execution="interactive", revision=1)
+            for stage in ("intake", "course_map", "evidence_synthesis", "draft", "adjudicated_plan", "checklists"):
+                intake.approve_gate(root, stage, revision=1)
+            plan = synthesis.build_study_plan(products, course_map=course_map, profile=profile, root=root, write=True)
+            self.assertTrue(plan.get("requires_five_audits"))
+            self.assertTrue(subject_state.StateManifest(root).load().get("requires_five_audits"))
+
+            draft = {
+                "author_role": "fresh_planner",
+                "planning_mode": "simplified",
+                "complete": True,
+                "study_plan": plan,
+                "omissions": [],
+                "tradeoffs": ["Fresh Track 3 plan."],
+            }
+            # No explicit require_five_audits flag needed on fresh Track 3 runs!
+            bundle = review_flow.prepare_reviewer_bundle(
+                root,
+                draft=draft,
+                student_requirements=profile,
+                course_map=course_map,
+                evidence_products=products,
+                raw_subparts=[],
+                planner_context_id="ctx-fresh-planner",
+                simplified_planning=True,
+                write=True,
+            )
+            self.assertTrue(bundle["requires_five_audits"])
+            self.assertIn("audits", bundle["review_instructions"])
+            self.assertNotIn("family_formation_audit", bundle["review_instructions"])
+
+            base_ev = [{"target": "TOP01", "ref": "course1.pdf#page=1", "check": "verified source citation"}]
+            with self.assertRaisesRegex(review_flow.ReviewerValidationError, "audits"):
+                review_flow.record_adjudication(
+                    root,
+                    review_output={"findings": [], "checked_evidence": base_ev},
+                    decisions=[],
+                    draft=draft,
+                    budget_free=True,
+                )
+
+            # Supplying passing five audits allows approval and publication.
+            review_flow.record_adjudication(
+                root,
+                review_output={"findings": [], "checked_evidence": base_ev, "audits": make_five_audits()},
+                decisions=[],
+                draft=draft,
+                budget_free=True,
+                write=True,
+            )
+            route = review_flow.decide_final_check_route("automatic", revision=1)
+            review_flow.record_final_check_outcome(root, route_decision=route, revision=1, outcome="passed")
+            review_flow.require_verified_publication(
+                subject_state.ensure_state_dir(root),
+                subject_state.StateManifest(root).load(),
+                profile,
+                plan,
+            )
+
+
 if __name__ == "__main__":
     unittest.main()

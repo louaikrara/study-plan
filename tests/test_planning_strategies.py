@@ -1115,8 +1115,18 @@ class TestBudgetFreePlanningAndReviewFlow(unittest.TestCase):
             self.assertTrue((root / ".exam-prep" / "planning" / "study-plan.json").is_file())
 
             # Major rewrite adjudication routes back to fresh matching planner
+            from tests.publication_fixture import FIVE_AUDITS
+            import copy
             intake.init_approval_gates(root, execution="autonomous", revision=1)
+            maj_audits = copy.deepcopy(FIVE_AUDITS)
+            maj_audits["progression"]["status"] = "fail"
+            maj_audits["progression"]["evidence"] = "Missing prerequisite ordering in draft for TOP-INHERIT."
+            maj_audits["progression"]["checks"]["prerequisites_before_dependents"]["status"] = "fail"
+            maj_audits["progression"]["checks"]["prerequisites_before_dependents"]["evidence"] = (
+                "TOP-INHERIT appears before prerequisite TOP-CLASSES in the draft."
+            )
             review_out = {
+                "audits": maj_audits,
                 "reading_minimality_audit": READING_AUDIT,
                 "findings": [
                     {

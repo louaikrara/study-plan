@@ -10,6 +10,105 @@ READING_AUDIT = {
     "replace_with_tighter_passage": "The summary omits the worked steps shown in the source.",
 }
 
+FIVE_AUDITS = {
+    "evidence": {
+        "status": "pass",
+        "evidence": "Verified recurrence counts, question type merges, denominators, and citations against supplied sources.",
+        "checks": {
+            "recurrence_counts": {
+                "status": "pass",
+                "evidence": "Matched recurrence counts directly to the comparable readable exam records.",
+            },
+            "question_type_merges": {
+                "status": "pass",
+                "evidence": "Confirmed each question type groups only subparts testing the same underlying skill.",
+            },
+            "denominators": {
+                "status": "pass",
+                "evidence": "Checked readable exam denominators exclude unreadable or indeterminate papers.",
+            },
+            "old_syllabus_weighting": {
+                "status": "pass",
+                "evidence": "Confirmed excluded or old-syllabus items do not distort ranking weights.",
+            },
+            "source_citations": {
+                "status": "pass",
+                "evidence": "Verified cited filenames, page ranges, and exercise locators against fixture sources.",
+            },
+        },
+    },
+    "foundations": {
+        "status": "pass",
+        "evidence": "Verified every study task is reachable from zero prior knowledge, mastered topics, or evidence gaps.",
+        "checks": {
+            "beginner_reachability": {
+                "status": "pass",
+                "evidence": "Checked each dependent study task has preceding readings or source-backed foundations.",
+            },
+            "mastered_topics": {
+                "status": "pass",
+                "evidence": "Verified only declared mastered topics omit introductory foundation tasks.",
+            },
+            "inline_evidence_gaps": {
+                "status": "pass",
+                "evidence": "Confirmed any missing prerequisite concept is surfaced inline as an evidence gap.",
+            },
+        },
+    },
+    "minimality": {
+        "status": "pass",
+        "evidence": "Verified every assigned reading is minimal without redundant passages.",
+        "checks": {
+            check_name: {"status": "pass", "evidence": text}
+            for check_name, text in READING_AUDIT.items()
+        },
+    },
+    "coverage": {
+        "status": "pass",
+        "evidence": "Verified important skills, variants, and distinct-learning-value exercises are covered.",
+        "checks": {
+            "important_skills": {
+                "status": "pass",
+                "evidence": "Confirmed priority question types map to study tasks or explicit evidence gaps.",
+            },
+            "missed_variants": {
+                "status": "pass",
+                "evidence": "Checked excluded and merged evidence shows no omitted meaningful variant.",
+            },
+            "td_tp_transformations": {
+                "status": "pass",
+                "evidence": "Confirmed TD/TP bridging exercises reflect observed exam transformations.",
+            },
+            "distinct_learning_value": {
+                "status": "pass",
+                "evidence": "Verified selected exercises contribute distinct learning value in the plan.",
+            },
+            "repetitive_drills_excluded": {
+                "status": "pass",
+                "evidence": "Confirmed unexcused repetitive drills are excluded with covering study task links.",
+            },
+        },
+    },
+    "progression": {
+        "status": "pass",
+        "evidence": "Verified learning order across Essential (80/20) and Road to Excellence.",
+        "checks": {
+            "essential_to_excellence_order": {
+                "status": "pass",
+                "evidence": "Core recurring question types appear in Essential (80/20) before Road to Excellence.",
+            },
+            "prerequisites_before_dependents": {
+                "status": "pass",
+                "evidence": "Every prerequisite study task appears before the work that depends on it.",
+            },
+            "cleanest_learning_order": {
+                "status": "pass",
+                "evidence": "Topics progress in dependency order without unnecessary backtracking.",
+            },
+        },
+    },
+}
+
 
 def review_for_publication(root, plan):
     base = root / ".exam-prep"
@@ -39,7 +138,7 @@ def review_for_publication(root, plan):
                     r_entry["without_it"] = plan_justs[tid].get("without_it", "")
             sel_path.write_text(json.dumps(sel_doc), encoding="utf-8")
     review_flow.record_adjudication(
-        root, draft=plan, review_output={"findings": [], "reading_minimality_audit": READING_AUDIT, "checked_evidence": [
+        root, draft=plan, review_output={"findings": [], "audits": FIVE_AUDITS, "reading_minimality_audit": READING_AUDIT, "checked_evidence": [
             {"target": "Inheritance", "ref": "Course 03", "check": "Reading precedes practice"}
         ]}, decisions=[], revision=revision, budget_free=True, write=True,
     )
