@@ -734,5 +734,293 @@ class SliceLevelRetryAndReconciliationTests(unittest.TestCase):
             self.assertEqual(lineage["topics"][0]["title"], "Vectors")
 
 
+class ReviewEdgeCaseRegressionTests(unittest.TestCase):
+    def test_prepared_correction_and_unsplit_mixed_resplit_preserve_absolute_ranges_and_assets(self) -> None:
+        sha = "e" * 64
+        # 22-page searchable correction split by doc_prep into [1, 10] and [11, 22].
+        # With +0.5/page correction bonus, [11, 22] = 18 units -> must sub-split into [11, 16] and [17, 22] (NOT [1, 6]/[7, 12]).
+        corr_pages = [
+            {
+                "page": p,
+                "classification": "searchable",
+                "needs_vision": False,
+                "reading_mode": "text",
+                "text_file": f".exam-prep/prep/{sha}/pages/page-{p:04d}.txt",
+                "render_id": None,
+                "render_locator": None,
+                "visual_reader": None,
+            }
+            for p in range(1, 23)
+        ]
+        # 14-page unsplit mixed course PDF (pp 1-10 searchable, pp 11-14 scanned).
+        # Must sub-split cleanly in page order with searchable sub-slice -> course_reader, scanned -> difficult_scan.
+        sha_mix = "f" * 64
+        mix_pages = [
+            {
+                "page": p,
+                "classification": "searchable" if p <= 10 else "scanned",
+                "needs_vision": p > 10,
+                "reading_mode": "text" if p <= 10 else "visual",
+                "text_file": f".exam-prep/prep/{sha_mix}/pages/page-{p:04d}.txt",
+                "render_id": f"rm-{p}" if p > 10 else None,
+                "render_locator": f".exam-prep/renders/rm-{p}/page-{p:04d}-150dpi.png" if p > 10 else None,
+                "visual_reader": "difficult_scan" if p > 10 else None,
+            }
+            for p in range(1, 15)
+        ]
+        manifest = {
+            "files": {
+                "exams/corr.pdf": {
+                    "locator": "exams/corr.pdf",
+                    "source_id": "EX1",
+                    "role": "correction",
+                    "sha256": sha,
+                    "status": "prepared",
+                    "pages": corr_pages,
+                    "slices": [
+                        {"slice_id": "slice-001", "slice_index": 1, "slice_total": 2, "start_page": 1, "end_page": 10, "classification": "searchable", "needs_vision": False, "reading_mode": "text"},
+                        {"slice_id": "slice-002", "slice_index": 2, "slice_total": 2, "start_page": 11, "end_page": 22, "classification": "searchable", "needs_vision": False, "reading_mode": "text"},
+                    ],
+                },
+                "course/mix.pdf": {
+                    "locator": "course/mix.pdf",
+                    "source_id": "C1",
+                    "role": "course",
+                    "sha256": sha_mix,
+                    "status": "prepared",
+                    "pages": mix_pages,
+                    "slices": [
+                        {"slice_id": "slice-001", "slice_index": 1, "slice_total": 1, "start_page": 1, "end_page": 14, "classification": "mixed", "needs_vision": True, "reading_mode": "text_and_image"},
+                    ],
+                },
+            }
+        }
+        plan = qm.build_queue_plan_from_prep(manifest)
+        corr_items = sorted([it for it in plan["items"] if it["locator"] == "exams/corr.pdf"], key=lambda x: x["page_range"][0])
+        covered_corr = [p for it in corr_items for p in range(it["page_range"][0], it["page_range"][1] + 1)]
+        self.assertEqual(covered_corr, list(range(1, 23)))
+        self.assertTrue(all(it["parent_item_id"] == "EX1" for it in corr_items))
+        for it in corr_items:
+            lo, hi = it["page_range"]
+            self.assertEqual(len(it["page_text_files"]), hi - lo + 1)
+            self.assertTrue(all(f"page-{p:04d}.txt" in it["page_text_files"][p - lo] for p in range(lo, hi + 1)))
+        self.assertTrue(all(b["units"] <= qm.MAX_BATCH_UNITS for b in plan["batches"]))
+
+        mix_items = sorted([it for it in plan["items"] if it["locator"] == "course/mix.pdf"], key=lambda x: x["page_range"][0])
+        covered_mix = [p for it in mix_items for p in range(it["page_range"][0], it["page_range"][1] + 1)]
+        self.assertEqual(covered_mix, list(range(1, 15)))
+        self.assertEqual(mix_items[0]["worker_role"], "course_reader")
+        self.assertEqual(mix_items[0]["rendered_pages"], [])
+        self.assertEqual(mix_items[-1]["worker_role"], "difficult_scan")
+        for rp in mix_items[-1]["rendered_pages"]:
+            self.assertTrue(mix_items[-1]["page_range"][0] <= rp["page"] <= mix_items[-1]["page_range"][1])
+
+        # Direct plan_batches re-splitting an item with non-1 starting page_range also offsets and filters assets.
+        direct = qm.plan_batches([{
+            "id": "S1#slice-002",
+            "parent_item_id": "S1",
+            "locator": "course/direct.pdf",
+            "role": "course",
+            "page_range": [11, 24],
+            "pages": 14,
+            "content_class": "text",
+            "page_text_files": [f".exam-prep/prep/{sha}/pages/page-{p:04d}.txt" for p in range(11, 25)],
+            "rendered_pages": [{"page": 12, "locator": "r12.png"}, {"page": 22, "locator": "r22.png"}],
+            "missing_renders": [13, 23],
+        }])
+        d_items = sorted([it for b in direct for it in b["items"]], key=lambda x: x["page_range"][0])
+        self.assertEqual([it["page_range"] for it in d_items], [[11, 17], [18, 24]])
+        self.assertTrue(all(it["parent_item_id"] == "S1" for it in d_items))
+        self.assertEqual([rp["page"] for rp in d_items[0]["rendered_pages"]], [12])
+        self.assertEqual([rp["page"] for rp in d_items[1]["rendered_pages"]], [22])
+        self.assertEqual(d_items[0]["missing_renders"], [13])
+        self.assertEqual(d_items[1]["missing_renders"], [23])
+        self.assertEqual(len(d_items[0]["page_text_files"]), 7)
+        self.assertTrue(d_items[1]["page_text_files"][0].endswith("page-0018.txt"))
+
+    def test_duplicate_of_filtered_exam_keeps_course_copy_and_dedups_unsliced_items(self) -> None:
+        shared_sha = "1" * 64
+        manifest = {
+            "files": {
+                "archive/exam_copy.pdf": {
+                    "locator": "archive/exam_copy.pdf",
+                    "source_id": "E1",
+                    "role": "exam",
+                    "sha256": shared_sha,
+                    "status": "prepared",
+                    "duplicate_of": None,
+                    "slices": [{"slice_id": "slice-001", "start_page": 1, "end_page": 2, "classification": "searchable", "needs_vision": False}],
+                },
+                "course/original.pdf": {
+                    "locator": "course/original.pdf",
+                    "source_id": "C1",
+                    "role": "course",
+                    "sha256": shared_sha,
+                    "status": "prepared",
+                    "duplicate_of": "archive/exam_copy.pdf",
+                    "slices": [{"slice_id": "slice-001", "start_page": 1, "end_page": 2, "classification": "searchable", "needs_vision": False}],
+                },
+                "mirror/second_copy.pdf": {
+                    "locator": "mirror/second_copy.pdf",
+                    "source_id": "C2",
+                    "role": "course",
+                    "sha256": shared_sha,
+                    "status": "prepared",
+                    "duplicate_of": "archive/exam_copy.pdf",
+                    "slices": [{"slice_id": "slice-001", "start_page": 1, "end_page": 2, "classification": "searchable", "needs_vision": False}],
+                },
+            }
+        }
+        plan = qm.build_queue_plan_from_prep(manifest, has_exams=False)
+        self.assertEqual([it["locator"] for it in plan["items"]], ["course/original.pdf"])
+        self.assertEqual(len(plan["skipped_duplicates"]), 1)
+        self.assertEqual(plan["skipped_duplicates"][0]["locator"], "mirror/second_copy.pdf")
+        self.assertEqual(plan["skipped_duplicates"][0]["duplicate_of"], "course/original.pdf")
+
+        # Unsliced duplicates (page_range=None) for the same owner & sha256 are also deduplicated.
+        unsliced = qm.plan_batches([
+            {"id": "u1", "locator": "course/u.pdf", "role": "course", "sha256": shared_sha, "pages": 2, "content_class": "text"},
+            {"id": "u2", "locator": "course/u.pdf", "role": "course", "sha256": shared_sha, "pages": 2, "content_class": "text"},
+        ])
+        self.assertEqual([it["id"] for b in unsliced for it in b["items"]], ["u1"])
+
+    def test_lineage_unknown_missing_chunk_cross_pool_dedup_and_exam_gap_isolation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            subject_state.StateManifest(root).init(subject_name="Physics", phase="reading")
+
+            # Unknown lineage returns ok=False / complete=False.
+            q = qm.DispatchQueue(
+                root,
+                batches=qm.plan_batches([
+                    {"id": "S1", "locator": "course/a.pdf", "role": "course", "page_range": [1, 2], "pages": 2, "content_class": "text", "group_id": "g1"},
+                    {"id": "S2", "locator": "course/a.pdf", "role": "course", "page_range": [3, 4], "pages": 2, "content_class": "text", "group_id": "g1"},
+                ]),
+                host_capacity=2,
+            )
+            self.assertFalse(q.reconcile_lineage_slices("UNKNOWN")["ok"])
+            self.assertFalse(checkpoints.reconcile_lineage_slices(root, "UNKNOWN")["complete"])
+
+            # enqueue_replacement propagates lineage_id from replaces_batch_id.
+            q.enqueue_replacement(
+                {"batch_id": "B001-r9", "role": "course_reader", "items": [], "files": ["course/a.pdf"], "file_count": 1, "units": 2.0},
+                replaces_batch_id="B001",
+            )
+            self.assertEqual(q.batches["B001-r9"]["lineage_id"], "B001")
+
+            # _is_exam_dispatch inspects batch items even when has_exams is False.
+            q_bad = qm.DispatchQueue(
+                root / "bad",
+                batches=[{
+                    "batch_id": "BX",
+                    "role": "difficult_scan",
+                    "items": [{"id": "e1", "role": "exam", "locator": "exams/e1.pdf", "units": 2.0}],
+                    "files": ["exams/e1.pdf"],
+                    "file_count": 1,
+                    "units": 2.0,
+                }],
+                has_exams=False,
+                host_capacity=1,
+            )
+            bx_claim = q_bad.claim_next_eligible(now=0.0)
+            assert bx_claim is not None
+            self.assertEqual(q_bad.report()["exam_worker_dispatches"], 1)
+
+            # validate_fn dict cannot turn a failed terminal event into completed/partial,
+            # and an abandoned partial attempt marks batch exhausted cleanly.
+            q2 = qm.DispatchQueue(
+                root / "q2",
+                batches=qm.plan_batches([
+                    {"id": "S1", "locator": "course/b.pdf", "role": "course", "page_range": [1, 2], "pages": 2, "content_class": "text", "group_id": "g1"},
+                    {"id": "S2", "locator": "course/b.pdf", "role": "course", "page_range": [3, 4], "pages": 2, "content_class": "text", "group_id": "g1"},
+                ]),
+                host_capacity=2,
+            )
+            c_fail = q2.claim_next_eligible(now=0.0)
+            assert c_fail is not None
+            rec_fail = q2.on_terminal_event(
+                c_fail["attempt_id"],
+                outcome="failed",
+                now=5.0,
+                validate_fn=lambda _ev: {"ok": True, "accepted_slices": ["S1", "S2"]},
+            )
+            self.assertEqual(rec_fail["outcome"], "failed")
+            self.assertEqual(q2.batches["B001"]["status"], "retryable")
+
+            c_ab = q2.claim_next_eligible(now=10.0)
+            assert c_ab is not None
+            q2.attempts[c_ab["attempt_id"]]["user_abandoned"] = True
+            rec_ab = q2.on_terminal_event(
+                c_ab["attempt_id"],
+                outcome="completed",
+                now=15.0,
+                validate_fn=lambda _ev: {"ok": False, "accepted_slices": ["S1"], "rejected_slices": {"S2": "bad"}},
+            )
+            self.assertTrue(rec_ab["partial"])
+            self.assertEqual(q2.batches["B001"]["status"], "exhausted")
+
+            # checkpoints.reconcile_lineage_slices: cross-pool questions/records dedup, gap upgrade, missing chunk error.
+            checkpoints.register_attempt(
+                root, attempt_id="lin-a1", batch_id="L1", lineage_id="L1", role="difficult_scan",
+                assigned_spans=[{"source": "exams/ex1.pdf", "pages": [1, 2]}],
+                expected_source_versions={"exams/ex1.pdf": "sha256:e1"}, now=0.0,
+            )
+            checkpoints.write_worker_chunk(
+                root, "lin-a1",
+                {
+                    "schema_version": "1.2.0",
+                    "chunk_id": "ch1",
+                    "attempt_id": "lin-a1",
+                    "batch_id": "L1",
+                    "version": 1,
+                    "source_versions": {"exams/ex1.pdf": "sha256:e1"},
+                    "spans": [
+                        {"source": "exams/ex1.pdf", "pages": [1, 1], "disposition": "extracted"},
+                        {"source": "exams/ex1.pdf", "pages": [2, 2], "disposition": "gap", "reason": "blurry"},
+                    ],
+                    "questions": [{"id": "Q1", "prompt": "Solve x"}],
+                    "coverage": {"span_count": 2, "question_count": 1},
+                },
+                owner_role="worker",
+            )
+            checkpoints.close_attempt_success(root, "lin-a1", now=5.0)
+            # Retry upgrades page 2 from gap -> extracted and repeats Q1 under "records".
+            checkpoints.register_attempt(
+                root, attempt_id="lin-a2", batch_id="L1-r1", lineage_id="L1", role="difficult_scan",
+                assigned_spans=[{"source": "exams/ex1.pdf", "pages": [2, 2]}],
+                expected_source_versions={"exams/ex1.pdf": "sha256:e1"}, now=10.0,
+            )
+            checkpoints.write_worker_chunk(
+                root, "lin-a2",
+                {
+                    "schema_version": "1.2.0",
+                    "chunk_id": "ch2",
+                    "attempt_id": "lin-a2",
+                    "batch_id": "L1-r1",
+                    "version": 1,
+                    "source_versions": {"exams/ex1.pdf": "sha256:e1"},
+                    "spans": [{"source": "exams/ex1.pdf", "pages": [2, 2], "disposition": "extracted"}],
+                    "records": [{"id": "Q1", "prompt": "Solve x duplicate"}],
+                    "coverage": {"span_count": 1, "question_count": 1},
+                },
+                owner_role="worker",
+            )
+            checkpoints.close_attempt_success(root, "lin-a2", now=15.0)
+            lin = checkpoints.reconcile_lineage_slices(root, "L1")
+            self.assertTrue(lin["complete"])
+            self.assertEqual(lin["span_dispositions"]["exams/ex1.pdf#p2"]["disposition"], "extracted")
+            self.assertEqual(len(lin["questions"]) + len(lin["records"]), 1)
+
+            # Exam-only difficult_scan attempt's gaps MUST NOT leak into material reconciliation!
+            reconciled = curriculum.reconcile_material_findings(root, write=False)
+            self.assertFalse(any(g.get("attempt_id") == "lin-a1" for g in reconciled["gaps"]))
+
+            # Missing accepted chunk file surfaces an error and complete=False.
+            (checkpoints.chunk_dir(root, "lin-a2") / "ch2.json").unlink()
+            lin_missing = checkpoints.reconcile_lineage_slices(root, "L1")
+            self.assertFalse(lin_missing["complete"])
+            self.assertTrue(lin_missing["errors"])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -723,6 +723,14 @@ _EXTRACTION_ID_KEYS: dict[str, tuple[str, ...]] = {
     "exercises": ("exercise_id", "td_id"),
     "tps": ("tp_id",),
 }
+_EXTRACTION_DEDUP_POOLS: dict[str, str] = {
+    "questions": "questions",
+    "records": "questions",
+    "topics": "topics",
+    "exercises": "exercises",
+    "tps": "tps",
+}
+_EXTRACTED_DISPOSITIONS: frozenset[str] = frozenset({"extracted", "covered"})
 
 
 def reconcile_lineage_slices(root: str | Path, lineage_id: str) -> dict[str, Any]:
@@ -733,14 +741,27 @@ def reconcile_lineage_slices(root: str | Path, lineage_id: str) -> dict[str, Any
         for att in (data.get("attempts") or {}).values()
         if isinstance(att, dict) and str(att.get("lineage_id") or "") == str(lineage_id)
     ]
+    if not attempts:
+        return {
+            "lineage_id": lineage_id,
+            "attempt_ids": [],
+            "covered_units": [],
+            "deduplicated_units": [],
+            "span_dispositions": {},
+            "missing_spans": [],
+            "errors": [f"Unknown lineage_id: {lineage_id!r}"],
+            "complete": False,
+            **{k: [] for k in _EXTRACTION_ID_KEYS},
+        }
     attempts.sort(key=lambda a: (float(a.get("created_at")) if a.get("created_at") is not None else 0.0, str(a.get("attempt_id") or "")))
 
-    root_assigned: list[dict[str, Any]] = copy.deepcopy(attempts[0].get("assigned_spans") or []) if attempts else []
+    root_assigned: list[dict[str, Any]] = copy.deepcopy(attempts[0].get("assigned_spans") or [])
     span_dispositions: dict[str, dict[str, Any]] = {}
     deduplicated_units: set[str] = set()
     extracted: dict[str, list[dict[str, Any]]] = {k: [] for k in _EXTRACTION_ID_KEYS}
-    seen_item_ids: dict[str, set[str]] = {k: set() for k in _EXTRACTION_ID_KEYS}
+    seen_item_ids: dict[str, set[str]] = {pool: set() for pool in set(_EXTRACTION_DEDUP_POOLS.values())}
     attempt_ids: list[str] = []
+    errors: list[str] = []
 
     for att in attempts:
         aid = str(att.get("attempt_id") or "")
@@ -756,9 +777,15 @@ def reconcile_lineage_slices(root: str | Path, lineage_id: str) -> dict[str, Any
         for cid, meta in ordered_chunks:
             fpath = cdir / str(meta.get("file") or f"{cid}.json")
             if not fpath.is_file():
+                errors.append(f"Missing accepted chunk file for {aid}/{cid}: {fpath.name}")
                 continue
-            payload = json.loads(fpath.read_text(encoding="utf-8"))
+            try:
+                payload = json.loads(fpath.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+                errors.append(f"Unreadable accepted chunk file for {aid}/{cid}: {exc}")
+                continue
             if not isinstance(payload, dict):
+                errors.append(f"Invalid accepted chunk payload for {aid}/{cid}: expected object")
                 continue
             for sp in payload.get("spans") or []:
                 if not isinstance(sp, dict):
@@ -766,8 +793,21 @@ def reconcile_lineage_slices(root: str | Path, lineage_id: str) -> dict[str, Any
                 disp = str(sp.get("disposition") or "").strip().casefold()
                 reason = str(sp.get("reason") or "")
                 for ukey in _unit_keys_for_span(sp):
-                    if ukey in span_dispositions:
+                    existing = span_dispositions.get(ukey)
+                    if existing is not None:
                         deduplicated_units.add(ukey)
+                        if (
+                            existing["disposition"] not in _EXTRACTED_DISPOSITIONS
+                            and disp in _EXTRACTED_DISPOSITIONS
+                        ):
+                            span_dispositions[ukey] = {
+                                "disposition": disp,
+                                "reason": reason,
+                                "attempt_id": aid,
+                                "chunk_id": str(cid),
+                                "source": sp.get("source") or sp.get("source_id") or sp.get("locator"),
+                                "pages": copy.deepcopy(sp.get("pages")),
+                            }
                         continue
                     span_dispositions[ukey] = {
                         "disposition": disp,
@@ -778,6 +818,7 @@ def reconcile_lineage_slices(root: str | Path, lineage_id: str) -> dict[str, Any
                         "pages": copy.deepcopy(sp.get("pages")),
                     }
             for field, id_keys in _EXTRACTION_ID_KEYS.items():
+                pool = _EXTRACTION_DEDUP_POOLS[field]
                 for item in payload.get(field) or []:
                     if not isinstance(item, dict):
                         continue
@@ -788,12 +829,13 @@ def reconcile_lineage_slices(root: str | Path, lineage_id: str) -> dict[str, Any
                             item_id = raw.strip()
                             break
                     if item_id is not None:
-                        if item_id in seen_item_ids[field]:
+                        if item_id in seen_item_ids[pool]:
                             continue
-                        seen_item_ids[field].add(item_id)
+                        seen_item_ids[pool].add(item_id)
                     extracted[field].append(copy.deepcopy(item))
 
     missing_spans = _compute_uncovered_spans(root_assigned, span_dispositions)
+    complete = bool(root_assigned) and len(missing_spans) == 0 and len(errors) == 0
     return {
         "lineage_id": lineage_id,
         "attempt_ids": attempt_ids,
@@ -801,7 +843,8 @@ def reconcile_lineage_slices(root: str | Path, lineage_id: str) -> dict[str, Any
         "deduplicated_units": sorted(deduplicated_units),
         "span_dispositions": span_dispositions,
         "missing_spans": missing_spans,
-        "complete": len(missing_spans) == 0,
+        "errors": errors,
+        "complete": complete,
         **extracted,
     }
 

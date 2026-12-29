@@ -11,9 +11,10 @@ from pathlib import Path
 from typing import Any
 
 try:
-    from scripts import checkpoints, subject_state
+    from scripts import checkpoints, queue_manager, subject_state
 except ImportError:
     import checkpoints
+    import queue_manager
     import subject_state
 
 EVIDENCE_REGIMES: tuple[str, ...] = (
@@ -35,8 +36,8 @@ CURRICULUM_PRIORITIES_FILENAME = "curriculum-priorities.json"
 UNAVAILABLE = "unavailable"
 MAX_GLOBAL_WORKERS = 5
 DEFAULT_MAX_RETRIES = 2
-NO_EXAM_FORBIDDEN_ROLES: frozenset[str] = frozenset({"exam_reader"})
-_EXAM_SOURCE_ROLES: frozenset[str] = frozenset({"exam", "correction"})
+NO_EXAM_FORBIDDEN_ROLES: frozenset[str] = queue_manager.EXAM_ONLY_WORKER_ROLES
+_EXAM_SOURCE_ROLES: frozenset[str] = queue_manager.EXAM_SOURCE_ROLES
 RETIRED_WORKER_ROLES: frozenset[str] = frozenset({"solution_specialist"})
 TP_REQUIRED_FIELDS: tuple[str, ...] = (
     "equipment",
@@ -2201,29 +2202,36 @@ def _load_accepted_material_chunks(
         accepted_map = att.get("accepted_chunks") or {}
         if role == "exam_reader":
             continue
+        if role == "difficult_scan" and _record_targets_exam_source(att):
+            continue
+        loaded_material_chunks: list[dict[str, Any]] = []
+        loaded_exam_only_chunk = False
+        if accepted_map:
+            cdir = checkpoints.chunk_dir(root, aid)
+            for cid in sorted(accepted_map.keys()):
+                meta = accepted_map[cid]
+                fname = str(meta.get("file") or f"{cid}.json")
+                fpath = cdir / fname
+                if not fpath.is_file():
+                    continue
+                payload = json.loads(fpath.read_text(encoding="utf-8"))
+                if not isinstance(payload, dict):
+                    continue
+                has_material = role in {"course_reader", "td_tp_reader"} or any(
+                    payload.get(k) for k in ("topics", "exercises", "tps", "learning_outcomes", "terminology")
+                )
+                if has_material:
+                    loaded_material_chunks.append(payload)
+                elif role == "difficult_scan":
+                    loaded_exam_only_chunk = True
+        if role == "difficult_scan" and loaded_exam_only_chunk and not loaded_material_chunks:
+            continue
         for g in att.get("gaps") or ():
             entry = copy.deepcopy(g) if isinstance(g, dict) else {"reason": str(g)}
             entry.setdefault("attempt_id", aid)
             ledger_gaps.append(entry)
-        if not accepted_map:
-            continue
-        cdir = checkpoints.chunk_dir(root, aid)
-        loaded_any = False
-        for cid in sorted(accepted_map.keys()):
-            meta = accepted_map[cid]
-            fname = str(meta.get("file") or f"{cid}.json")
-            fpath = cdir / fname
-            if not fpath.is_file():
-                continue
-            payload = json.loads(fpath.read_text(encoding="utf-8"))
-            if not isinstance(payload, dict):
-                continue
-            if role in {"course_reader", "td_tp_reader"} or any(
-                payload.get(k) for k in ("topics", "exercises", "tps", "learning_outcomes", "terminology")
-            ):
-                chunks.append(payload)
-                loaded_any = True
-        if loaded_any:
+        if loaded_material_chunks:
+            chunks.extend(loaded_material_chunks)
             attempt_ids.append(aid)
     return (chunks, attempt_ids, ledger_gaps)
 
