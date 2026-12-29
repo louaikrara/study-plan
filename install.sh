@@ -379,7 +379,7 @@ if [ "$ACTION" = "uninstall" ]; then
     die "Target '$TARGET_DIR' is not a regular directory; refusing to remove."
   fi
   if ! is_study_plan_install "$TARGET_DIR"; then
-    die "Refusing to uninstall '$TARGET_DIR': it does not appear to be a study-plan installation."
+    die "Refusing to uninstall '$TARGET_DIR': it does not appear to be a study-plan installation. Check --target or remove the directory manually if intended."
   fi
   backup_existing "$TARGET_DIR" "uninstall"
   rm -rf "$TARGET_DIR"
@@ -446,16 +446,41 @@ extract_zip() {
   local dest_dir="$2"
   mkdir -p "$dest_dir"
   if command -v unzip >/dev/null 2>&1; then
-    run_preserving_progress unzip -q "$zip_file" -d "$dest_dir"
+    run_preserving_progress unzip -q "$zip_file" -d "$dest_dir" \
+      || die "Failed to extract '$zip_file' with unzip. Re-download the archive or extract it manually and re-run with --source <extracted-dir>."
   elif PY="$(find_python)"; then
-    run_preserving_progress "$PY" - "$zip_file" "$dest_dir" <<'PYEOF'
+    if ! run_preserving_progress "$PY" - "$zip_file" "$dest_dir" <<'PYEOF'
 import sys, zipfile
 with zipfile.ZipFile(sys.argv[1], "r") as zf:
     zf.extractall(sys.argv[2])
 PYEOF
+    then
+      die "Failed to extract '$zip_file' with Python. Re-download the archive or extract it manually and re-run with --source <extracted-dir>."
+    fi
   else
-    die "Cannot extract '$zip_file': neither 'unzip' nor 'python3' is installed."
+    die "Cannot extract '$zip_file': neither 'unzip' nor 'python3' (or 'python') is installed. Install unzip or Python 3, or extract the archive manually and re-run with --source <extracted-dir>."
   fi
+}
+
+LAST_CURL_ERR=""
+
+curl_fetch() {
+  local url="$1"
+  local dest="$2"
+  local err_file="$TMP_DIR/curl.err"
+  local rc=0
+  LAST_CURL_ERR=""
+  rm -f "$err_file"
+  curl -fsSL --retry 2 --connect-timeout 15 "$url" -o "$dest" 2>"$err_file" || rc=$?
+  if [ "$rc" -eq 0 ]; then
+    rm -f "$err_file"
+    return 0
+  fi
+  if [ -s "$err_file" ]; then
+    LAST_CURL_ERR="$(awk 'NF { print; exit }' "$err_file")"
+  fi
+  rm -f "$err_file"
+  return "$rc"
 }
 
 locate_skill_root() {
@@ -500,7 +525,8 @@ if [ -n "$SOURCE_PATH" ]; then
       *.tar.gz|*.tgz)
         progress_update 60 "Extracting & staging..."
         mkdir -p "$TMP_DIR/extracted"
-        run_preserving_progress tar -xzf "$SOURCE_PATH" -C "$TMP_DIR/extracted"
+        run_preserving_progress tar -xzf "$SOURCE_PATH" -C "$TMP_DIR/extracted" \
+          || die "Failed to extract '$SOURCE_PATH'. Check that the archive is intact, or extract it manually and re-run with --source <extracted-dir>."
         ;;
       *)
         die "Unsupported archive format: '$SOURCE_PATH' (expected directory, .zip, or .tar.gz)"
@@ -515,7 +541,7 @@ if [ -n "$SOURCE_PATH" ]; then
   fi
 else
   if ! command -v curl >/dev/null 2>&1; then
-    die "'curl' is required for remote installation. Install curl or download the release ZIP manually and run with --source."
+    die "'curl' is required for remote installation, but was not found on PATH. Install curl, or download the release ZIP manually and re-run with --source <path-to-zip>."
   fi
   DOWNLOADED=0
   if [[ "$REF" == v* ]]; then
@@ -523,13 +549,13 @@ else
     ZIP_URL="https://github.com/${REPO_OWNER}/${REPO_NAME}/releases/download/${REF}/${ZIP_NAME}"
     SUMS_URL="https://github.com/${REPO_OWNER}/${REPO_NAME}/releases/download/${REF}/SHA256SUMS.txt"
     progress_update 20 "Downloading release archive..."
-    if run_preserving_progress curl -fsSL --retry 2 --connect-timeout 15 "$ZIP_URL" -o "$TMP_DIR/$ZIP_NAME"; then
+    if curl_fetch "$ZIP_URL" "$TMP_DIR/$ZIP_NAME"; then
       if [ "$SKIP_CHECKSUM" -eq 0 ]; then
         progress_update 40 "Verifying SHA-256..."
-        if run_preserving_progress curl -fsSL --retry 2 --connect-timeout 15 "$SUMS_URL" -o "$TMP_DIR/SHA256SUMS.txt"; then
+        if curl_fetch "$SUMS_URL" "$TMP_DIR/SHA256SUMS.txt"; then
           EXPECTED="$(awk -v f="$ZIP_NAME" '$2 == f || $2 == ("*" f) {print $1; exit}' "$TMP_DIR/SHA256SUMS.txt")"
           if [ -z "$EXPECTED" ]; then
-            die "Could not find checksum entry for $ZIP_NAME in SHA256SUMS.txt"
+            die "Checksum entry for $ZIP_NAME is missing from SHA256SUMS.txt. Verify --ref '$REF' or retry later, or pass --skip-checksum only if you accept unverified downloads."
           fi
           SHA_ERR_FILE="$TMP_DIR/sha.err"
           SHA_RC=0
@@ -540,21 +566,24 @@ else
           fi
           rm -f "$SHA_ERR_FILE"
           if [ "$SHA_RC" -ne 0 ]; then
-            die "No SHA-256 tool available; install sha256sum/shasum/python3 or pass --skip-checksum."
+            die "No SHA-256 verification tool available (tried sha256sum, shasum, python3). Install one of them, or pass --skip-checksum only if you accept unverified downloads."
           fi
           if [ "$ACTUAL" != "$EXPECTED" ]; then
-            die "SHA-256 mismatch for $ZIP_NAME (expected $EXPECTED, got $ACTUAL)"
+            die "SHA-256 checksum mismatch for $ZIP_NAME (expected $EXPECTED, got $ACTUAL). The download may be corrupted or tampered with; retry or download a verified release manually."
           fi
         else
-          warn "Could not download SHA256SUMS.txt; pass --skip-checksum only if you accept unverified downloads."
-          die "Checksum verification failed because SHA256SUMS.txt could not be fetched."
+          SUMS_DETAIL=""
+          if [ -n "$LAST_CURL_ERR" ]; then
+            SUMS_DETAIL=": $LAST_CURL_ERR"
+          fi
+          die "Failed to download SHA256SUMS.txt from $SUMS_URL${SUMS_DETAIL}. Check your network connection and --ref '$REF', or pass --skip-checksum only if you accept unverified downloads."
         fi
       fi
       progress_update 60 "Extracting & staging..."
       extract_zip "$TMP_DIR/$ZIP_NAME" "$TMP_DIR/extracted"
       DOWNLOADED=1
     else
-      warn "Release ZIP not found at $ZIP_URL; falling back to source tag archive."
+      warn "Release ZIP unavailable at $ZIP_URL; falling back to source tag archive."
     fi
   fi
 
@@ -564,11 +593,17 @@ else
       TAR_URL="https://github.com/${REPO_OWNER}/${REPO_NAME}/archive/refs/heads/${REF}.tar.gz"
     fi
     progress_update 20 "Downloading source archive..."
-    run_preserving_progress curl -fsSL --retry 2 --connect-timeout 15 "$TAR_URL" -o "$TMP_DIR/source.tar.gz" \
-      || die "Failed to download study-plan archive from $TAR_URL"
+    if ! curl_fetch "$TAR_URL" "$TMP_DIR/source.tar.gz"; then
+      TAR_DETAIL=""
+      if [ -n "$LAST_CURL_ERR" ]; then
+        TAR_DETAIL=": $LAST_CURL_ERR"
+      fi
+      die "Failed to download archive from $TAR_URL${TAR_DETAIL}. Check your network connection and --ref '$REF', or download the release ZIP manually and re-run with --source <path-to-zip>."
+    fi
     progress_update 60 "Extracting & staging..."
     mkdir -p "$TMP_DIR/extracted"
-    run_preserving_progress tar -xzf "$TMP_DIR/source.tar.gz" -C "$TMP_DIR/extracted"
+    run_preserving_progress tar -xzf "$TMP_DIR/source.tar.gz" -C "$TMP_DIR/extracted" \
+      || die "Failed to extract downloaded archive from $TAR_URL. Retry the download or download the release ZIP manually and re-run with --source <path-to-zip>."
   fi
 
   PAYLOAD_SOURCE="$(locate_skill_root "$TMP_DIR/extracted" || true)"
@@ -605,7 +640,8 @@ EOF
 
 progress_update 80 "Checking Python 3.10+..."
 if PY="$(find_python)"; then
-  if "$PY" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)' 2>/dev/null; then
+  PY_VER=""
+  if PY_VER="$("$PY" -c 'import sys; print("%d.%d.%d" % sys.version_info[:3]); sys.exit(0 if sys.version_info >= (3, 10) else 1)' 2>/dev/null)"; then
     PY_HELPERS=()
     for rel in "${SKILL_FILES[@]}"; do
       if [[ "$rel" == *.py ]]; then
@@ -613,18 +649,35 @@ if PY="$(find_python)"; then
       fi
     done
     if [ "${#PY_HELPERS[@]}" -gt 0 ]; then
-      run_preserving_progress "$PY" - "${PY_HELPERS[@]}" <<'PYEOF'
-import pathlib, sys
-for path in sys.argv[1:]:
+      PY_CHECK_ERR=""
+      if ! PY_CHECK_ERR="$("$PY" - "$STAGE_DIR" "${PY_HELPERS[@]}" 2>&1 <<'PYEOF'
+import os, pathlib, sys
+stage_dir = sys.argv[1]
+for path in sys.argv[2:]:
+    rel = os.path.relpath(path, stage_dir).replace(os.sep, "/")
     src = pathlib.Path(path).read_bytes()
-    compile(src, path, "exec")
+    try:
+        compile(src, rel, "exec")
+    except SyntaxError as exc:
+        loc = f" (line {exc.lineno})" if exc.lineno else ""
+        msg = exc.msg or str(exc)
+        print(f"Syntax error in {rel}{loc}: {msg}", file=sys.stderr)
+        sys.exit(1)
+    except Exception as exc:
+        print(f"Failed to validate {rel}: {exc}", file=sys.stderr)
+        sys.exit(1)
 PYEOF
+      )"; then
+        die "Helper syntax check failed: ${PY_CHECK_ERR:-unknown error}. No existing installation was modified; retry with a valid release or check your source files."
+      fi
     fi
+  elif [[ "$PY_VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    warn "Found Python ${PY_VER}, but Python 3.10+ is required for local helper scripts."
   else
-    warn "Found $PY, but study-plan helper scripts require Python 3.10 or newer."
+    warn "Python 3.10+ not found. Install Python 3.10+ to run local helper scripts."
   fi
 else
-  warn "Python 3.10+ not found on PATH. Install Python 3.10+ to run the local helper scripts."
+  warn "Python 3.10+ not found. Install Python 3.10+ to run local helper scripts."
 fi
 
 progress_update 90 "Installing..."
