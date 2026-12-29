@@ -40,6 +40,29 @@ _DEFAULT_LABELS: dict[str, str] = {
     "sources": "Sources",
     "marking_guides": "Post-attempt marking guides",
 }
+MISSING_FOUNDATION_PREFIXES: tuple[str, ...] = (
+    "Missing foundation:",
+    "Base manquante :",
+    "أساس مفقود:",
+)
+
+
+def strip_missing_foundation_prefix(text: str) -> tuple[str | None, str]:
+    """Return (matched_prefix, remainder) if text begins with a localized missing-foundation prefix."""
+    cleaned = _BIDI_RE.sub("", text).strip()
+    if cleaned.startswith("- "):
+        cleaned = cleaned[2:].strip()
+    cleaned = re.sub(r"^\*\*([^*]+)\*\*", r"\1", cleaned).strip()
+    for prefix in MISSING_FOUNDATION_PREFIXES:
+        if cleaned.startswith(prefix):
+            return (prefix, cleaned[len(prefix):].strip())
+    return (None, cleaned)
+
+
+def is_missing_foundation_line(line: str) -> bool:
+    """Return True if line is a generated localized missing-foundation callout."""
+    prefix, _ = strip_missing_foundation_prefix(line)
+    return prefix is not None
 
 
 def _clean_text(text: str) -> str:
@@ -173,11 +196,16 @@ def parse_checklist_progress(
             if _RAW_MD_CHECKBOX_RE.match(_BIDI_RE.sub("", line)):
                 current = None
                 continue
+            if is_missing_foundation_line(line):
+                current = None
+                continue
             if current is None or not line.strip():
                 continue
             if line.startswith("  - "):
                 body = line[4:]
                 note = _BIDI_RE.sub("", body)
+                if is_missing_foundation_line(note):
+                    continue
                 if note.startswith(("Note — ", "Remarque — ", "ملاحظة — ")):
                     _add_note(current, note.partition(" — ")[2])
                 elif body.startswith(gen_prefixes):
@@ -219,6 +247,9 @@ def parse_checklist_progress(
             if line.startswith("  "):
                 body = line[2:]
                 note = _BIDI_RE.sub("", body)
+                if is_missing_foundation_line(note):
+                    in_note = False
+                    continue
                 if note.startswith(("Note — ", "Remarque — ", "ملاحظة — ")):
                     _add_note(current, note.partition(" — ")[2])
                     in_note = True

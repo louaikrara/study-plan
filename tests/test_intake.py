@@ -241,7 +241,7 @@ class TestIntakeForm(unittest.TestCase):
             for entry in form["model_catalog"]:
                 self.assertNotIn("code", entry)
 
-            # Retired questions and roles must never appear
+            # Retired questions and roles must never appear (nor any prior-knowledge question)
             retired = {
                 "strategy",
                 "model_setup",
@@ -261,6 +261,8 @@ class TestIntakeForm(unittest.TestCase):
                 "exam_difficulty",
                 "current_level",
                 "topic_mastery",
+                "mastered_topics",
+                "prior_knowledge",
                 "seen_exposure",
                 "materials_allowed",
             }
@@ -554,6 +556,63 @@ class TestIntakeParsing(unittest.TestCase):
         self.assertNotIn("strategy", resumed["reused_keys"])
         self.assertIn("exclusions", resumed["explicit_keys"])
         self.assertEqual(resumed["conflicts"], [])
+
+    def test_opportunistic_mastered_topics_parsed_separately_from_exclusions_and_merged(self) -> None:
+        caps = make_base_capabilities()
+        inv = make_course_only_inventory()
+        form = intake.build_intake_form({"module_name": "Trees"}, inv, caps)
+
+        # Zero mandatory or optional prior-knowledge questions exist in the form
+        self.assertFalse(any(
+            term in q["prompt"].lower()
+            for q in form["questions"]
+            for term in ("prior knowledge", "prior-knowledge", "already know", "mastered")
+        ))
+
+        reply = (
+            "accept suggestions, execution autonomous, language English, "
+            "exclusions: Serialization, "
+            "I already know basic tree terminology, "
+            "mastered topics: Recursion, Classes and Encapsulation"
+        )
+        parsed = intake.parse_intake_reply(form, reply, {"module_name": "Trees"}, caps)
+        self.assertEqual(parsed["conflicts"], [])
+        self.assertEqual(parsed["answers"]["exclusions"], "Serialization")
+        self.assertEqual(
+            parsed["answers"]["mastered_topics"],
+            ["basic tree terminology", "Recursion", "Classes and Encapsulation"],
+        )
+
+        validated = intake.validate_model_and_consent(
+            {**parsed["answers"], "roles": parsed["role_selections"]},
+            caps,
+            parsed["grants"],
+            consent=parsed["consent"],
+            has_courses=form["has_courses"],
+            has_td_tp=form["has_td_tp"],
+            has_exams=bool(parsed["has_exams"]),
+            needs_visual_escalation=form["needs_visual_escalation"],
+            role_fallbacks=parsed["fallbacks"],
+        )
+        self.assertTrue(validated["ok"], validated["blockers"])
+        self.assertEqual(validated["effective_settings"]["exclusions"], "Serialization")
+        self.assertEqual(
+            validated["effective_settings"]["mastered_topics"],
+            ["basic tree terminology", "Recursion", "Classes and Encapsulation"],
+        )
+
+        # Subsequent update merges newly declared mastered topics without losing prior ones
+        updated = intake.parse_intake_reply(
+            form,
+            "already mastered Linked Lists, Recursion",
+            {"module_name": "Trees", "execution": "autonomous", "output_language": "english", "mastered_topics": ["basic tree terminology", "Recursion"]},
+            caps,
+        )
+        self.assertEqual(updated["conflicts"], [])
+        self.assertEqual(
+            updated["answers"]["mastered_topics"],
+            ["basic tree terminology", "Recursion", "Linked Lists"],
+        )
 
 
 class TestNoExamAndClarifications(unittest.TestCase):

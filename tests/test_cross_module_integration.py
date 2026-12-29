@@ -268,6 +268,182 @@ class TestStudyPlanWorkflow(unittest.TestCase):
         self.assertEqual(damaged["status"], "validation_failed")
         self.assertEqual(mobile.read_text(encoding="utf-8"), "truncated")
 
+    def test_zero_prior_knowledge_mastered_topic_and_inline_missing_foundation_lifecycle(self):
+        from tests.publication_fixture import review_for_publication
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "Trees"
+            sources = {
+                "Courses/Course 01 - Trees.pdf": "course",
+                "TD/TD 01 - BST.pdf": "td",
+                "Exams/final_2025.pdf": "exam",
+            }
+            for loc in sources:
+                p = root / loc
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(b"%PDF-1.4\n%" + loc.encode() + b"\n%%EOF\n")
+
+            inv = inventory.scan_inventory(root, write=True)
+            caps = make_base_capabilities(concurrency_cap=2)
+            form = intake.build_intake_form({}, inv, caps, root=root, persist=True)
+            self.assertFalse(any(
+                term in q["prompt"].lower()
+                for q in form["questions"]
+                for term in ("prior knowledge", "prior-knowledge", "already know", "mastered")
+            ))
+
+            # Student answers intake without mentioning mastered topics first; zero prior knowledge assumed
+            parsed = intake.parse_intake_reply(
+                form,
+                "accept suggestions, execution autonomous, language English, instructor continuity: same teacher",
+                {},
+                caps,
+            )
+            validated = intake.validate_model_and_consent(
+                {**parsed["answers"], "roles": parsed["role_selections"]},
+                caps,
+                parsed["grants"],
+                consent=parsed["consent"],
+                has_courses=form["has_courses"],
+                has_td_tp=form["has_td_tp"],
+                has_exams=True,
+                needs_visual_escalation=form["needs_visual_escalation"],
+            )
+            self.assertTrue(validated["ok"], validated["blockers"])
+            profile = validated["effective_settings"]
+            state_dir = root / ".exam-prep"
+            subject_state.atomic_write_json(state_dir / "student-profile.json", profile)
+            intake.init_approval_gates(root, execution="autonomous", revision=1)
+
+            course_map = {
+                "schema_version": "1.2.0",
+                "topics": [
+                    {
+                        "topic_id": "tree_terms",
+                        "title": "Tree Terminology",
+                        "source_id": inv["files"]["Courses/Course 01 - Trees.pdf"]["source_id"],
+                        "locator": "Courses/Course 01 - Trees.pdf",
+                        "pages": [1, 2],
+                        "prerequisites": [],
+                        "bridging_exercises": [
+                            {
+                                "source_id": inv["files"]["TD/TD 01 - BST.pdf"]["source_id"],
+                                "locator": "TD/TD 01 - BST.pdf",
+                                "pages": [1, 1],
+                                "exercise": "Warm-up 1",
+                                "title": "Label node, root, and child",
+                            }
+                        ],
+                        "td_links": [],
+                    },
+                    {
+                        "topic_id": "bst_insert",
+                        "title": "BST Insertion",
+                        "source_id": inv["files"]["Courses/Course 01 - Trees.pdf"]["source_id"],
+                        "locator": "Courses/Course 01 - Trees.pdf",
+                        "pages": [3, 8],
+                        "prerequisites": ["tree_terms"],
+                        "missing_foundations": [
+                            {
+                                "foundation": "pointer basics",
+                                "detail": "Supplied materials skip pointer basics; review them before starting BST insertion.",
+                                "dependent_task_kind": "td_tp",
+                            }
+                        ],
+                        "td_links": [
+                            {
+                                "td_id": "td01-ex1",
+                                "source_id": inv["files"]["TD/TD 01 - BST.pdf"]["source_id"],
+                                "locator": "TD/TD 01 - BST.pdf",
+                                "pages": [2, 2],
+                                "exercise": "Exercise 1",
+                            }
+                        ],
+                    },
+                ],
+            }
+            subject_state.atomic_write_json(state_dir / "course-map.json", course_map)
+            reconciled = {
+                "assessments": [
+                    {
+                        "canonical_assessment_id": "ex-2025",
+                        "sitting_id": "ex-2025",
+                        "year": 2025,
+                        "assessment_type": "final",
+                        "instructor": "Prof A",
+                        "syllabus_period": "2024-2025",
+                        "readability": "readable",
+                        "statement_sources": ["Exams/final_2025.pdf"],
+                        "source_locator": "Exams/final_2025.pdf",
+                    }
+                ],
+                "question_bank": [
+                    {
+                        "canonical_id": "q-2025-bst",
+                        "canonical_assessment_id": "ex-2025",
+                        "sitting_id": "ex-2025",
+                        "year": 2025,
+                        "family_id": "bst_insertion",
+                        "pattern_label": "Trace BST insertion",
+                        "topic_ids": ["bst_insert"],
+                        "source_locator": "Exams/final_2025.pdf",
+                        "pages": [1, 1],
+                        "exercise": "Exercise 1",
+                        "final_scope": "in_scope",
+                    }
+                ],
+                "exclusions": [],
+                "unreadable_sources": [],
+            }
+            products = synthesis.synthesize_evidence(reconciled, course_map=course_map, profile=profile, root=root, write=True)
+            freq_before = json.loads(json.dumps(products["frequency_matrix"]))
+            plan1 = synthesis.build_study_plan(products, course_map=course_map, profile=profile, root=root, write=True)
+            review_for_publication(root)
+            pub1 = checklist.publish_module_outputs(root, module_name="Trees", study_plan=plan1, synthesis_products=products)
+            self.assertTrue(pub1["ok"])
+
+            plan_md = (root / "Trees plan.md").read_text(encoding="utf-8")
+            mob_txt = (root / "Trees plan mobile.txt").read_text(encoding="utf-8")
+            self.assertLess(plan_md.index("1. Tree Terminology"), plan_md.index("2. BST Insertion"))
+            self.assertIn("**Missing foundation:** Supplied materials skip pointer basics", plan_md)
+            self.assertIn("Missing foundation: Supplied materials skip pointer basics", mob_txt)
+            self.assertIn("pointer basics", plan_md.split("## Evidence gaps", 1)[1])
+
+            # Parser ignores generated missing-foundation callout when importing progress
+            t_read_id = next(t["id"] for t in plan1["tasks"] if t["topic_id"] == "tree_terms" and t["kind"] == "read")
+            t_bridge_id = next(t["id"] for t in plan1["tasks"] if t["topic_id"] == "tree_terms" and t["kind"] == "bridging")
+            (root / "Trees plan.md").write_text(
+                plan_md.replace(f"- [ ] {t_read_id} ", f"- [x] {t_read_id} ", 1),
+                encoding="utf-8",
+            )
+            imp = progress.apply_import(root)
+            self.assertEqual(imp["merged_checked"], [t_read_id])
+            self.assertEqual(imp["notes"], {})
+
+            # Student mentions already knowing Tree Terminology in a later update
+            upd_reply = intake.parse_intake_reply(form, "I already know Tree Terminology", profile, caps)
+            self.assertEqual(upd_reply["answers"]["mastered_topics"], ["Tree Terminology"])
+            profile2 = dict(profile, mastered_topics=upd_reply["answers"]["mastered_topics"])
+            subject_state.atomic_write_json(state_dir / "student-profile.json", profile2)
+
+            upd = updates.rescan_and_plan(root)
+            self.assertEqual(upd["classification"], "material")
+            self.assertEqual(upd["sources_to_extract"], [])
+
+            plan2 = synthesis.build_study_plan(
+                products, course_map=course_map, profile=profile2, previous_plan=plan1, root=root, write=True
+            )
+            self.assertEqual(products["frequency_matrix"], freq_before)
+            review_for_publication(root)
+            pub2 = checklist.publish_module_outputs(root, module_name="Trees", study_plan=plan2, synthesis_products=products)
+            plan_md2 = (root / "Trees plan.md").read_text(encoding="utf-8")
+            self.assertIn(t_read_id, pub2["preserved_checked"])
+            self.assertIn(f"- [x] {t_read_id} ", plan_md2)
+            self.assertNotIn(f" {t_bridge_id} ", plan_md2)
+            self.assertIn("2. BST Insertion", plan_md2)
+            self.assertIn("**Missing foundation:** Supplied materials skip pointer basics", plan_md2)
+            self.assertTrue(checklist.validate_module_parity(plan_md2, (root / "Trees plan mobile.txt").read_text(encoding="utf-8"))["ok"])
+
 
 class TestIntakeToDownstreamContracts(unittest.TestCase):
     def test_max_quality_self_scored_max_hints_and_answers_flow_end_to_end(self) -> None:

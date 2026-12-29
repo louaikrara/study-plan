@@ -930,6 +930,113 @@ class TestModulePublication(unittest.TestCase):
             self.assertIn("[ ] Essential — 80/20 complete", mob_path.read_text(encoding="utf-8"))
             self.assertTrue(checklist.verify_module_outputs(root, module_name="POO")["ok"])
 
+    def test_inline_missing_foundation_callouts_render_above_dependent_task_and_in_evidence_gaps(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            course_map, products, profile = _build_poo_fixture(root, with_exams=True)
+            # Explicit missing foundation targeting the td_tp task (between T01 read and T02 td_tp)
+            course_map["topics"][0]["missing_foundations"] = [
+                {
+                    "foundation": "basic tree terminology (node, root, left/right child)",
+                    "detail": "Supplied materials skip basic tree terminology (node, root, left/right child); review this foundation before starting the first insertion task.",
+                    "dependent_task_kind": "td_tp",
+                }
+            ]
+            # Auto-detected missing prerequisite absent from course_map
+            course_map["topics"][0]["prerequisites"] = ["missing_basics"]
+
+            plan_data = synthesis.build_study_plan(
+                products,
+                course_map=course_map,
+                exam_guidance=profile["exam_guidance"],
+                profile=profile,
+            )
+            mf_gaps = [g for g in plan_data["gaps"] if g["kind"] == "missing_foundation"]
+            self.assertGreaterEqual(len(mf_gaps), 2)
+
+            outputs, _ = checklist.render_module_outputs(
+                module_name="POO",
+                study_plan=plan_data,
+                synthesis_products=products,
+                exam_guidance=profile["exam_guidance"],
+                root=root,
+                output_language="english",
+            )
+            plan_md = outputs["POO plan.md"]
+            mobile_txt = outputs["POO plan mobile.txt"]
+            self.assertTrue(markdown_lint.lint_markdown(plan_md, doc_name="POO plan.md", root=root)["ok"])
+            self.assertTrue(checklist.validate_module_parity(plan_md, mobile_txt)["ok"])
+
+            expected_callout = (
+                "**Missing foundation:** Supplied materials skip basic tree terminology "
+                "(node, root, left/right child); review this foundation before starting the first insertion task."
+            )
+            # Immediately above the dependent td_tp task (not a blockquote)
+            md_lines = plan_md.splitlines()
+            td_task_id = next(t["id"] for t in plan_data["tasks"] if t["kind"] == "td_tp")
+            td_idx = next(i for i, ln in enumerate(md_lines) if ln.startswith(f"- [ ] {td_task_id} "))
+            non_empty_before_td = [ln for ln in md_lines[:td_idx] if ln.strip()]
+            self.assertEqual(non_empty_before_td[-1], expected_callout)
+            self.assertFalse(non_empty_before_td[-1].startswith(">"))
+
+            # Mobile plain-text callout sits immediately above the same dependent task
+            txt_lines = mobile_txt.splitlines()
+            mob_td_idx = next(i for i, ln in enumerate(txt_lines) if ln.startswith(f"[ ] {td_task_id} "))
+            mob_before_td = [ln for ln in txt_lines[:mob_td_idx] if ln.strip()]
+            self.assertEqual(
+                mob_before_td[-1],
+                "Missing foundation: Supplied materials skip basic tree terminology "
+                "(node, root, left/right child); review this foundation before starting the first insertion task.",
+            )
+
+            # Also listed under Evidence gaps
+            gaps_section = plan_md.split("## Evidence gaps", 1)[1]
+            self.assertIn("basic tree terminology", gaps_section)
+            self.assertIn("missing_basics", gaps_section)
+
+            # Dropping the callout on mobile breaks parity
+            dropped_mobile = mobile_txt.replace(mob_before_td[-1], "", 1)
+            self.assertFalse(checklist.validate_module_parity(plan_md, dropped_mobile)["ok"])
+
+            # French and Arabic localized generated prefixes (for auto-detected missing prerequisite)
+            for lang, md_prefix, txt_prefix, gaps_heading in (
+                ("french", "**Base manquante :** ", "Base manquante : ", "## Lacunes de preuves"),
+                ("arabic", "**أساس مفقود:** ", "أساس مفقود: ", "## فجوات في الأدلة"),
+            ):
+                with self.subTest(lang=lang):
+                    cm_auto = json.loads(json.dumps(course_map))
+                    cm_auto["topics"][0].pop("missing_foundations", None)
+                    lang_profile = dict(profile, output_language=lang)
+                    lang_plan = synthesis.build_study_plan(
+                        products, course_map=cm_auto, exam_guidance=profile["exam_guidance"], profile=lang_profile
+                    )
+                    lang_out, _ = checklist.render_module_outputs(
+                        module_name="POO",
+                        study_plan=lang_plan,
+                        synthesis_products=products,
+                        exam_guidance=profile["exam_guidance"],
+                        root=root,
+                        output_language=lang,
+                    )
+                    l_md = lang_out["POO plan.md"].replace("\u200f", "").replace("\u2066", "").replace("\u2069", "")
+                    l_txt = lang_out["POO plan mobile.txt"].replace("\u200f", "").replace("\u2066", "").replace("\u2069", "")
+                    self.assertIn(md_prefix, l_md)
+                    self.assertIn(txt_prefix, l_txt)
+                    self.assertIn(gaps_heading, l_md)
+                    self.assertTrue(markdown_lint.lint_markdown(lang_out["POO plan.md"], doc_name="POO plan.md", root=root)["ok"])
+                    self.assertTrue(checklist.validate_module_parity(lang_out["POO plan.md"], lang_out["POO plan mobile.txt"])["ok"])
+
+            # Mastered prerequisite suppresses auto-detected missing_foundation callout
+            cm_mastered = json.loads(json.dumps(course_map))
+            cm_mastered["topics"][0].pop("missing_foundations", None)
+            m_plan = synthesis.build_study_plan(
+                products,
+                course_map=cm_mastered,
+                exam_guidance=profile["exam_guidance"],
+                profile=dict(profile, mastered_topics=["missing_basics"]),
+            )
+            self.assertFalse(any(g["kind"] == "missing_foundation" for g in m_plan["gaps"]))
+
 
 if __name__ == "__main__":
     unittest.main()
