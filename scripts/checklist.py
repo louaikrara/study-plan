@@ -2460,6 +2460,8 @@ def render_module_outputs(
             mobile_lines.extend(_wrap_mobile_lines(f"{prefix} {clean_detail}", width=MOBILE_WRAP_WIDTH))
             mobile_lines.append("")
 
+    mobile_locators: dict[str, list[str]] = {}
+
     def _append_task_with_notes(
         task: dict[str, Any],
         *,
@@ -2481,6 +2483,14 @@ def render_module_outputs(
             mobile_lines.append("")
         plan_lines.append(md_row)
         mobile_lines.append(txt_row)
+        # Skip the source itself and four-space continuations. Retain the
+        # rendered locator starts, including free-form exercise labels.
+        references = [
+            line.strip() for line in txt_row.splitlines()
+            if line.startswith("  ") and not line.startswith("    ")
+        ]
+        if len(references) > 1:
+            mobile_locators[tid] = references[1:]
         task_notes: list[tuple[str, bool]] = []
         seen_note_keys: set[str] = set()
         for raw_note in (task.get("notes") or ()):
@@ -2490,7 +2500,9 @@ def render_module_outputs(
                 seen_note_keys.add(key)
                 task_notes.append((clean_note, True))
         for raw_note in (notes_map.get(tid) or ()):
-            clean_note = _sanitize_module_text(raw_note)
+            # Student code spans may contain shell variables or generic types.
+            # The Markdown linter validates prose outside those spans.
+            clean_note = " ".join(markdown_lint.strip_bidi_controls(str(raw_note)).split())
             key = progress.canonical_note_key(clean_note)
             if clean_note and key not in seen_note_keys:
                 seen_note_keys.add(key)
@@ -2714,6 +2726,7 @@ def render_module_outputs(
         "is_unusable_papers": is_unusable,
         "revision": revision,
         "task_count": parity["count"],
+        "mobile_locators": mobile_locators,
     }
     return outputs, meta
 
@@ -2880,6 +2893,7 @@ def publish_module_outputs(
         }
     prog_doc["exported_revision"] = eff_rev
     prog_doc["exported_sources"] = progress.source_locators(study_plan)
+    prog_doc["mobile_locators"] = meta["mobile_locators"]
     prog_doc["exported_checked"] = sorted(preserved_checked)
     prog_doc["exported_notes"] = preserved_notes
     prog_doc["essential_milestone_checked"] = milestone_checked

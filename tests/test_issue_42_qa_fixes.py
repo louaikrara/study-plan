@@ -637,6 +637,40 @@ class TestVariantBMobileLayoutAndFormulas(unittest.TestCase):
 
 
 class TestMobileProgressNotesAndRepeatedRepublish(unittest.TestCase):
+    def test_literal_notes_and_alphabetic_exercise_survive_import(self) -> None:
+        from scripts import subject_state
+        from tests import publication_fixture
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            products, plan = _build_applied_math_fixture(root)
+            plan["tasks"][2]["exercise"] = "Part B"
+            base = subject_state.ensure_state_dir(root)
+            name = "Applied Mathematics"
+            subject_state.atomic_write_json(base / "student-profile.json", {"module_name": name})
+            subject_state.atomic_write_json(base / "planning/study-plan.json", plan)
+            publication_fixture.review_for_publication(root, plan)
+
+            def publish():
+                checklist.publish_module_outputs(root, module_name=name, study_plan=plan, synthesis_products=products)
+
+            publish()
+            mobile = root / f"{name} plan mobile.txt"
+            body = mobile.read_text(encoding="utf-8")
+            self.assertIn("  Part B, Energy bound", body)
+            notes = ["Check `A`", "Check `a`", "Keep `$HOME`", "Use `vector<int>`"]
+            added = "".join(f"  Note — {n}\n" for n in notes)
+            mobile.write_text(body.replace("\n[ ] T02", added + "\n[ ] T02"), encoding="utf-8")
+            for _ in range(2):
+                progress.apply_import(root)
+                publish()
+                for path in (mobile, root / f"{name} plan.md"):
+                    result = path.read_text(encoding="utf-8")
+                    self.assertNotIn("Note — Part B", result)
+                    for note in notes:
+                        self.assertEqual(result.count(note), 1, note)
+
+
     def test_checked_unchecked_milestone_edited_notes_literal_backticks_and_ambiguous_text_through_repeated_republish(
         self,
     ) -> None:

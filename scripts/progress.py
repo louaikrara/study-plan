@@ -156,7 +156,7 @@ def is_known_formula_span(expr: str) -> bool:
     return bool(_FORMULA_REL_OP_RE.search(clean) and any(ch.isdigit() or ch in "[]" for ch in clean))
 
 
-def _formula_note_text(note: str) -> str:
+def canonical_note_key(note: str) -> str:
     """Normalize away only known generated formula backticks and formula-adjacent periods for deduplication."""
     cleaned = " ".join(_BIDI_RE.sub("", str(note or "")).split()).strip()
     if not cleaned:
@@ -189,10 +189,6 @@ def _formula_note_text(note: str) -> str:
         if cleaned.endswith("."):
             cleaned = cleaned[:-1].strip()
     return cleaned
-
-
-def canonical_note_key(note: str) -> str:
-    return _formula_note_text(note).casefold()
 
 
 @dataclass
@@ -324,7 +320,7 @@ def _exported_formula_notes(exported_notes: dict[str, list[str]] | None) -> dict
                 continue
             for original in originals:
                 if isinstance(original, str) and "`" in original:
-                    mobile = _formula_note_text(original)
+                    mobile = canonical_note_key(original)
                     if mobile.count("`") < original.count("`"):
                         result.setdefault(tid, {})[mobile] = original
     return result
@@ -336,7 +332,7 @@ def _continues_formula_note(
     # Two-space prose can follow a short inline formula. Distinguish it
     # from a separate handwritten note using the last published text.
     if exported:
-        joined = _formula_note_text(f"{previous} {line}")
+        joined = canonical_note_key(f"{previous} {line}")
         if any(mobile.startswith(joined) for mobile in exported):
             return True
     return bool(
@@ -352,6 +348,7 @@ def parse_checklist_progress(
     fmt: str = "auto",
     expected_sources: dict[str, str] | None = None,
     exported_notes: dict[str, list[str]] | None = None,
+    mobile_locators: dict[str, list[str]] | None = None,
 ) -> dict[str, Any]:
     """Parse revision, checked IDs in order, and inline student notes from a desktop or mobile checklist."""
     eff_labels = {**_DEFAULT_LABELS, **(labels or {})}
@@ -526,7 +523,10 @@ def parse_checklist_progress(
                         st.in_formula_block = False
                         if _split_combined_mobile_ref(note) is not None:
                             st.seen_page_locator = True
-                    elif not st.seen_locator and _is_locator_line(body):
+                    elif not st.seen_locator and (
+                        _is_locator_line(body)
+                        or note_stripped in (mobile_locators or {}).get(st.current, ())
+                    ):
                         if _PAGE_LOCATOR_RE.match(note_stripped) and not st.seen_page_locator:
                             st.seen_page_locator = True
                         else:
@@ -548,7 +548,7 @@ def parse_checklist_progress(
             # Any other non-indented line is a section/day heading ending the block.
             st.reset()
         notes = {
-            tid: [formulas.get(tid, {}).get(_formula_note_text(n), n) for n in nlist if n]
+            tid: [formulas.get(tid, {}).get(canonical_note_key(n), n) for n in nlist if n]
             for tid, nlist in notes.items() if any(nlist)
         }
 
@@ -916,7 +916,8 @@ def reconcile_module_progress(
             if ms_checked is not None:
                 milestone_states.append(ms_checked)
             parsed = parse_checklist_progress(
-                raw, expected_sources=sources, exported_notes=prog_doc.get("exported_notes")
+                raw, expected_sources=sources, exported_notes=prog_doc.get("exported_notes"),
+                mobile_locators=prog_doc.get("mobile_locators"),
             )
             translate = legacy_id if path.name in {"STUDY_CHECKLIST.md", "STUDY_CHECKLIST_MOBILE.txt"} else saved_id
             file_tids = set(map(translate, parsed["task_ids"]))
@@ -1249,6 +1250,7 @@ def apply_import(
         parsed = parse_checklist_progress(
             path.read_text(encoding="utf-8-sig"), labels=labels, expected_sources=sources,
             exported_notes=progress_doc.get("exported_notes"),
+            mobile_locators=progress_doc.get("mobile_locators"),
         )
         parsed["source"] = path.name
         parsed_imports.append(parsed)
