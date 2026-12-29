@@ -181,6 +181,8 @@ function Write-ProgressStep([int]$Percent, [string]$Label) {
     if ($Clamped -lt $script:CurrentPercent) {
         return
     }
+    # After a warning closes an active interactive bar (e.g. ZIP -> source fallback at 20%),
+    # re-open the bar below the warning; in plain mode skip duplicate percentage lines.
     if ($Clamped -eq $script:CurrentPercent) {
         if ($script:ProgressMode -eq "plain" -or $script:ProgressActive) {
             return
@@ -193,13 +195,15 @@ function Write-ProgressStep([int]$Percent, [string]$Label) {
     }
     if ($script:ProgressMode -eq "unicode") {
         $Width = 20
-        $Filled = [int][Math]::Round(($Clamped / 100.0) * $Width)
-        $Bar = (([string][char]0x2588) * $Filled) + (([string][char]0x2591) * ($Width - $Filled))
+        $FillChar = [string][char]0x2588
+        $EmptyChar = [string][char]0x2591
     } else {
         $Width = 10
-        $Filled = [int][Math]::Round(($Clamped / 100.0) * $Width)
-        $Bar = ("#" * $Filled) + ("-" * ($Width - $Filled))
+        $FillChar = "#"
+        $EmptyChar = "-"
     }
+    $Filled = [int][Math]::Round(($Clamped / 100.0) * $Width)
+    $Bar = ($FillChar * $Filled) + ($EmptyChar * ($Width - $Filled))
     $Line = "[{0}] {1}%  {2}" -f $Bar, $Clamped, $Label
     $Pad = if ($script:LastProgressLen -gt $Line.Length) { " " * ($script:LastProgressLen - $Line.Length) } else { "" }
     [Console]::Write("`r$Line$Pad")
@@ -375,17 +379,22 @@ if ($Uninstall) {
     exit 0
 }
 
-$SavedProgressPreference = $ProgressPreference
-$ProgressPreference = 'SilentlyContinue'
-
-$HeaderLabel = if ($Source) { "local" } else { $Ref }
-Write-ProgressHeader $HeaderLabel
-Write-ProgressStep -Percent 0 -Label "Starting..."
-
-$TempDir = Join-Path -Path ([System.IO.Path]::GetTempPath()) -ChildPath ("study-plan-install-" + [Guid]::NewGuid().ToString("N"))
-New-Item -ItemType Directory -Path $TempDir -Force | Out-Null
+$SavedLocalProgressPreference = $ProgressPreference
+$SavedGlobalProgressPreference = $global:ProgressPreference
+$TempDir = ""
 
 try {
+    # Set both local and global scopes: compiled cmdlets read caller scope, while script modules
+    # such as Microsoft.PowerShell.Archive\Expand-Archive resolve preference vars via global scope.
+    $ProgressPreference = 'SilentlyContinue'
+    $global:ProgressPreference = 'SilentlyContinue'
+
+    $HeaderLabel = if ($Source) { "local" } else { $Ref }
+    Write-ProgressHeader $HeaderLabel
+    Write-ProgressStep -Percent 0 -Label "Starting..."
+
+    $TempDir = Join-Path -Path ([System.IO.Path]::GetTempPath()) -ChildPath ("study-plan-install-" + [Guid]::NewGuid().ToString("N"))
+    New-Item -ItemType Directory -Path $TempDir -Force | Out-Null
     $PayloadSource = ""
     if ($Source) {
         Write-ProgressStep -Percent 20 -Label "Locating source..."
@@ -512,8 +521,19 @@ try {
         if ($PyHelpers.Count -gt 0) {
             $CheckCode = "import pathlib, sys; [compile(pathlib.Path(p).read_bytes(), p, 'exec') for p in sys.argv[1:]]"
             $PyArgs += @("-c", $CheckCode) + $PyHelpers
-            & $PyExe @PyArgs
-            if ($LASTEXITCODE -ne 0) {
+            $PrevEap = $ErrorActionPreference
+            $ErrorActionPreference = "Continue"
+            try {
+                $PyOutput = @(& $PyExe @PyArgs 2>&1)
+                $PyExit = $LASTEXITCODE
+            } finally {
+                $ErrorActionPreference = $PrevEap
+            }
+            if ($PyExit -ne 0) {
+                Close-ProgressLine
+                foreach ($ErrItem in $PyOutput) {
+                    [Console]::Error.WriteLine($ErrItem.ToString())
+                }
                 Fail "Python syntax verification failed for staged helper scripts."
             }
         }
@@ -543,18 +563,16 @@ try {
     if ($BackupPath) {
         Write-OutputLine "Backup saved to: $BackupPath"
     }
-} catch {
-    Close-ProgressLine
-    throw
 } finally {
     Close-ProgressLine
-    $ProgressPreference = $SavedProgressPreference
+    $ProgressPreference = $SavedLocalProgressPreference
+    $global:ProgressPreference = $SavedGlobalProgressPreference
     if ($null -ne $script:SavedOutputEncoding) {
         try {
             [Console]::OutputEncoding = $script:SavedOutputEncoding
         } catch {}
     }
-    if (Test-Path -LiteralPath $TempDir) {
+    if ($TempDir -and (Test-Path -LiteralPath $TempDir)) {
         Remove-Item -LiteralPath $TempDir -Recurse -Force -ErrorAction SilentlyContinue
     }
 }
