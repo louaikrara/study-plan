@@ -12,6 +12,7 @@ from pathlib import Path
 from unittest import mock
 
 _HAS_POPPLER = all(shutil.which(tool) for tool in ("pdfinfo", "pdftotext", "pdfimages"))
+_HAS_POPPLER_RENDER = _HAS_POPPLER and (shutil.which("pdftoppm") is not None)
 _HAS_PDFTOTEXT = shutil.which("pdftotext") is not None
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -824,6 +825,411 @@ class TestDocPrepFallbacksAndCLI(unittest.TestCase):
             missing = run_doc_prep("read-cache", "--root", str(root), "--sha256", "0" * 64, "--json", cwd=root)
             self.assertNotEqual(missing.returncode, 0)
             self.assertFalse(json.loads(missing.stdout)["ok"])
+
+
+class TestDocPrepSplittingAndRendering(unittest.TestCase):
+    def _assert_slices_cover_all_pages(self, slices: list[dict[str, object]], total_pages: int) -> None:
+        if total_pages == 0:
+            self.assertEqual(slices, [])
+            return
+        self.assertTrue(slices)
+        expected_start = 1
+        for idx, sl in enumerate(slices, start=1):
+            start = int(sl["start_page"])
+            end = int(sl["end_page"])
+            self.assertEqual(sl["slice_index"], idx)
+            self.assertEqual(sl["slice_total"], len(slices))
+            self.assertEqual(start, expected_start, f"Gap or overlap before slice {idx}: {slices}")
+            self.assertGreaterEqual(end, start)
+            self.assertEqual(sl["page_count"], end - start + 1)
+            expected_start = end + 1
+        self.assertEqual(expected_start - 1, total_pages)
+
+    def test_splits_pdfs_above_threshold_deterministically_without_overlap_or_gaps(self) -> None:
+        from scripts import doc_prep
+
+        # Exactly at default threshold (20) does not split
+        at_limit = doc_prep.plan_page_slices(20)
+        self.assertFalse(at_limit["is_split"])
+        self.assertEqual(at_limit["split_threshold"], 20)
+        self.assertEqual(len(at_limit["slices"]), 1)
+        self._assert_slices_cover_all_pages(at_limit["slices"], 20)
+
+        # Above default threshold (21, 25, 45) splits into bounded deterministic slices <= 12 pages
+        for total in (21, 25, 45):
+            first = doc_prep.plan_page_slices(total)
+            second = doc_prep.plan_page_slices(total)
+            self.assertEqual(first, second)
+            self.assertTrue(first["is_split"])
+            self.assertGreaterEqual(len(first["slices"]), 2)
+            self._assert_slices_cover_all_pages(first["slices"], total)
+            for sl in first["slices"]:
+                self.assertLessEqual(sl["page_count"], 12)
+                self.assertLessEqual(sl["estimated_units"], 12.0)
+
+        # Custom threshold below 12 caps slice size to custom threshold when max_slice_pages omitted
+        custom = doc_prep.plan_page_slices(10, split_threshold=8)
+        self.assertTrue(custom["is_split"])
+        self.assertEqual(len(custom["slices"]), 2)
+        self._assert_slices_cover_all_pages(custom["slices"], 10)
+        for sl in custom["slices"]:
+            self.assertLessEqual(sl["page_count"], 8)
+
+        # Heterogeneous page weights respect batch unit limit (12.0)
+        heavy_pages = [{"classification": "diagram_heavy"} for _ in range(21)]
+        heavy = doc_prep.plan_page_slices(21, pages=heavy_pages, split_threshold=20)
+        self.assertTrue(heavy["is_split"])
+        self._assert_slices_cover_all_pages(heavy["slices"], 21)
+        for sl in heavy["slices"]:
+            self.assertLessEqual(sl["estimated_units"], 12.0)
+
+        # Zero pages yields no slices; invalid thresholds rejected
+        empty = doc_prep.plan_page_slices(0)
+        self.assertFalse(empty["is_split"])
+        self.assertEqual(empty["slices"], [])
+        with self.assertRaises(ValueError):
+            doc_prep.plan_page_slices(5, split_threshold=0)
+        with self.assertRaises(ValueError):
+            doc_prep.plan_page_slices(5, max_slice_pages=0)
+
+    @unittest.skipUnless(_HAS_POPPLER_RENDER, "Requires Poppler pdfinfo, pdftotext, pdfimages, and pdftoppm")
+    def test_prepare_splits_large_pdf_and_renders_scan_and_diagram_pages_only(self) -> None:
+        from scripts import doc_prep, inventory, subject_state
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve() / "calculus"
+            (root / "cours").mkdir(parents=True)
+
+            # 22-page searchable PDF (exceeds default 20-page threshold)
+            large_pages = [
+                {
+                    "content": (
+                        f"BT /F1 12 Tf 72 720 Td "
+                        f"(Lecture page {i} covers integrals, series, and convergence theorems in full detail.) Tj ET"
+                    )
+                }
+                for i in range(1, 23)
+            ]
+            large_pdf = root / "cours" / "long_course.pdf"
+            large_pdf.write_bytes(build_synthetic_pdf(large_pages))
+            large_orig_bytes = large_pdf.read_bytes()
+
+            # 4-page mixed PDF: searchable, scanned, diagram_heavy, searchable->overridden handwritten
+            mixed_pdf = root / "cours" / "mixed_notes.pdf"
+            mixed_pdf.write_bytes(
+                build_synthetic_pdf(
+                    [
+                        {
+                            "content": "BT /F1 12 Tf 72 720 Td (Page one is pure searchable text about Taylor polynomials.) Tj ET"
+                        },
+                        {"content": "", "image": (160, 160)},
+                        {
+                            "content": "BT /F1 12 Tf 72 720 Td (Page three has searchable text alongside a labeled graph diagram.) Tj ET",
+                            "image": (160, 160),
+                        },
+                        {
+                            "content": "BT /F1 12 Tf 72 720 Td (Page four has minimal OCR text but user overrides it as handwritten.) Tj ET"
+                        },
+                    ]
+                )
+            )
+            mixed_orig_bytes = mixed_pdf.read_bytes()
+            mixed_sha = subject_state.sha256_file(mixed_pdf)
+
+            inventory.scan_inventory(root, write=True)
+            manifest = doc_prep.prepare_documents(
+                root,
+                overrides={"cours/mixed_notes.pdf": {"pages": {"4": "handwritten"}}},
+                render_dpi=72,
+            )
+
+            self.assertEqual(manifest["split_threshold"], 20)
+            self.assertEqual(manifest["split_pdfs"], 1)
+            self.assertEqual(manifest["rendered_pages_count"], 3)
+
+            # Large PDF split into bounded non-overlapping slices, zero renders
+            large_entry = manifest["files"]["cours/long_course.pdf"]
+            self.assertTrue(large_entry["is_split"])
+            self.assertEqual(large_entry["page_count"], 22)
+            self._assert_slices_cover_all_pages(large_entry["slices"], 22)
+            for sl in large_entry["slices"]:
+                self.assertLessEqual(sl["page_count"], 12)
+                self.assertEqual(sl["rendered_pages"], [])
+                self.assertEqual(len(sl["page_text_files"]), sl["page_count"])
+                self.assertFalse(sl["needs_vision"])
+
+            # Mixed PDF not split (4 <= 20), renders pages 2, 3, and overridden 4 (not page 1)
+            mixed_entry = manifest["files"]["cours/mixed_notes.pdf"]
+            self.assertFalse(mixed_entry["is_split"])
+            self.assertEqual(len(mixed_entry["slices"]), 1)
+            pages = mixed_entry["pages"]
+
+            # Page 1: searchable -> no PNG
+            self.assertEqual(pages[0]["classification"], "searchable")
+            self.assertEqual(pages[0]["render_status"], "not_needed")
+            self.assertIsNone(pages[0]["render_id"])
+            self.assertIsNone(pages[0]["render_locator"])
+
+            # Page 2: scanned -> PNG rendered for difficult_scan
+            self.assertEqual(pages[1]["classification"], "scanned")
+            self.assertEqual(pages[1]["reading_mode"], "visual")
+            self.assertEqual(pages[1]["visual_reader"], "difficult_scan")
+            self.assertEqual(pages[1]["render_status"], "rendered")
+            p2_png = root / pages[1]["render_locator"]
+            self.assertTrue(p2_png.is_file())
+            self.assertTrue(p2_png.read_bytes().startswith(b"\x89PNG\r\n\x1a\n"))
+
+            # Page 3: diagram_heavy -> BOTH PNG and cached per-page text
+            self.assertEqual(pages[2]["classification"], "diagram_heavy")
+            self.assertEqual(pages[2]["reading_mode"], "text_and_image")
+            self.assertEqual(pages[2]["render_status"], "rendered")
+            p3_png = root / pages[2]["render_locator"]
+            self.assertTrue(p3_png.is_file())
+            self.assertTrue(p3_png.read_bytes().startswith(b"\x89PNG\r\n\x1a\n"))
+            self.assertIn("labeled graph diagram", (root / pages[2]["text_file"]).read_text(encoding="utf-8"))
+
+            # Page 4: overridden handwritten -> PNG rendered for difficult_scan
+            self.assertEqual(pages[3]["classification"], "scanned")
+            self.assertEqual(pages[3]["classification_source"], "override")
+            self.assertEqual(pages[3]["visual_reader"], "difficult_scan")
+            self.assertEqual(pages[3]["render_status"], "rendered")
+            self.assertTrue((root / pages[3]["render_locator"]).is_file())
+
+            # Slice aggregates rendered pages and text files
+            sl0 = mixed_entry["slices"][0]
+            self.assertEqual([rp["page"] for rp in sl0["rendered_pages"]], [2, 3, 4])
+            self.assertEqual(sl0["missing_renders"], [])
+            self.assertEqual(len(sl0["page_text_files"]), 4)
+
+            # Durable cache metadata stays free of disposable render paths
+            raw_meta = json.loads((root / ".exam-prep" / "prep" / mixed_sha / "metadata.json").read_text(encoding="utf-8"))
+            for rp in raw_meta["pages"]:
+                self.assertNotIn("render_locator", rp)
+                self.assertNotIn("render_id", rp)
+
+            # Original PDFs untouched
+            self.assertEqual(large_pdf.read_bytes(), large_orig_bytes)
+            self.assertEqual(mixed_pdf.read_bytes(), mixed_orig_bytes)
+
+    @unittest.skipUnless(_HAS_POPPLER_RENDER, "Requires Poppler pdfinfo, pdftotext, pdfimages, and pdftoppm")
+    def test_disposable_render_cleanup_lifecycle_and_durable_text_cache(self) -> None:
+        from scripts import doc_prep, inventory, subject_state, updates
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve() / "optics"
+            (root / "cours").mkdir(parents=True)
+            (root / "mirror").mkdir(parents=True)
+            pdf_bytes = build_synthetic_pdf(
+                [
+                    {"content": "", "image": (160, 160)},
+                    {
+                        "content": "BT /F1 12 Tf 72 720 Td (Snell law refraction diagram with angle labels and indices.) Tj ET",
+                        "image": (160, 160),
+                    },
+                ]
+            )
+            p1 = root / "cours" / "lenses.pdf"
+            p2 = root / "mirror" / "lenses_copy.pdf"
+            p1.write_bytes(pdf_bytes)
+            p2.write_bytes(pdf_bytes)
+            sha = subject_state.sha256_file(p1)
+            inventory.scan_inventory(root, write=True)
+
+            # Invalid retention rejected loudly
+            with self.assertRaises(ValueError):
+                doc_prep.prepare_documents(root, render_retention="forever")
+
+            # Prepare with default retention ('remove') and verify duplicate shares render IDs
+            prep = doc_prep.prepare_documents(root, render_dpi=72)
+            self.assertEqual(prep["render_retention"], "remove")
+            self.assertEqual(prep["rendered_pages_count"], 2)
+            self.assertEqual(prep["reused_renders_count"], 2)
+            self.assertEqual(len(prep["registered_render_ids"]), 2)
+
+            e1 = prep["files"]["cours/lenses.pdf"]
+            e2 = prep["files"]["mirror/lenses_copy.pdf"]
+            self.assertEqual(e1["pages"][0]["render_id"], e2["pages"][0]["render_id"])
+            self.assertEqual(e1["pages"][1]["render_locator"], e2["pages"][1]["render_locator"])
+
+            render_paths = [root / e1["pages"][0]["render_locator"], root / e1["pages"][1]["render_locator"]]
+            for rp in render_paths:
+                self.assertTrue(rp.is_file())
+
+            # Registered in disposable renders manifest
+            renders_manifest = json.loads((root / ".exam-prep" / "renders" / "manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(set(renders_manifest["renders"].keys()), set(prep["registered_render_ids"]))
+
+            # Cleanup before validation refuses removal
+            blocked = updates.cleanup_disposable_renders(root, retention=prep["render_retention"], validated=False)
+            self.assertFalse(blocked["ok"])
+            self.assertEqual(blocked["code"], "validation_required")
+            for rp in render_paths:
+                self.assertTrue(rp.is_file())
+
+            # Explicit keep retains rendered PNGs after validation
+            kept = updates.cleanup_disposable_renders(root, retention="keep", validated=True)
+            self.assertTrue(kept["ok"])
+            self.assertTrue(kept["retained_for_debugging"])
+            self.assertEqual(set(kept["retained"]), set(prep["registered_render_ids"]))
+            for rp in render_paths:
+                self.assertTrue(rp.is_file())
+
+            # Default remove deletes rendered PNGs after validation while preserving durable text cache
+            removed = updates.cleanup_disposable_renders(root, retention="remove", validated=True)
+            self.assertTrue(removed["ok"])
+            self.assertEqual(set(removed["removed"]), set(prep["registered_render_ids"]))
+            for rp in render_paths:
+                self.assertFalse(rp.exists())
+
+            cached = doc_prep.read_cached_pages(root, sha)
+            self.assertTrue(cached["ok"])
+            self.assertIn("Snell law refraction diagram", cached["text"])
+
+            # Re-running prepare_documents after cleanup re-renders PNGs while reusing cached text
+            rerun = doc_prep.prepare_documents(root, render_dpi=72)
+            self.assertEqual(rerun["newly_extracted"], 0)
+            self.assertEqual(rerun["reused_from_cache"], 1)
+            self.assertEqual(rerun["rendered_pages_count"], 2)
+            for rp in render_paths:
+                self.assertTrue(rp.is_file())
+
+    @unittest.skipUnless(_HAS_POPPLER, "Requires Poppler pdfinfo, pdftotext, and pdfimages")
+    def test_missing_pdftoppm_and_render_failure_disclose_without_crashing(self) -> None:
+        from scripts import doc_prep, inventory, subject_state
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve() / "no_render"
+            (root / "cours").mkdir(parents=True)
+            pdf_path = root / "cours" / "diagrams.pdf"
+            pdf_path.write_bytes(
+                build_synthetic_pdf(
+                    [
+                        {"content": "", "image": (160, 160)},
+                        {
+                            "content": "BT /F1 12 Tf 72 720 Td (Circuit diagram page with Ohm law and Kirchhoff equations.) Tj ET",
+                            "image": (160, 160),
+                        },
+                    ]
+                )
+            )
+            orig_bytes = pdf_path.read_bytes()
+            sha = subject_state.sha256_file(pdf_path)
+            inventory.scan_inventory(root, write=True)
+
+            # Missing pdftoppm: degrades cleanly with explicit disclosures while caching diagram text
+            real_which = doc_prep.shutil.which
+
+            def no_pdftoppm(name: str) -> str | None:
+                return None if name == "pdftoppm" else real_which(name)
+
+            with mock.patch("shutil.which", side_effect=no_pdftoppm):
+                res = doc_prep.prepare_documents(root)
+
+            entry = res["files"]["cours/diagrams.pdf"]
+            self.assertEqual(entry["status"], "prepared")
+            self.assertEqual(res["rendered_pages_count"], 0)
+            self.assertEqual(entry["pages"][0]["render_status"], "unavailable_no_renderer")
+            self.assertIsNone(entry["pages"][0]["render_locator"])
+            self.assertIn("pdftoppm", entry["pages"][0]["render_disclosure"].lower())
+            self.assertEqual(entry["pages"][1]["render_status"], "unavailable_no_renderer")
+            self.assertIn("pdftoppm", entry["pages"][1]["render_disclosure"].lower())
+            self.assertTrue(any("pdftoppm" in d.lower() for d in entry["disclosures"]))
+            self.assertEqual(entry["slices"][0]["missing_renders"], [1, 2])
+            self.assertEqual(entry["slices"][0]["rendered_pages"], [])
+
+            cached = doc_prep.read_cached_pages(root, sha)
+            self.assertTrue(cached["ok"])
+            self.assertIn("Kirchhoff equations", cached["text"])
+            self.assertEqual(pdf_path.read_bytes(), orig_bytes)
+
+            # pdftoppm installed but exits non-zero: per-page render_failed disclosure without crashing
+            real_run = subprocess.run
+
+            def failing_pdftoppm(cmd, *args, **kwargs):
+                if isinstance(cmd, (list, tuple)) and cmd and Path(str(cmd[0])).stem.lower() == "pdftoppm":
+                    return subprocess.CompletedProcess(cmd, 1, b"", b"corrupt image stream")
+                return real_run(cmd, *args, **kwargs)
+
+            with mock.patch("shutil.which", side_effect=lambda n: f"/usr/bin/{n}" if n == "pdftoppm" else real_which(n)), \
+                 mock.patch("subprocess.run", side_effect=failing_pdftoppm):
+                fail_res = doc_prep.prepare_documents(root)
+
+            fail_entry = fail_res["files"]["cours/diagrams.pdf"]
+            self.assertEqual(fail_entry["status"], "prepared")
+            self.assertEqual(fail_entry["pages"][0]["render_status"], "render_failed")
+            self.assertIn("corrupt image stream", fail_entry["pages"][0]["render_disclosure"])
+            self.assertTrue(any("corrupt image stream" in d for d in fail_entry["disclosures"]))
+
+            # --no-write skips creating renders directory
+            with tempfile.TemporaryDirectory() as tmp2:
+                nw_root = Path(tmp2).resolve() / "nw"
+                (nw_root / "cours").mkdir(parents=True)
+                (nw_root / "cours" / "d.pdf").write_bytes(pdf_path.read_bytes())
+                inventory.scan_inventory(nw_root, write=True)
+                nw = doc_prep.prepare_documents(nw_root, write=False)
+                nw_entry = nw["files"]["cours/d.pdf"]
+                self.assertEqual(nw_entry["pages"][0]["render_status"], "skipped_no_write")
+                self.assertFalse((nw_root / ".exam-prep" / "renders").exists())
+
+    @unittest.skipUnless(_HAS_POPPLER_RENDER, "Requires Poppler pdfinfo, pdftotext, pdfimages, and pdftoppm")
+    def test_cli_prepare_supports_split_threshold_and_render_options(self) -> None:
+        from scripts import inventory
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve() / "cli_split"
+            (root / "cours").mkdir(parents=True)
+            pdf_path = root / "cours" / "notes.pdf"
+            pdf_path.write_bytes(
+                build_synthetic_pdf(
+                    [
+                        {"content": f"BT /F1 12 Tf 72 720 Td (Page {i} discusses finite state machines and regexes.) Tj ET"}
+                        for i in range(1, 7)
+                    ]
+                    + [{"content": "", "image": (160, 160)}]
+                )
+            )
+            inventory.scan_inventory(root, write=True)
+
+            # Custom split threshold + keep retention + custom dpi
+            res = run_doc_prep(
+                "prepare",
+                "--root",
+                str(root),
+                "--split-threshold",
+                "4",
+                "--render-dpi",
+                "72",
+                "--render-retention",
+                "keep",
+                "--json",
+                cwd=root,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            out = json.loads(res.stdout)
+            self.assertTrue(out["ok"])
+            self.assertEqual(out["split_threshold"], 4)
+            self.assertEqual(out["render_retention"], "keep")
+            self.assertEqual(out["render_dpi"], 72)
+            self.assertEqual(out["rendered_pages_count"], 1)
+            entry = out["files"]["cours/notes.pdf"]
+            self.assertTrue(entry["is_split"])
+            self._assert_slices_cover_all_pages(entry["slices"], 7)
+
+            # --no-render skips rendering
+            nr = run_doc_prep(
+                "prepare",
+                "--root",
+                str(root),
+                "--split-threshold",
+                "4",
+                "--no-render",
+                "--json",
+                cwd=root,
+            )
+            self.assertEqual(nr.returncode, 0, nr.stderr)
+            nr_out = json.loads(nr.stdout)
+            self.assertEqual(nr_out["rendered_pages_count"], 0)
+            self.assertEqual(nr_out["files"]["cours/notes.pdf"]["pages"][6]["render_status"], "skipped")
 
 
 if __name__ == "__main__":
