@@ -4,6 +4,14 @@ All notable changes to `study-plan` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+- Follow Essential and Road to Excellence in one progressive plan with targeted readings, manual progress, wrapped mobile checklists and Zed preview checks. Choose Arabic, English or French with original source titles.
+- Adopt grouped 44-character mobile checklists (Variant B) with 28-character divider rules, combined `filename · pages` lines at `<=44` characters (splitting at `>=45`), plain Unicode dedicated formula lines preserving literal student backticks, and a concise two-line manual Essential milestone.
+- Show visible literal filenames with extensions, exact page ranges, and passage or question locators across plans and exam pattern reports alongside percent-encoded relative `#page=N` links, consolidate duplicate student-facing missing-TD/TP gaps while keeping private records separate, and use evidence-backed topic, sitting, and variant display labels.
+- Split Zed preview gating (`scripts/zed_preview.py`) into independent required `ordinary_links` and `portable_pdf_references` checks plus optional `native_pdf_navigation` with explicit disclosure of native failures, while preserving historical `links_and_pdf_jumps=fail` records as blocking under the old schema.
+
 ## [2.0.0] - 2026-12-28
 
 ### Changed

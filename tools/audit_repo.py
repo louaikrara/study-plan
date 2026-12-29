@@ -8,6 +8,7 @@ import re
 import subprocess
 import sys
 import zipfile
+from collections.abc import Iterator
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -38,6 +39,157 @@ PINNED_URL_PATTERNS = [
 ]
 
 PINNED_ARCHIVE_RE = re.compile(r"\bstudy-plan-(?:web-skill-)?(v\d+\.\d+\.\d+)\.zip\b")
+
+LOCAL_TRACK2_PATHS: frozenset[str] = frozenset({
+    "SKILL.md",
+    "agents/openai.yaml",
+    "references/intake.md",
+    "references/planning.md",
+    "references/outputs.md",
+    "references/delegation.md",
+})
+EXAMPLE_TRACK2_PREFIX = "examples/"
+TRACK2_TEXT_SUFFIXES: frozenset[str] = frozenset({".md", ".txt", ".yaml", ".yml"})
+
+LOCAL_STRATEGY_REGRESSION_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\b(?:80/20\s+or\s+excellence|excellence\s+or\s+80/20)\b", re.I), "selectable 80/20 vs Excellence strategy"),
+    (re.compile(r"\b(?:80/20\s+(?:strategy|mode|example)|excellence\s+(?:strategy|mode))\b", re.I), "retired 80/20 or Excellence mode/strategy"),
+    (re.compile(r"\bchoose\b[^\n]{0,40}\b80/20\b", re.I), "selectable 80/20 choice prompt"),
+    (re.compile(r"\b(?:a\s+80/20|b\s+excellence|80/20\s*\(a\)|excellence\s*\(b\))\b", re.I), "selectable A/B strategy option"),
+    (re.compile(r"\bstudy\s+strategy\b", re.I), "study strategy intake prompt"),
+    (re.compile(r"\bcapture\b[^\n]{0,40}\bstrategy\b", re.I), "strategy capture requirement"),
+    (re.compile(r"\bstrategy[_\s]+fit\b", re.I), "retired strategy_fit review area"),
+    (re.compile(r"(?:##\s*optional\s+work|\boptional\s+work\b)", re.I), "retired Optional work grouping"),
+)
+
+LOCAL_LANGUAGE_REGRESSION_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\b(?:d\s+custom\s+mix|custom\s+mix|custom\s+mixed-language)\b", re.I), "retired custom mixed-language option"),
+    (re.compile(r"\blanguage_mix_instructions\b", re.I), "retired language_mix_instructions prompt/field"),
+    (re.compile(r"\bmixing\s+instructions\b", re.I), "retired mixing instructions prompt/field"),
+)
+
+BIDI_CONTROL_CHAR_RE = re.compile(r"[\u200e\u200f\u2066-\u2069]")
+LOCAL_BIDI_RULE_RE = re.compile(
+    r"\b(?:emit|insert|add|wrap|inject|surround|prefix|suffix|generate)\b[^\n]{0,40}\b(?:RLM|LRM|LRI|RLI|FSI|PDI|bidi\s+(?:control|isolate|marker)s?|RTL\s+markers?)\b",
+    re.I,
+)
+_CLAUSE_NEGATION_RE = re.compile(r"\b(?:never|not|no|zero|without|avoid|forbid|reject|stop|don't)\b", re.I)
+
+PREVIEW_GATE_REQUIRED_DOCS: frozenset[str] = frozenset({
+    "SKILL.md",
+    "references/outputs.md",
+})
+PREVIEW_GATE_REQUIRED_TOKENS: tuple[str, ...] = ("zed_preview.py", "zed-preview.json")
+PREVIEW_SPLIT_REQUIRED_TOKENS: tuple[str, ...] = (
+    "ordinary_links",
+    "portable_pdf_references",
+    "native_pdf_navigation",
+)
+LEGACY_COMBINED_PREVIEW_CHECK_RE = re.compile(r"\blinks_and_pdf_jumps\b")
+_HISTORICAL_PRESERVATION_RE = re.compile(
+    r"\b(?:historical|legacy|retired|old\s+schema|preserve|previous)\b",
+    re.I,
+)
+LOCAL_RETIRED_UNDO_RE = re.compile(r'checklist\.py"?\s+undo\b', re.I)
+
+
+def _local_texts(root: Path, tracked_files: list[Path]) -> Iterator[tuple[str, str]]:
+    for path in tracked_files:
+        rel = path.relative_to(root).as_posix()
+        if path.suffix not in TRACK2_TEXT_SUFFIXES:
+            continue
+        if rel in LOCAL_TRACK2_PATHS or rel.startswith(EXAMPLE_TRACK2_PREFIX):
+            try:
+                yield rel, path.read_text(encoding="utf-8")
+            except UnicodeDecodeError:
+                continue  # The general file audit already reports invalid UTF-8.
+
+
+def audit_local_strategy_contract(root: Path, tracked_files: list[Path], errors: list[str]) -> None:
+    """Reject stale selectable 80/20 vs Excellence strategy wording in tracked local assets and examples."""
+    for rel, text in _local_texts(root, tracked_files):
+        for lineno, line in enumerate(text.splitlines(), start=1):
+            for pat, label in LOCAL_STRATEGY_REGRESSION_PATTERNS:
+                if pat.search(line):
+                    errors.append(
+                        f"{rel}:{lineno}: local strategy contract violation ({label}): {line.strip()[:120]}"
+                    )
+
+
+def audit_local_language_contract(root: Path, tracked_files: list[Path], errors: list[str]) -> None:
+    """Reject retired custom mixed-language wording in tracked local assets and examples."""
+    for rel, text in _local_texts(root, tracked_files):
+        for lineno, line in enumerate(text.splitlines(), start=1):
+            for pat, label in LOCAL_LANGUAGE_REGRESSION_PATTERNS:
+                if pat.search(line):
+                    errors.append(
+                        f"{rel}:{lineno}: local language contract violation ({label}): {line.strip()[:120]}"
+                    )
+
+
+def audit_local_bidi_contract(root: Path, tracked_files: list[Path], errors: list[str]) -> None:
+    """Reject literal Unicode bidi controls and generated RTL-marker rules in tracked local assets and examples."""
+    for rel, text in _local_texts(root, tracked_files):
+        for lineno, line in enumerate(text.splitlines(), start=1):
+            ctrl = BIDI_CONTROL_CHAR_RE.search(line)
+            if ctrl:
+                errors.append(
+                    f"{rel}:{lineno}: local bidi contract violation (literal U+{ord(ctrl.group(0)):04X} control)"
+                )
+            for match in LOCAL_BIDI_RULE_RE.finditer(line):
+                clause_prefix = re.split(r"[.;!]", line[: match.start()])[-1]
+                if _CLAUSE_NEGATION_RE.search(clause_prefix):
+                    continue
+                errors.append(
+                    f"{rel}:{lineno}: local bidi contract violation (generated RTL-marker rule): {line.strip()[:120]}"
+                )
+
+
+def audit_local_preview_and_manual_contract(root: Path, tracked_files: list[Path], errors: list[str]) -> None:
+    """Require Zed preview gate references and reject retired checklist.py undo workflows in tracked local assets."""
+    for rel, text in _local_texts(root, tracked_files):
+        if rel in PREVIEW_GATE_REQUIRED_DOCS:
+            for token in PREVIEW_GATE_REQUIRED_TOKENS:
+                if token not in text:
+                    errors.append(
+                        f"{rel}: local preview gate contract violation (missing required reference {token!r})"
+                    )
+        for lineno, line in enumerate(text.splitlines(), start=1):
+            if LOCAL_RETIRED_UNDO_RE.search(line):
+                errors.append(
+                    f"{rel}:{lineno}: local preview/manual contract violation (retired checklist.py undo workflow): {line.strip()[:120]}"
+                )
+
+
+def audit_local_portable_preview_contract(root: Path, tracked_files: list[Path], errors: list[str]) -> None:
+    """Require split portable preview checks in local docs and reject live regressions to links_and_pdf_jumps."""
+    tracked_by_rel = {p.relative_to(root).as_posix(): p for p in tracked_files}
+    targets: list[tuple[str, str]] = list(_local_texts(root, tracked_files))
+    for web_rel in WEB_ASSET_PATHS:
+        web_path = tracked_by_rel.get(web_rel)
+        if web_path is not None and web_path.is_file():
+            try:
+                targets.append((web_rel, web_path.read_text(encoding="utf-8")))
+            except UnicodeDecodeError:
+                continue
+
+    for rel, text in targets:
+        if rel in PREVIEW_GATE_REQUIRED_DOCS:
+            for token in PREVIEW_SPLIT_REQUIRED_TOKENS:
+                if token not in text:
+                    errors.append(
+                        f"{rel}: local portable preview contract violation (missing required check reference {token!r})"
+                    )
+        for lineno, line in enumerate(text.splitlines(), start=1):
+            for match in LEGACY_COMBINED_PREVIEW_CHECK_RE.finditer(line):
+                before = re.split(r"[.;!]", line[: match.start()])[-1]
+                after = re.split(r"[.;!]", line[match.end() :])[0]
+                clause = f"{before} {after}"
+                if _HISTORICAL_PRESERVATION_RE.search(clause):
+                    continue
+                errors.append(
+                    f"{rel}:{lineno}: local portable preview contract violation (retired combined links_and_pdf_jumps check): {line.strip()[:120]}"
+                )
 
 
 def sha256_file(path: Path) -> str:
@@ -244,6 +396,71 @@ def audit_pinned_urls(root: Path, files: list[Path], manifest: dict | None, vers
                     errors.append(f"{rel}:{idx}: outdated release archive reference {ref!r} (expected {tag!r}): {m.group(0)}")
 
 
+WEB_ASSET_PATHS: tuple[str, ...] = (
+    "assets/web-skill/SKILL.md",
+    "assets/STUDY_PLAN_GEMINI.md",
+    "assets/STUDY_PLAN_BASIC_CHAT.md",
+)
+
+WEB_ASSET_BIDI_CONTROL_RE = re.compile(r"[\u200e\u200f\u2066-\u2069]")
+
+WEB_ASSET_STALE_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\bchoose\s+80/20\b", re.I), "stale selectable 80/20 vs Excellence strategy prompt"),
+    (re.compile(r"\b(?:80/20|excellence)\s+strategy\b", re.I), "stale selectable strategy terminology"),
+    (re.compile(r"\bcustom\s+mix\b", re.I), "stale custom mixed-language prompt"),
+    (re.compile(r"\bhow\s+to\s+handle\s+technical\s+vocabulary\b", re.I), "stale mixed-language technical vocabulary follow-up"),
+    (
+        re.compile(r"\b(?:insert|emit|add|use|wrap\s+with)\s+(?:unicode\s+)?(?:rlm|lrm|lri|rli|fsi|pdi)\b", re.I),
+        "stale generated Unicode bidi marker rule",
+    ),
+    (re.compile(r"\bexplicit\s+undo\b", re.I), "stale explicit undo workflow rule"),
+)
+
+WEB_ASSET_REQUIRED_MARKERS: tuple[tuple[str, str], ...] = (
+    ("essential", "Essential (80/20) progressive section"),
+    ("road to excellence", "Road to Excellence progressive section"),
+    ("milestone", "manual Essential milestone checkbox"),
+    ("zero prior knowledge", "zero-prior-knowledge default"),
+    ("missing foundation", "inline missing-foundation callout"),
+    ("disjoint", "disjoint targeted prerequisite reading"),
+    ("reading minimality", "independent reading-minimality challenge"),
+    ("verbatim", "verbatim original source titles/labels"),
+    ("arabic, english, or french", "standalone Arabic, English, or French language rule"),
+    ("bidi", "zero generated Unicode bidi controls rule"),
+    ("44", "phone-width (~44 char) wrapped mobile checklist rule"),
+    ("unicode math", "Unicode math + inline code rule"),
+    ("zed", "Zed Markdown preview target and Arabic formatting"),
+    ("unverified", "honest unverified live Zed preview disclosure"),
+)
+
+
+def audit_web_assets(root: Path, tracked_files: list[Path], errors: list[str]) -> None:
+    """Audit tracked web/chat assets for Track 2 parity and zero stale regressions."""
+    tracked_by_rel = {p.relative_to(root).as_posix(): p for p in tracked_files}
+    for rel in WEB_ASSET_PATHS:
+        path = tracked_by_rel.get(rel)
+        if path is None or not path.is_file():
+            errors.append(f"Missing tracked web/chat asset: {rel}")
+            continue
+        try:
+            text = path.read_text(encoding="utf-8")
+        except UnicodeDecodeError:
+            errors.append(f"{rel}: non-UTF-8 web/chat asset")
+            continue
+
+        for lineno, line in enumerate(text.splitlines(), start=1):
+            if WEB_ASSET_BIDI_CONTROL_RE.search(line):
+                errors.append(f"{rel}:{lineno}: literal Unicode bidi control character is forbidden in web/chat assets")
+            for pattern, label in WEB_ASSET_STALE_PATTERNS:
+                if pattern.search(line):
+                    errors.append(f"{rel}:{lineno}: {label}: {line.strip()[:120]}")
+
+        lowered = text.lower()
+        for token, description in WEB_ASSET_REQUIRED_MARKERS:
+            if token not in lowered:
+                errors.append(f"{rel}: missing required Track 2 directive ({description}): expected {token!r}")
+
+
 def audit_dist_dir(root: Path, dist_dir: Path, manifest: dict, version: str, errors: list[str]) -> None:
     declared = manifest.get("files", {})
     release_cfg = manifest.get("release", {})
@@ -400,8 +617,16 @@ def main(argv: list[str] | None = None) -> int:
     if version:
         audit_pinned_urls(root, files, manifest, version, errors)
 
+    audit_web_assets(root, tracked_files, errors)
+
     if args.dist_dir and manifest and version:
         audit_dist_dir(root, Path(args.dist_dir).resolve(), manifest, version, errors)
+
+    audit_local_strategy_contract(root, tracked_files, errors)
+    audit_local_language_contract(root, tracked_files, errors)
+    audit_local_bidi_contract(root, tracked_files, errors)
+    audit_local_preview_and_manual_contract(root, tracked_files, errors)
+    audit_local_portable_preview_contract(root, tracked_files, errors)
 
     # License consistency checks
     license_path = root / "LICENSE"

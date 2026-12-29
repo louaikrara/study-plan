@@ -1,19 +1,52 @@
 Linear Algebra
-
 Revision: 1
 
-1. Vectors
+============================
+Essential — 80/20
+============================
 
+1. Vectors
 1/1 exams · Basis test 1×
 
-- [ ] T01 Read ch 1 (vectors).md — Key Definitions
-- [ ] T02 Solve ch 1 (vectors).md — Exercise 1.1
-- [ ] T03 Solve exam-2025.md — Question 1
+[ ] T01 Read — Key Definitions
+  notes/ch 1 (vectors).md
+
+[ ] T02 Solve — Ex 1.1
+  notes/ch 1 (vectors).md
+
+[ ] T03 Solve — Question 1, Basis test
+  exams/exam-2025.md
 
 2. Matrices
-
 1/1 exams · Parameter-dependent systems 1×
 
-- [ ] T04 Read ch 2 — matrices.md — Key Methods
-- [ ] T05 Solve ch 2 — matrices.md — Exercise 2.1
-- [ ] T06 Solve exam-2025-question-2.md — Question 2
+[ ] T04 Read — Key Methods
+  notes/ch 2 — matrices.md
+
+[ ] T05 Solve — Ex 2.1
+  notes/ch 2 — matrices.md
+
+[ ] T06 Solve — Question 2,
+    Parameter-dependent systems
+  exams/exam-2025-question-2.md
+
+----------------------------
+[ ] Essential — 80/20 complete
+    Stop here or continue below.
+----------------------------
+
+============================
+Beyond 80/20 — Road to Excellence
+============================
+
+3. Vectors
+1/1 exams · Basis test 1×
+
+[ ] T07 Solve — Ex 1.2
+  notes/ch 1 (vectors).md
+
+4. Matrices
+1/1 exams · Parameter-dependent systems 1×
+
+[ ] T08 Solve — Ex 2.2
+  notes/ch 2 — matrices.md

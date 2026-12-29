@@ -36,7 +36,7 @@ MATERIAL_CHANGE_KINDS: frozenset[str] = frozenset({
     "scope", "priority_order", "held_set", "answer_content", "core_membership",
     "instructional_method", "core_task_duration", "deadline_reduction_dropping_core",
     "generate_solutions", "edit_solutions", "source_added", "source_changed",
-    "source_removed", "first_past_paper", "exam_guidance", "strategy",
+    "source_removed", "first_past_paper", "exam_guidance", "mastered_topics",
 })
 LIGHTWEIGHT_CHANGE_KINDS: frozenset[str] = frozenset({
     "checkbox_sync", "rename", "window_move", "layout_refresh", "disable_solutions",
@@ -58,7 +58,7 @@ _MATERIAL_REASONS: dict[str, str] = {
     "source_removed": "removed source retires stale claims",
     "first_past_paper": "first past paper transitions evidence regime and priorities",
     "exam_guidance": "exam guidance change alters priorities or scope",
-    "strategy": "strategy change alters core/optional selection and coverage",
+    "mastered_topics": "newly declared mastered topic rebuilds affected plan sections",
 }
 _ESCALATION_EFFECTS: tuple[tuple[str, str], ...] = (
     ("coverage_changed", "lightweight change alters coverage; escalated to material"),
@@ -87,6 +87,8 @@ def _norm_kind(raw: Any) -> str | None:
         "answer_disable": "disable_solutions",
         "deadline_reduction": "deadline_reduction_dropping_core",
         "guidance": "exam_guidance",
+        "mastered_topic": "mastered_topics",
+        "mastered": "mastered_topics",
     }
     return aliases.get(kind, kind)
 
@@ -170,6 +172,17 @@ def _delta_of(previous: dict[str, Any], current: dict[str, Any], delta: dict[str
     }
 
 
+def _mastered_topic_set(doc: Any) -> set[str]:
+    if not isinstance(doc, dict):
+        return set()
+    raw = doc.get("mastered_topics")
+    if isinstance(raw, str):
+        return {part.strip().casefold() for part in re.split(r"[,;\n]+", raw) if part.strip() and part.strip().casefold() not in {"none", "n/a", "no"}}
+    if isinstance(raw, (list, tuple, set)):
+        return {str(item).strip().casefold() for item in raw if isinstance(item, str) and item.strip()}
+    return set()
+
+
 def build_update_plan(
     previous_inventory: dict[str, Any] | None = None,
     current_inventory: dict[str, Any] | None = None,
@@ -178,6 +191,8 @@ def build_update_plan(
     changes: list[Any] | None = None,
     completed_task_ids: Any = None,
     effects: dict[str, Any] | None = None,
+    previous_profile: dict[str, Any] | None = None,
+    current_profile: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build the smallest-refresh plan from an inventory delta plus explicit changes (D15, E02)."""
     previous = previous_inventory or {}
@@ -210,6 +225,9 @@ def build_update_plan(
         derived_kinds.append("source_removed")
     if eff_delta["renamed"]:
         derived_kinds.append("rename")
+    if previous_profile is not None or current_profile is not None:
+        if _mastered_topic_set(current_profile) - _mastered_topic_set(previous_profile):
+            derived_kinds.append("mastered_topics")
 
     classification = classify_update(list(changes or []) + derived_kinds, effects=effects)
     is_material = classification["classification"] == "material"
@@ -748,7 +766,7 @@ def build_handoff(root: str | Path, **fields: Any) -> dict[str, Any]:
     remaining_text = f"{remaining} min" if isinstance(remaining, int) else "unavailable"
 
     approved: dict[str, Any] = {}
-    keys = ["strategy", "execution", "output_language", "final_check_policy", "max_workers", "retry_limit"]
+    keys = ["execution", "output_language", "final_check_policy", "max_workers", "retry_limit"]
     if not module_plan:
         keys.extend(["solution_depth", "answer_visibility", "render_retention"])
     for key in keys:
@@ -1279,10 +1297,14 @@ def rescan_and_plan(root: str | Path, *, final_check_policy: str = "automatic") 
     state_dir = canonical / subject_state.STATE_DIR_NAME
     previous = _read_json(state_dir / "inventory.json") or {}
     profile = _read_json(state_dir / "student-profile.json") or {}
+    plan_doc = _read_json(state_dir / "planning" / "study-plan.json") or {}
     completed = [str(x) for x in (profile.get("completed") or ()) if isinstance(x, str)]
     current = inventory_mod.scan_inventory(canonical, write=False)
-    plan = build_update_plan(previous, current, completed_task_ids=completed)
-    with subject_state.preserve_update(canonical) if not current["unchanged"] else nullcontext():
+    changes: list[str] = []
+    if _mastered_topic_set(profile) - _mastered_topic_set(plan_doc):
+        changes.append("mastered_topics")
+    plan = build_update_plan(previous, current, changes=changes, completed_task_ids=completed)
+    with subject_state.preserve_update(canonical) if (not current["unchanged"] or changes) else nullcontext():
         result = apply_update_plan(canonical, plan, final_check_policy=final_check_policy)
         inventory_mod.save_inventory(canonical, current)
         return result

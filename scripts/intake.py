@@ -10,8 +10,9 @@ from pathlib import Path
 from typing import Any
 
 try:
-    from scripts import subject_state
+    from scripts import markdown_lint, subject_state
 except ImportError:
+    import markdown_lint
     import subject_state
 
 INTAKE_MAP_FILENAME = "intake-map.json"
@@ -575,18 +576,20 @@ def build_intake_form(
         suppressed.append({"key": key, "reason": reason})
 
     reused_keys: list[str] = []
+    disclosures: list[str] = []
+    legacy_lang = markdown_lint.resolve_legacy_language(
+        prof.get("output_language"),
+        prof.get("language_mix_instructions"),
+    )
+    if legacy_lang["disclosure"]:
+        disclosures.append(str(legacy_lang["disclosure"]))
     settled_roles = prof.get("role_selections")
     if not isinstance(settled_roles, dict):
         settled_roles = prof.get("roles") if isinstance(prof.get("roles"), dict) else {}
 
     def is_settled(key: str) -> bool:
         if key == "output_language":
-            val = prof.get("output_language")
-            if val is None or val == "":
-                return False
-            if val == "custom" and not _clean_text(prof.get("language_mix_instructions")):
-                return False
-            return True
+            return bool(legacy_lang["resolved"])
         if key in prof and prof[key] is not None:
             if isinstance(prof[key], str) and not prof[key].strip():
                 return False
@@ -811,21 +814,6 @@ def build_intake_form(
         ))
 
     # Study preferences and exam guidance.
-    if is_settled("strategy"):
-        record_reused("strategy")
-    else:
-        questions.append(_make_question(
-            key="strategy",
-            section="Study preferences and exam guidance",
-            prompt="Study strategy?",
-            kind="single_choice",
-            options=_choice_options([
-                ("A", "80/20", "A"),
-                ("B", "Excellence", "B"),
-            ]),
-            default=None,
-            required=True,
-        ))
     if is_settled("execution"):
         record_reused("execution")
     else:
@@ -847,13 +835,12 @@ def build_intake_form(
         questions.append(_make_question(
             key="output_language",
             section="Study preferences and exam guidance",
-            prompt="Output language? (If D, include mixing instructions.)",
+            prompt="Output language?",
             kind="single_choice",
             options=_choice_options([
                 ("A", "Arabic", "arabic"),
                 ("B", "English", "english"),
                 ("C", "French", "french"),
-                ("D", "Custom mix", "custom"),
             ]),
             default=None,
             required=True,
@@ -960,6 +947,7 @@ def build_intake_form(
         "follow_up_required": bool(ordered),
         "defaults_summary": defaults_summary,
         "limitations": limitations,
+        "disclosures": disclosures,
     }
 
     if persist and root is not None:
@@ -1021,6 +1009,9 @@ def render_intake_form(form: dict[str, Any]) -> str:
     if form.get("promised_future_exams"):
         lines.append("")
         lines.append("Future exam upload noted; exam-reader questions are deferred until papers arrive.")
+    for disc in form.get("disclosures") or []:
+        lines.append("")
+        lines.append(f"Note: {disc}")
 
     return "\n".join(lines) + "\n"
 
@@ -1076,9 +1067,10 @@ _CLAUSE_PREFIX_RE = (
     r"accept\s+(?:all|defaults?|suggestions?|suggested(?:\s+roles?)?)|(?:use|keep)\s+suggestions?|suggestions?\s+ok|"
     r"no\s+(?:previous|past)\s+(?:exams?|papers?)|no\s+exams?|without\s+(?:previous\s+|past\s+)?exams?|"
     r"will\s+upload|promise[sd]?|plan\s+to\s+upload|"
-    r"module(?:\s+name)?|subject|strategy|execution|output\s+language|language|mix(?:ing)?|"
+    r"module(?:\s+name)?|subject|execution|output\s+language|language|mix(?:ing)?|"
     r"professor(?:\s+messages?)?|instructor(?:\s+messages?)?|announcements?|hints?|"
     r"scope(?:\s+topics?)?|topics?|exclusions?|exclud(?:e|ed)|exam\s+format|format|continuity|"
+    r"mastered(?:\s+topics?)?|(?:i\s+)?already\s+(?:know|mastered|understand|learned|covered)|"
     r"override\s+|"
     r"course[_\s]reader|td[/_\s]?tp[_\s]reader|td[/\s]tp|td[_\s]reader|tp[_\s]reader|"
     r"exam[_\s]reader|difficult[_\s]scan|scan[_\s]reader|independent\s+reviewer|reviewer|final[_\s]checker|checker|"
@@ -1165,22 +1157,16 @@ def _parse_model_effort(raw: str, catalog: list[dict[str, Any]]) -> Any:
     return {"model_id": model_tok, "effort": effort}
 
 
-def _parse_language(raw: str) -> tuple[str, str | None]:
+def _parse_language(raw: str) -> str | None:
     text = raw.strip()
     low = text.casefold()
-    if low in {"a", "arabic", "ar", "العربية"}:
-        return ("arabic", None)
-    if low in {"b", "english", "en"}:
-        return ("english", None)
-    if low in {"c", "french", "fr", "français", "francais"}:
-        return ("french", None)
-    if low in {"d", "custom", "custom mix", "mix", "mixed"}:
-        return ("custom", None)
-    m_custom = re.match(r"^(?:d|custom(?:\s+mix)?|mix(?:ed)?)\s*[:\-]?\s+(.+)$", text, re.I)
-    if m_custom:
-        instr = m_custom.group(1).strip()
-        return ("custom", instr or None)
-    return ("custom", text or None)
+    if low in {"a", "arabic", "ar", "العربية", "عربي"}:
+        return "arabic"
+    if low in {"b", "english", "en", "الإنجليزية"}:
+        return "english"
+    if low in {"c", "french", "fr", "français", "francais", "الفرنسية"}:
+        return "french"
+    return None
 
 
 def _parse_option_value(q: dict[str, Any], raw: str) -> Any:
@@ -1257,6 +1243,29 @@ def _split_reply_clauses(reply_text: str) -> tuple[list[str], bool]:
     return (clauses, apply_defaults)
 
 
+def _normalize_mastered_topics(raw: Any) -> list[str]:
+    if raw is None:
+        return []
+    items: list[str] = []
+    if isinstance(raw, str):
+        items = [part.strip() for part in re.split(r"[,;\n]+", raw)]
+    elif isinstance(raw, (list, tuple, set)):
+        for entry in raw:
+            if isinstance(entry, str):
+                items.extend(part.strip() for part in re.split(r"[,;\n]+", entry))
+    result: list[str] = []
+    seen: set[str] = set()
+    for item in items:
+        cleaned = " ".join(item.split()).strip().rstrip(".")
+        if not cleaned or cleaned.casefold() in {"none", "n/a", "no", "null"}:
+            continue
+        norm = cleaned.casefold()
+        if norm not in seen:
+            seen.add(norm)
+            result.append(cleaned)
+    return result
+
+
 def _match_natural_language(clause: str, catalog: list[dict[str, Any]]) -> list[tuple[str, Any]]:
     pairs: list[tuple[str, Any]] = []
 
@@ -1274,15 +1283,9 @@ def _match_natural_language(clause: str, catalog: list[dict[str, Any]]) -> list[
 
     m_lang = re.match(r"^(?:output\s+)?language\s*[:=]?\s*(.+)$", clause, re.I)
     if m_lang:
-        lang_code, mix_instr = _parse_language(m_lang.group(1))
-        pairs.append(("output_language", lang_code))
-        if mix_instr is not None:
-            pairs.append(("language_mix_instructions", mix_instr))
-        return pairs
-
-    m_mix = re.match(r"^(?:language\s+)?mix(?:ing)?(?:\s+instructions?)?\s*[:=]?\s*(.+)$", clause, re.I)
-    if m_mix:
-        pairs.append(("language_mix_instructions", m_mix.group(1).strip()))
+        lang_code = _parse_language(m_lang.group(1))
+        if lang_code is not None:
+            pairs.append(("output_language", lang_code))
         return pairs
 
     m_cont = re.match(r"^(?:instructor\s+)?continuity\s*[:=]?\s*(.+)$", clause, re.I)
@@ -1300,6 +1303,17 @@ def _match_natural_language(clause: str, catalog: list[dict[str, Any]]) -> list[
         pairs.append(("exclusions", m_excl.group(1).strip()))
         return pairs
 
+    m_mastered = re.match(
+        r"^(?:mastered(?:\s+topics?)?\s*[:=]?\s*|(?:i\s+)?already\s+(?:know|mastered|understand|learned|covered)\s+)(.+)$",
+        clause,
+        re.I,
+    )
+    if m_mastered:
+        parsed_mastered = _normalize_mastered_topics(m_mastered.group(1))
+        if parsed_mastered:
+            pairs.append(("mastered_topics", parsed_mastered))
+        return pairs
+
     m_fmt = re.match(r"^(?:exam\s+)?format\s*[:=]?\s*(.+)$", clause, re.I)
     if m_fmt:
         val = m_fmt.group(1).strip().casefold()
@@ -1315,17 +1329,6 @@ def _match_natural_language(clause: str, catalog: list[dict[str, Any]]) -> list[
     m_scope = re.match(r"^(?:scope(?:\s+topics?)?|topics?)\s*[:=]?\s*(.+)$", clause, re.I)
     if m_scope:
         pairs.append(("scope_topics", m_scope.group(1).strip()))
-        return pairs
-
-    m_strat = re.match(r"^strategy\s*[:=]?\s*(.+)$", clause, re.I)
-    if m_strat:
-        val = m_strat.group(1).strip().casefold()
-        if val in {"a", "80/20", "strict 80/20", "triage"}:
-            pairs.append(("strategy", "A"))
-        elif val in {"b", "excellence"}:
-            pairs.append(("strategy", "B"))
-        else:
-            pairs.append(("strategy", m_strat.group(1).strip()))
         return pairs
 
     m_exec = re.match(r"^execution\s*[:=]?\s*(.+)$", clause, re.I)
@@ -1416,11 +1419,9 @@ def parse_intake_reply(
             key = num_to_key[num_match.group(1)]
             q = q_by_key[key]
             val = _parse_value_for_question(q, num_match.group(2), catalog)
-            if key == "output_language" and isinstance(val, tuple):
-                lang_code, mix_instr = val
-                record_explicit("output_language", lang_code)
-                if mix_instr is not None:
-                    record_explicit("language_mix_instructions", mix_instr)
+            if key == "output_language":
+                if val is not None:
+                    record_explicit("output_language", val)
             else:
                 record_explicit(key, val)
             continue
@@ -1435,6 +1436,14 @@ def parse_intake_reply(
     conflict_keys: set[str] = set()
 
     for key, vals in explicit_values.items():
+        if key == "mastered_topics":
+            merged_mastered = _normalize_mastered_topics(
+                list(_normalize_mastered_topics(prof.get("mastered_topics")))
+                + [item for val in vals for item in _normalize_mastered_topics(val)]
+            )
+            answers[key] = merged_mastered
+            explicit_keys.append(key)
+            continue
         unique_vals: list[Any] = []
         for val in vals:
             if val not in unique_vals:
@@ -1453,7 +1462,16 @@ def parse_intake_reply(
 
     # Reuse settled profile values for keys not explicitly overridden or conflicted.
     reused_keys: list[str] = []
+    disclosures: list[str] = []
+    legacy_lang = markdown_lint.resolve_legacy_language(
+        prof.get("output_language"),
+        prof.get("language_mix_instructions"),
+    )
+    if legacy_lang["disclosure"]:
+        disclosures.append(str(legacy_lang["disclosure"]))
     skip_profile_keys = {
+        "strategy",
+        "language_mix_instructions",
         "grants",
         "promised_future_uploads",
         "promised_future_exams",
@@ -1462,11 +1480,22 @@ def parse_intake_reply(
         "role_selections",
         "roles",
     }
+    if legacy_lang["migrated_from_custom"]:
+        skip_profile_keys.add("output_language")
     for key, val in prof.items():
         if key in skip_profile_keys or key in answers or key in conflict_keys:
             continue
         answers[key] = copy.deepcopy(val)
         reused_keys.append(key)
+    if (
+        legacy_lang["migrated_from_custom"]
+        and legacy_lang["resolved"]
+        and "output_language" not in answers
+        and "output_language" not in conflict_keys
+    ):
+        answers["output_language"] = legacy_lang["language"]
+        if "output_language" not in reused_keys:
+            reused_keys.append("output_language")
 
     # Apply defaults for non-required, non-conflicted unanswered questions when bulk accepted.
     defaulted_keys: list[str] = []
@@ -1530,7 +1559,7 @@ def parse_intake_reply(
                 resolved_copy["reuse_from"] = target_role
                 role_selections[rname] = resolved_copy
 
-    # Track unresolved required questions (including missing custom language mix instructions).
+    # Track unresolved required questions.
     unresolved_required: list[dict[str, Any]] = []
     for q in questions:
         key = q["key"]
@@ -1548,17 +1577,6 @@ def parse_intake_reply(
             "key": key,
             "number": q["number"],
             "prompt": q["prompt"],
-        })
-
-    if (
-        answers.get("output_language") == "custom"
-        and not _clean_text(answers.get("language_mix_instructions"))
-        and "language_mix_instructions" not in conflict_keys
-    ):
-        unresolved_required.append({
-            "key": "language_mix_instructions",
-            "number": key_to_num.get("output_language"),
-            "prompt": "Provide custom language mixing instructions.",
         })
 
     follow_ups_needed = [item["key"] for item in unresolved_required]
@@ -1610,6 +1628,7 @@ def parse_intake_reply(
         "fallbacks": copy.deepcopy(answers.get("fallbacks") or {}),
         "grants": grants,
         "consent": consent,
+        "disclosures": disclosures,
     }
 
 
@@ -2005,12 +2024,15 @@ def validate_model_and_consent(
             })
         effective_workers = max(0, min(requested_workers, effective_cap))
 
+    sel_legacy_lang = markdown_lint.resolve_legacy_language(
+        selections.get("output_language"),
+        selections.get("language_mix_instructions"),
+    )
+    eff_output_lang = sel_legacy_lang["language"] if sel_legacy_lang["resolved"] else selections.get("output_language")
     effective_settings = {
         "module_name": selections.get("module_name") or selections.get("subject"),
-        "strategy": selections.get("strategy"),
         "execution": selections.get("execution"),
-        "output_language": selections.get("output_language"),
-        "language_mix_instructions": selections.get("language_mix_instructions"),
+        "output_language": eff_output_lang,
         "professor_messages": selections.get("professor_messages", "none"),
         "scope_topics": selections.get("scope_topics", "confirmed_syllabus"),
         "exclusions": selections.get("exclusions", "none"),
@@ -2023,6 +2045,8 @@ def validate_model_and_consent(
 
     if has_exams:
         effective_settings["instructor_continuity"] = selections.get("instructor_continuity", "unknown")
+    if "mastered_topics" in selections:
+        effective_settings["mastered_topics"] = _normalize_mastered_topics(selections.get("mastered_topics"))
 
     return {
         "ok": len(blockers) == 0,

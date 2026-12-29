@@ -71,7 +71,12 @@ SIMPLIFIED_CHALLENGE_AREAS: tuple[str, ...] = (
     "td_tp_transfer",
     "source_locations",
     "evidence_gaps",
-    "strategy_fit",
+    "reading_minimality",
+)
+READING_MINIMALITY_CHECKS: tuple[str, ...] = (
+    "shorten_passage",
+    "remove_unneeded_reading",
+    "replace_with_tighter_passage",
 )
 RETIRED_PLANNING_TASK_KINDS: frozenset[str] = frozenset({
     "diagnostic",
@@ -576,6 +581,60 @@ def _validate_complete_draft(draft: Any, *, simplified_planning: bool = False) -
     return draft
 
 
+def _draft_sources(draft: dict[str, Any]) -> list[dict[str, Any]]:
+    plan = draft.get("study_plan")
+    return [plan, draft] if isinstance(plan, dict) else [draft]
+
+
+def _draft_tasks(source: dict[str, Any]) -> list[dict[str, Any]]:
+    groups = [source] + list(source.get("core_topics") or ()) + list(source.get("optional_topics") or ())
+    return [task for group in groups if isinstance(group, dict) for key in ("tasks", "optional_tasks")
+            for task in group.get(key) or () if isinstance(task, dict)]
+
+
+def _extract_reading_justifications(draft: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """Collect private reading justifications from a draft/study_plan for independent review."""
+    out: dict[str, dict[str, Any]] = {}
+    for src in _draft_sources(draft):
+        raw_map = src.get("reading_justifications")
+        if isinstance(raw_map, dict):
+            for tid, entry in raw_map.items():
+                if isinstance(tid, str) and tid.strip() and isinstance(entry, dict):
+                    key = tid.strip()
+                    out.setdefault(key, {
+                        "task_id": key,
+                        "needed_by_task_ids": list(entry.get("needed_by_task_ids") or ()),
+                        "without_it": str(entry.get("without_it") or "").strip(),
+                    })
+        for t in _draft_tasks(src):
+            if str(t.get("kind") or "").strip().casefold() != "read":
+                continue
+            tid = str(t.get("id") or "").strip()
+            just = t.get("justification") if isinstance(t.get("justification"), dict) else {}
+            if not tid:
+                raise ReviewerValidationError(["Every reading must have a task ID for the minimality audit"])
+            needed = just.get("needed_by_task_ids")
+            if needed is None:
+                needed = t.get("needed_by_task_ids")
+            if needed is None and tid in out:
+                needed = out[tid].get("needed_by_task_ids")
+            without_it = just.get("without_it")
+            if without_it is None:
+                without_it = t.get("without_it")
+            if without_it is None and tid in out:
+                without_it = out[tid].get("without_it")
+            out[tid] = {
+                "task_id": tid,
+                "topic_id": t.get("topic_id"),
+                "source_locator": t.get("source_locator"),
+                "pages": copy.deepcopy(t.get("pages")),
+                "passage_label": t.get("passage_label"),
+                "needed_by_task_ids": list(needed or ()),
+                "without_it": str(without_it or "").strip(),
+            }
+    return out
+
+
 def prepare_reviewer_bundle(
     root: str | Path,
     *,
@@ -625,6 +684,39 @@ def prepare_reviewer_bundle(
         raise ReviewerBundleError("Independent reviewer cannot share the planner's context.")
 
     sanitized_draft, stripped_fields = _strip_self_evaluation(draft)
+    reading_justifications = _extract_reading_justifications(sanitized_draft)
+
+    review_instructions: dict[str, Any] = {
+        "challenge_areas": list(SIMPLIFIED_CHALLENGE_AREAS if is_simplified else CHALLENGE_AREAS),
+        "family_formation_audit": {
+            "enabled": True,
+            "same_reviewer": True,
+            "required_checks": list(FAMILY_AUDIT_CHECKS),
+            "trace_core_families_to_task_or_gap": True,
+            "sample_excluded_and_merged_evidence": True,
+            "instructions": (
+                "Independently audit family formation against raw, excluded, and merged source "
+                "subparts. Check for false merges, missed variants, old-syllabus weighting, "
+                "denominator membership errors, and missed TD/TP transformations. Do not spawn "
+                "a separate agent for this audit."
+            ),
+        },
+        "finding_schema": list(SIMPLIFIED_FINDING_REQUIRED_FIELDS if is_simplified else FINDING_REQUIRED_FIELDS),
+        "require_checked_evidence_on_clean_review": True,
+        "preserve_instructor_conventions": True,
+        "do_not_rewrite_plan": True,
+    }
+    if is_simplified:
+        review_instructions["reading_minimality_audit"] = {
+            "enabled": True,
+            "same_reviewer": True,
+            "required_checks": list(READING_MINIMALITY_CHECKS),
+            "instructions": (
+                "Challenge every reading task justification (needed_by_task_ids and without_it). "
+                "Test whether each reading can be shortened, removed, or replaced with a tighter "
+                "passage or worked example while still teaching every required step."
+            ),
+        }
 
     bundle: dict[str, Any] = {
         "schema_version": REVIEW_FLOW_SCHEMA_VERSION,
@@ -647,28 +739,11 @@ def prepare_reviewer_bundle(
         "draft": sanitized_draft,
         "mock": None if is_simplified else (copy.deepcopy(mock) if mock is not None else None),
         "rubric": copy.deepcopy(rubric) if rubric is not None else None,
-        "review_instructions": {
-            "challenge_areas": list(SIMPLIFIED_CHALLENGE_AREAS if is_simplified else CHALLENGE_AREAS),
-            "family_formation_audit": {
-                "enabled": True,
-                "same_reviewer": True,
-                "required_checks": list(FAMILY_AUDIT_CHECKS),
-                "trace_core_families_to_task_or_gap": True,
-                "sample_excluded_and_merged_evidence": True,
-                "instructions": (
-                    "Independently audit family formation against raw, excluded, and merged source "
-                    "subparts. Check for false merges, missed variants, old-syllabus weighting, "
-                    "denominator membership errors, and missed TD/TP transformations. Do not spawn "
-                    "a separate agent for this audit."
-                ),
-            },
-            "finding_schema": list(SIMPLIFIED_FINDING_REQUIRED_FIELDS if is_simplified else FINDING_REQUIRED_FIELDS),
-            "require_checked_evidence_on_clean_review": True,
-            "preserve_instructor_conventions": True,
-            "do_not_rewrite_plan": True,
-        },
+        "review_instructions": review_instructions,
         "recorded_at": _utc_now(),
     }
+    if is_simplified or reading_justifications:
+        bundle["reading_justifications"] = reading_justifications
 
     if write:
         plan_dir = subject_state.ensure_state_dir(canonical_root) / "planning"
@@ -705,11 +780,79 @@ def _validate_evidence_item(item: Any) -> bool:
     return False
 
 
+def _require_reading_evidence(draft: dict[str, Any]) -> None:
+    sources = _draft_sources(draft)
+    tasks = [task for source in sources for task in _draft_tasks(source)]
+    ids = {task["id"] for task in tasks if task.get("id")}
+    evidence = _extract_reading_justifications(draft)
+    missing = {tid for tid, entry in evidence.items() if not synthesis.reading_evidence_complete(tid, entry, ids)}
+    # JSON stores separate copies of each reading in the index, task list and topic blocks.
+    for source in sources:
+        for tid, entry in (source.get("reading_justifications") or {}).items():
+            if not isinstance(entry, dict) or not synthesis.reading_evidence_complete(tid, entry, ids):
+                missing.add(tid)
+    for task in tasks:
+        tid = task.get("id")
+        if tid in evidence and isinstance(task.get("justification"), dict):
+            if not synthesis.reading_evidence_complete(tid, task["justification"], ids):
+                missing.add(tid)
+    if missing:
+        raise ReviewerValidationError([
+            "Resolve passage-specific without_it and needed_by_task_ids before approval: " + ", ".join(sorted(missing))
+        ])
+
+
+def _audit_checks(name: str, raw: Any, checks: tuple[str, ...], required: bool, errors: list[str]) -> list[str]:
+    if raw is None:
+        if required:
+            errors.append(f"Missing required {name} checks: " + ", ".join(checks))
+        return list(checks)
+    if not isinstance(raw, dict):
+        errors.append(f"'{name}' must be an object mapping audit checks to concrete notes.")
+        return list(checks)
+    missing = []
+    for check in checks:
+        if not _validate_evidence_item(raw.get(check)):
+            missing.append(check)
+            if required or check in raw:
+                errors.append(f"{name}.{check} must contain concrete evidence.")
+    return missing
+
+
+def _review_draft(root: Path, draft: dict[str, Any] | None) -> dict[str, Any]:
+    if draft is not None:
+        if not isinstance(draft, dict):
+            raise ValueError("Review draft must be an object")
+        return draft
+    planning = root / subject_state.STATE_DIR_NAME / "planning"
+    for name in ("reviewer-bundle.json", "study-plan.json"):
+        path = planning / name
+        if path.is_file():
+            doc = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(doc, dict):
+                raise ValueError(f"Invalid review context in {name}")
+            if name == "reviewer-bundle.json":
+                context = doc.get("draft")
+                if not isinstance(context, dict):
+                    raise ValueError("Saved reviewer bundle lacks a draft")
+                if doc.get("planning_mode") == "simplified":
+                    return {**context, "planning_mode": "simplified"}
+                return context
+            return doc
+    return {}
+
+
+def _simplified(draft: dict[str, Any]) -> bool:
+    return any(str(doc.get("planning_mode")).strip().casefold() == "simplified" for doc in _draft_sources(draft))
+
+
 def validate_reviewer_output(
     output: dict[str, Any],
     *,
     require_family_audit: bool = False,
     required_family_checks: tuple[str, ...] | list[str] | None = None,
+    require_reading_minimality: bool = False,
+    draft: dict[str, Any] | None = None,
     budget_free: bool = False,
     raise_on_error: bool = False,
 ) -> dict[str, Any]:
@@ -724,12 +867,16 @@ def validate_reviewer_output(
             "findings": [],
             "checked_evidence": [],
             "missing_family_checks": list(required_family_checks or FAMILY_AUDIT_CHECKS),
+            "missing_reading_minimality_checks": list(READING_MINIMALITY_CHECKS),
             "stated_limits": [],
         }
         if raise_on_error:
             raise ReviewerValidationError(errors)
         return res
 
+    if draft:
+        budget_free = budget_free or _simplified(draft)
+        require_reading_minimality |= budget_free and bool(_extract_reading_justifications(draft))
     req_fields = SIMPLIFIED_FINDING_REQUIRED_FIELDS if budget_free else FINDING_REQUIRED_FIELDS
     raw_findings = output.get("findings")
     norm_findings: list[dict[str, Any]] = []
@@ -755,6 +902,10 @@ def validate_reviewer_output(
                     errors.append(f"Duplicate finding id: {fid!r}.")
                 else:
                     seen_ids.add(fid)
+            if budget_free and str(item.get("area") or "").strip().casefold() == "strategy_fit":
+                errors.append(
+                    f"findings[{idx}] ({fid or 'no-id'}) uses retired area 'strategy_fit'; use 'reading_minimality'."
+                )
             norm_findings.append(copy.deepcopy(item))
 
     raw_evidence = output.get("checked_evidence")
@@ -774,27 +925,17 @@ def validate_reviewer_output(
 
     checks_to_verify = tuple(required_family_checks) if required_family_checks is not None else FAMILY_AUDIT_CHECKS
     raw_fa = output.get("family_audit")
-    missing_family_checks: list[str] = []
-    if raw_fa is not None and not isinstance(raw_fa, dict):
-        errors.append("'family_audit' must be an object mapping audit checks to concrete notes.")
-        missing_family_checks = list(checks_to_verify)
-    elif isinstance(raw_fa, dict):
-        for check in checks_to_verify:
-            val = raw_fa.get(check)
-            if isinstance(val, dict):
-                ok = _validate_evidence_item(val)
-            else:
-                ok = _is_concrete_text(val) and len(str(val).strip()) >= 8
-            if not ok:
-                missing_family_checks.append(check)
-                if check in raw_fa or require_family_audit:
-                    errors.append(f"family_audit.{check} must contain concrete evidence.")
-    else:
-        missing_family_checks = list(checks_to_verify)
-        if require_family_audit:
-            errors.append(
-                "Missing required family_audit checks: " + ", ".join(missing_family_checks)
-            )
+    missing_family_checks = _audit_checks("family_audit", raw_fa, checks_to_verify, require_family_audit, errors)
+    raw_rm = output.get("reading_minimality_audit")
+    missing_rm_checks = _audit_checks(
+        "reading_minimality_audit", raw_rm, READING_MINIMALITY_CHECKS, require_reading_minimality, errors
+    )
+
+    if draft and require_reading_minimality and not raw_findings:
+        try:
+            _require_reading_evidence(draft)
+        except ReviewerValidationError as exc:
+            errors.extend(exc.errors)
 
     raw_limits = output.get("limits")
     if isinstance(raw_limits, str) and raw_limits.strip():
@@ -812,6 +953,8 @@ def validate_reviewer_output(
         "checked_evidence": norm_evidence,
         "family_audit": copy.deepcopy(raw_fa) if isinstance(raw_fa, dict) else {},
         "missing_family_checks": missing_family_checks,
+        "reading_minimality_audit": copy.deepcopy(raw_rm) if isinstance(raw_rm, dict) else {},
+        "missing_reading_minimality_checks": missing_rm_checks,
         "stated_limits": stated_limits,
     }
     if raise_on_error and errors:
@@ -979,11 +1122,11 @@ def record_adjudication(
         checkpoints.require_parent_writer(owner_role, "adjudication decisions")
 
     canonical_root = subject_state.resolve_subject_root(root)
-    is_budget_free = bool(
-        budget_free
-        or (isinstance(draft, dict) and str(draft.get("planning_mode") or "").strip().casefold() == "simplified")
+    context = _review_draft(canonical_root, draft)
+    is_budget_free = budget_free or _simplified(context)
+    validated = validate_reviewer_output(
+        review_output, draft=context, budget_free=is_budget_free, raise_on_error=True
     )
-    validated = validate_reviewer_output(review_output, budget_free=is_budget_free, raise_on_error=True)
     finding_ids = [str(f["id"]).strip() for f in validated["findings"]]
     finding_set = set(finding_ids)
 
@@ -1068,6 +1211,9 @@ def record_adjudication(
         next_action = "proceed_to_plan_approval"
         target_role = None
 
+    if is_budget_free and finding_ids and not requires_rereview:
+        _require_reading_evidence(context)
+
     target_revision = (
         next_revision
         if next_revision is not None
@@ -1082,6 +1228,7 @@ def record_adjudication(
         "clean_review": validated["clean_review"],
         "decisions": norm_decisions,
         "checked_evidence": validated["checked_evidence"],
+        "reading_minimality_audit": validated["reading_minimality_audit"],
         "recomputed_totals": recomputed_totals,
         "recomputed_marks": recomputed_marks,
         "traceability": traceability,
@@ -1340,6 +1487,13 @@ def require_verified_publication(base: Path, state: dict, profile: dict, plan: d
     if (not review.get("checked_evidence") or review.get("requires_rereview") is not False
             or route.get("draft_review_completed") is not True):
         raise ValueError("Publication requires independent draft review and adjudication")
+    if _simplified(plan) and _extract_reading_justifications(plan):
+        errors: list[str] = []
+        _audit_checks("reading_minimality_audit", review.get("reading_minimality_audit"),
+                      READING_MINIMALITY_CHECKS, True, errors)
+        if errors:
+            raise ValueError("Publication blocked: " + "; ".join(errors))
+        _require_reading_evidence(plan)
     if any(type(value) is not int or value != revision for value in (
         review.get("revision"), route.get("revision"), outcome.get("revision"), outcome.get("verified_revision")
     )):
@@ -1555,6 +1709,7 @@ def main(argv: list[str] | None = None) -> int:
     p_val = sub.add_parser("validate-review", help="Validate structured reviewer findings and checked_evidence.")
     p_val.add_argument("--root", default=None)
     p_val.add_argument("--review", required=True, help="Path or inline JSON for reviewer output.")
+    p_val.add_argument("--draft", help="Draft JSON (defaults to the saved reviewer bundle or study plan).")
     p_val.add_argument("--require-family-audit", action="store_true", dest="require_family_audit")
     p_val.add_argument("--budget-free", action="store_true", dest="budget_free")
     p_val.add_argument("--json", action="store_true", dest="as_json")
@@ -1643,6 +1798,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "validate-review":
             res = validate_reviewer_output(
                 _load_json_arg(args.review),
+                draft=_review_draft(root, _load_json_arg(args.draft)),
                 require_family_audit=bool(args.require_family_audit),
                 budget_free=bool(args.budget_free),
             )

@@ -55,34 +55,12 @@ class TestValidationAndRelease(unittest.TestCase):
         self.assertIn("AUDIT OK", res.stdout)
 
     def test_audit_repo_handles_non_ascii_tracked_paths(self) -> None:
-        raw = subprocess.run(
-            ["git", "ls-files", "-z", "--cached"],
-            cwd=ROOT,
-            capture_output=True,
-            check=True,
-        ).stdout
-        tracked = [p.decode("utf-8") for p in raw.split(b"\0") if p]
-        non_ascii = [p for p in tracked if not p.isascii()]
-        self.assertTrue(non_ascii, "Expected at least one non-ASCII tracked fixture path")
-
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp) / "repo"
-            for rel in tracked:
-                target = repo / rel
-                target.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(ROOT / rel, target)
-            subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
-            subprocess.run(["git", "add", "."], cwd=repo, check=True)
-
-            # Baseline check must count every tracked file including non-ASCII paths.
-            ok = subprocess.run(
-                [sys.executable, str(ROOT / "tools" / "audit_repo.py"), "--root", str(repo)],
-                cwd=repo,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-            )
+            tracked = self._copy_tracked_repo(repo)
+            non_ascii = [p for p in tracked if not p.isascii()]
+            self.assertTrue(non_ascii)
+            ok = self._run_repo_audit(repo)
             self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
             self.assertIn(f"checked {len(tracked)} files", ok.stdout)
 
@@ -93,73 +71,40 @@ class TestValidationAndRelease(unittest.TestCase):
                 sample_path.read_text(encoding="utf-8") + "\n" + "/".join(["", "home", "alice", "secret.txt"]) + "\n",
                 encoding="utf-8",
             )
-            bad = subprocess.run(
-                [sys.executable, str(ROOT / "tools" / "audit_repo.py"), "--root", str(repo)],
-                cwd=repo,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-            )
+            bad = self._run_repo_audit(repo)
             self.assertNotEqual(bad.returncode, 0, f"Forbidden pattern in {sample} must fail audit")
             self.assertIn(sample, bad.stderr)
 
     def test_audit_allows_untracked_local_metadata_but_flags_undeclared_tracked_and_helpers(self) -> None:
-        raw = subprocess.run(
-            ["git", "ls-files", "-z", "--cached"],
-            cwd=ROOT,
-            capture_output=True,
-            check=True,
-        ).stdout
-        tracked = [p.decode("utf-8") for p in raw.split(b"\0") if p]
-
-        def copy_tracked(dest: Path) -> None:
-            for rel in tracked:
-                target = dest / rel
-                target.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(ROOT / rel, target)
-            subprocess.run(["git", "init", "-q"], cwd=dest, check=True)
-            subprocess.run(["git", "add", "."], cwd=dest, check=True)
-
-        def run_audit(repo_dir: Path) -> subprocess.CompletedProcess[str]:
-            return subprocess.run(
-                [sys.executable, str(ROOT / "tools" / "audit_repo.py"), "--root", str(repo_dir)],
-                cwd=repo_dir,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-            )
-
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
 
             # Untracked local metadata outside packaged dirs must pass audit.
             r_meta = base / "untracked-meta"
-            copy_tracked(r_meta)
+            self._copy_tracked_repo(r_meta)
             (r_meta / ".scratch" / "v1.2.0").mkdir(parents=True)
             (r_meta / ".scratch" / "v1.2.0" / "notes.md").write_text("local scratch note\n", encoding="utf-8")
             (r_meta / "AGENTS.md").write_text("local agent instructions\n", encoding="utf-8")
             (r_meta / "docs" / "agents").mkdir(parents=True, exist_ok=True)
             (r_meta / "docs" / "agents" / "local.md").write_text("local doc note\n", encoding="utf-8")
-            ok = run_audit(r_meta)
+            ok = self._run_repo_audit(r_meta)
             self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
             self.assertIn("AUDIT OK", ok.stdout)
 
             # Untracked new runtime helper in scripts/ must still fail audit.
             r_helper = base / "untracked-helper"
-            copy_tracked(r_helper)
+            self._copy_tracked_repo(r_helper)
             (r_helper / "scripts" / "untracked_helper.py").write_text('"""Undeclared."""\n', encoding="utf-8")
-            bad_helper = run_audit(r_helper)
+            bad_helper = self._run_repo_audit(r_helper)
             self.assertNotEqual(bad_helper.returncode, 0, "Untracked runtime helper must fail audit")
             self.assertIn("untracked_helper.py", bad_helper.stderr)
 
             # Tracked undeclared file outside packaged dirs must fail audit.
             r_tracked = base / "tracked-undeclared"
-            copy_tracked(r_tracked)
+            self._copy_tracked_repo(r_tracked)
             (r_tracked / "NEW_TRACKED.md").write_text("undeclared tracked file\n", encoding="utf-8")
             subprocess.run(["git", "add", "NEW_TRACKED.md"], cwd=r_tracked, check=True)
-            bad_tracked = run_audit(r_tracked)
+            bad_tracked = self._run_repo_audit(r_tracked)
             self.assertNotEqual(bad_tracked.returncode, 0, "Tracked undeclared file must fail audit")
             self.assertIn("NEW_TRACKED.md", bad_tracked.stderr)
 
@@ -214,70 +159,46 @@ class TestValidationAndRelease(unittest.TestCase):
     def test_local_workflow_uses_module_outputs_without_legacy_planning_steps(self) -> None:
         skill = (ROOT / "SKILL.md").read_text(encoding="utf-8")
         outputs = (ROOT / "references/outputs.md").read_text(encoding="utf-8")
-        for retired in ("schedule.py", "mock_isolation.py", "availability-window schedules", "disable-solutions"):
+        for retired in ("schedule.py", "mock_isolation.py", "availability-window schedules", "disable-solutions", 'checklist.py" undo'):
             self.assertNotIn(retired, skill + outputs)
-        for operation in ("publish-module", "verify", "import-progress", "undo"):
+        for operation in ("publish-module", "verify", "import-progress"):
             self.assertIn(f'checklist.py" {operation}', outputs)
         self.assertNotIn('checklist.py" build', outputs)
 
     def test_release_audit_mutation_guards_e17(self) -> None:
-        raw_tracked = subprocess.run(
-            ["git", "ls-files", "-z", "--cached"],
-            cwd=ROOT,
-            capture_output=True,
-            check=True,
-        ).stdout
-        tracked_rel = [p.decode("utf-8") for p in raw_tracked.split(b"\0") if p]
-
-        def copy_repo(dest: Path) -> None:
-            for rel in tracked_rel:
-                src = ROOT / rel
-                if src.is_file():
-                    target = dest / rel
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(src, target)
-            subprocess.run(["git", "init", "-q"], cwd=dest, check=True)
-            subprocess.run(["git", "add", "."], cwd=dest, check=True)
-
-        def run_audit(repo_dir: Path, dist_dir: Path | None = None) -> subprocess.CompletedProcess[str]:
-            cmd = [sys.executable, str(ROOT / "tools" / "audit_repo.py"), "--root", str(repo_dir)]
-            if dist_dir is not None:
-                cmd.extend(["--dist-dir", str(dist_dir)])
-            return subprocess.run(cmd, cwd=repo_dir, capture_output=True, text=True, encoding="utf-8")
-
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
 
             # Baseline temp copy passes audit with built dist dir
             baseline = base / "baseline"
-            copy_repo(baseline)
+            tracked_rel = self._copy_tracked_repo(baseline)
             base_dist = base / "base-dist"
             build_release.build_release(base_dist)
-            r_ok = run_audit(baseline, base_dist)
+            r_ok = self._run_repo_audit(baseline, base_dist)
             self.assertEqual(r_ok.returncode, 0, r_ok.stdout + r_ok.stderr)
             self.assertIn(f"({len(tracked_rel)} tracked)", r_ok.stdout)
 
             # 1. Omit a helper from install.sh
             m1 = base / "m1-sh"
-            copy_repo(m1)
+            self._copy_tracked_repo(m1)
             sh_path = m1 / "install.sh"
             sh_text = sh_path.read_text(encoding="utf-8")
             self.assertIn('"scripts/updates.py"', sh_text)
             sh_path.write_text(sh_text.replace('  "scripts/updates.py"\n', ""), encoding="utf-8")
-            r1 = run_audit(m1)
+            r1 = self._run_repo_audit(m1)
             self.assertNotEqual(r1.returncode, 0, "Omitting helper from install.sh must fail audit")
             self.assertIn("install.sh", r1.stderr)
             self.assertIn("scripts/updates.py", r1.stderr)
 
             # 2. Omit a helper from install.ps1
             m2 = base / "m2-ps1"
-            copy_repo(m2)
+            self._copy_tracked_repo(m2)
             ps_path = m2 / "install.ps1"
             ps_text = ps_path.read_text(encoding="utf-8")
             mutated_ps = re.sub(r'[ \t]*"scripts/updates\.py",?\n', "", ps_text, count=1)
             self.assertNotEqual(mutated_ps, ps_text, "Mutation must actually remove scripts/updates.py from install.ps1")
             ps_path.write_text(mutated_ps, encoding="utf-8")
-            r2 = run_audit(m2)
+            r2 = self._run_repo_audit(m2)
             self.assertNotEqual(r2.returncode, 0, "Omitting helper from install.ps1 must fail audit")
             self.assertIn("install.ps1", r2.stderr)
             self.assertIn("scripts/updates.py", r2.stderr)
@@ -304,54 +225,54 @@ class TestValidationAndRelease(unittest.TestCase):
                 else:
                     updated_sums.append(line)
             sums_path.write_text("\n".join(updated_sums) + "\n", encoding="utf-8")
-            r3 = run_audit(baseline, bad_dist)
+            r3 = self._run_repo_audit(baseline, bad_dist)
             self.assertNotEqual(r3.returncode, 0, "Omitting runtime file from archive must fail audit")
             self.assertIn("scripts/updates.py", r3.stderr)
 
             # 4. Outdated pinned download URL in current setup doc fails audit
             m4 = base / "m4-url"
-            copy_repo(m4)
+            self._copy_tracked_repo(m4)
             guide = m4 / "docs" / "gemini-web-guide.md"
             guide.write_text(
                 guide.read_text(encoding="utf-8")
                 + "\nOld link: https://github.com/louaikrara/study-plan/releases/download/v1.1.0/STUDY_PLAN_GEMINI.md\n",
                 encoding="utf-8",
             )
-            r4 = run_audit(m4)
+            r4 = self._run_repo_audit(m4)
             self.assertNotEqual(r4.returncode, 0, "Outdated pinned URL in guide must fail audit")
             self.assertIn("v1.1.0", r4.stderr)
 
             # 5. Historical changelog entry with older release URL remains exempt
             m5 = base / "m5-changelog-exempt"
-            copy_repo(m5)
+            self._copy_tracked_repo(m5)
             cl = m5 / "CHANGELOG.md"
             cl.write_text(
                 cl.read_text(encoding="utf-8")
                 + "\nHistorical ref: https://github.com/louaikrara/study-plan/releases/download/v1.0.0/study-plan-v1.0.0.zip\n",
                 encoding="utf-8",
             )
-            r5 = run_audit(m5)
+            r5 = self._run_repo_audit(m5)
             self.assertEqual(r5.returncode, 0, r5.stdout + r5.stderr)
 
             # 6. Undeclared runtime helper in scripts/ fails audit
             m6 = base / "m6-undeclared"
-            copy_repo(m6)
+            self._copy_tracked_repo(m6)
             extra_script = m6 / "scripts" / "undeclared_helper.py"
             extra_script.write_text('"""Undeclared helper."""\n', encoding="utf-8")
             subprocess.run(["git", "add", "scripts/undeclared_helper.py"], cwd=m6, check=True)
-            r6 = run_audit(m6)
+            r6 = self._run_repo_audit(m6)
             self.assertNotEqual(r6.returncode, 0, "Undeclared runtime helper must fail audit")
             self.assertIn("undeclared_helper.py", r6.stderr)
 
             # 7. Local script placed in web membership fails audit
             m7 = base / "m7-web-leak"
-            copy_repo(m7)
+            self._copy_tracked_repo(m7)
             mp = m7 / "distribution-manifest.json"
             mdata = json.loads(mp.read_text(encoding="utf-8"))
             mdata["files"]["scripts/inventory.py"]["web"] = True
             mdata["files"]["scripts/inventory.py"]["web_archive_path"] = "study-plan/inventory.py"
             mp.write_text(json.dumps(mdata, indent=2) + "\n", encoding="utf-8")
-            r7 = run_audit(m7)
+            r7 = self._run_repo_audit(m7)
             self.assertNotEqual(r7.returncode, 0, "Local script in web membership must fail audit")
             self.assertIn("scripts/inventory.py", r7.stderr)
 
@@ -362,7 +283,7 @@ class TestValidationAndRelease(unittest.TestCase):
             csums.write_text(csums.read_text(encoding="utf-8").replace(
                 csums.read_text(encoding="utf-8")[:4], "0000", 1
             ), encoding="utf-8")
-            r8 = run_audit(baseline, corrupt_dist)
+            r8 = self._run_repo_audit(baseline, corrupt_dist)
             self.assertNotEqual(r8.returncode, 0, "Corrupted SHA256SUMS.txt must fail audit")
             self.assertIn("checksum", r8.stderr.lower())
 
@@ -483,7 +404,7 @@ class TestValidationAndRelease(unittest.TestCase):
     _CORE_LOWER = (
         "union of sittings", "no exams", "canonical id", "never quote",
         "family formation", "worker prompt", "no secondary upload is required to start",
-        "never claim you launched, timed, or cancelled", "explicit undo", "stable ids",
+        "never claim you launched, timed, or cancelled", "100% manual", "stable ids",
         "independent review", "instructor guidance", "prerequisites", "rtl",
     )
     _FORBIDDEN_BROWSER_CONTROLS = (
@@ -520,9 +441,9 @@ class TestValidationAndRelease(unittest.TestCase):
                 self.assertIn(token, lowered, f"{label} core missing directive: {token}")
             for token in ("td", "tp", "readable", "plain text", "reconcil", "completion", "subpart"):
                 self.assertIn(token, lowered, f"{label} core missing directive: {token}")
-            # One numbered intake: visible numbers 1-6 as line starts.
+            # One numbered intake: visible numbers 1-5 as line starts (strategy question removed).
             numbers = {int(m.group(1)) for m in re.finditer(r"^([1-9])\.", core, flags=re.M)}
-            self.assertTrue({1, 2, 3, 4, 5, 6}.issubset(numbers), f"{label} intake not numbered 1-6: {sorted(numbers)}")
+            self.assertEqual(numbers, {1, 2, 3, 4, 5}, f"{label} intake not numbered 1-5: {sorted(numbers)}")
             for forbidden in self._FORBIDDEN_BROWSER_CONTROLS:
                 self.assertNotIn(forbidden, lowered, f"{label} core must omit local control: {forbidden}")
 
@@ -606,6 +527,364 @@ class TestValidationAndRelease(unittest.TestCase):
                     resolved.exists(),
                     f"Broken relative link in {md.relative_to(ROOT).as_posix()}: {target}",
                 )
+
+    def test_domain_docs_declared_and_architecture_counts_match_manifest(self) -> None:
+        manifest = json.loads((ROOT / "distribution-manifest.json").read_text(encoding="utf-8"))
+        files = manifest["files"]
+        non_pkg_exact = manifest["non_packaged"]["exact"]
+        domain_docs = (
+            "GLOSSARY.md",
+            "docs/adr/0001-progressive-two-section-plan.md",
+            "docs/adr/0002-native-bidi-no-rtl-markers.md",
+            "docs/adr/0003-zed-preview-and-unicode-math.md",
+        )
+        for rel in domain_docs:
+            self.assertTrue((ROOT / rel).is_file(), f"Missing domain doc: {rel}")
+            self.assertNotIn(rel, files, f"Domain doc must not be packaged: {rel}")
+            self.assertEqual(non_pkg_exact.get(rel), "documentation", f"Domain doc missing explicit manifest declaration: {rel}")
+
+        local_files = [rel for rel, entry in files.items() if entry.get("local")]
+        py_helpers = [rel for rel in local_files if rel.endswith(".py")]
+        arch = (ROOT / "docs" / "architecture.md").read_text(encoding="utf-8")
+        self.assertIn(f"{len(local_files)} files including all {len(py_helpers)} Python helpers", arch)
+        self.assertIn("zed-preview.json", arch)
+        self.assertNotIn("with explicit undo", arch)
+
+    def _copy_tracked_repo(self, dest: Path) -> list[str]:
+        raw_tracked = subprocess.run(
+            ["git", "ls-files", "-z", "--cached"],
+            cwd=ROOT,
+            capture_output=True,
+            check=True,
+        ).stdout
+        tracked_rel = [p.decode("utf-8") for p in raw_tracked.split(b"\0") if p]
+        for rel in tracked_rel:
+            src = ROOT / rel
+            if src.is_file():
+                target = dest / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src, target)
+        subprocess.run(["git", "init", "-q"], cwd=dest, check=True)
+        subprocess.run(["git", "add", "."], cwd=dest, check=True)
+        return tracked_rel
+
+    def _run_repo_audit(self, repo_dir: Path, dist_dir: Path | None = None) -> subprocess.CompletedProcess[str]:
+        cmd = [sys.executable, str(ROOT / "tools" / "audit_repo.py"), "--root", str(repo_dir)]
+        if dist_dir is not None:
+            cmd.extend(["--dist-dir", str(dist_dir)])
+        return subprocess.run(cmd, cwd=repo_dir, capture_output=True, text=True, encoding="utf-8", errors="replace")
+
+    def test_web_asset_mutations_and_exemptions(self) -> None:
+        assets = ("assets/web-skill/SKILL.md", "assets/STUDY_PLAN_GEMINI.md", "assets/STUDY_PLAN_BASIC_CHAT.md")
+        probes = (
+            ("Choose 80/20", "stale selectable 80/20"),
+            ("Excellence strategy", "stale selectable strategy terminology"),
+            ("80/20 strategy", "stale selectable strategy terminology"),
+            ("custom mix", "stale custom mixed-language"),
+            ("How to handle technical vocabulary", "stale mixed-language technical vocabulary"),
+            ("Insert RLM", "stale generated Unicode bidi"),
+            ("explicit undo", "stale explicit undo"),
+            ("\u200f", "literal Unicode bidi control"),
+        )
+        markers = ("essential", "road to excellence", "milestone", "zero prior knowledge",
+                   "missing foundation", "disjoint", "reading minimality", "verbatim",
+                   "arabic, english, or french", "bidi", "44", "unicode math", "zed", "unverified")
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            self._copy_tracked_repo(repo)
+
+            def rejected(rel, message):
+                result = self._run_repo_audit(repo)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertTrue(any(rel in line and message in line for line in result.stderr.splitlines()),
+                                result.stderr)
+
+            for rel in assets:
+                target = repo / rel
+                original = target.read_text(encoding="utf-8")
+                for probe, message in probes:
+                    with self.subTest(rel=rel, probe=probe):
+                        target.write_text(original + "\n" + probe, encoding="utf-8")
+                        rejected(rel, message)
+                for marker in markers:
+                    with self.subTest(rel=rel, marker=marker):
+                        target.write_text(re.sub(re.escape(marker), "removed", original, flags=re.I), encoding="utf-8")
+                        rejected(rel, f"expected {marker!r}")
+                target.write_bytes(b"\xff")
+                rejected(rel, "non-UTF-8 web/chat asset")
+                target.unlink()
+                rejected(rel, "Missing tracked web/chat asset")
+                target.write_text(original, encoding="utf-8")
+                subprocess.run(["git", "rm", "--cached", "-q", rel], cwd=repo, check=True)
+                rejected(rel, "Missing tracked web/chat asset")
+                subprocess.run(["git", "add", rel], cwd=repo, check=True)
+
+            # The same historical wording outside packaged assets is exempt.
+            scratch = repo / ".scratch" / "web.md"
+            scratch.parent.mkdir(exist_ok=True)
+            for path in (scratch, repo / "CHANGELOG.md"):
+                with path.open("a", encoding="utf-8") as stream:
+                    stream.write("\n" + "\n".join(probe for probe, _ in probes))
+            restored = self._run_repo_audit(repo)
+            self.assertEqual(restored.returncode, 0, restored.stderr)
+
+    def test_local_strategy_audit_guard_mutations(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+
+            failing_cases = [
+                ("SKILL.md", "\n80/20 mode\n", "retired 80/20 or Excellence mode/strategy"),
+                ("agents/openai.yaml", "\n# Regression: prepare an 80/20 or Excellence study plan\n", "agents/openai.yaml"),
+                ("SKILL.md", "\nCapture **strategy**.\n", "strategy capture requirement"),
+                ("SKILL.md", "\nA 80/20 / B Excellence\n", "selectable A/B strategy option"),
+                ("references/intake.md", "\nStudy strategy\n", "study strategy intake prompt"),
+                ("references/planning.md", "\nCheck strategy fit (80/20 vs. Excellence).\n", "references/planning.md"),
+                ("references/outputs.md", "\nPut extra work under `## Optional work`.\n", "references/outputs.md"),
+                (
+                    "examples/synthetic-linear-algebra/README.md",
+                    "\nAsk your agent for `$study-plan`, choose English and 80/20.\n",
+                    "examples/synthetic-linear-algebra/README.md",
+                ),
+            ]
+            for idx, (rel, snippet, expected_token) in enumerate(failing_cases):
+                repo = base / f"strat-fail-{idx}"
+                self._copy_tracked_repo(repo)
+                target = repo / rel
+                target.write_text(target.read_text(encoding="utf-8") + snippet, encoding="utf-8")
+                res = self._run_repo_audit(repo)
+                self.assertNotEqual(res.returncode, 0, f"Strategy regression in {rel} must fail audit")
+                self.assertIn(expected_token, res.stderr)
+                self.assertIn("strategy", res.stderr.lower())
+
+            # Untracked local .scratch notes and exempt ADR/CHANGELOG entries must stay exempt from strategy guard.
+            exempt_repo = base / "strat-exempt"
+            self._copy_tracked_repo(exempt_repo)
+            scratch = exempt_repo / ".scratch" / "design.md"
+            scratch.parent.mkdir(parents=True)
+            scratch.write_text("".join(snippet for _, snippet, _ in failing_cases), encoding="utf-8")
+            adr = exempt_repo / "docs" / "adr" / "0001-progressive-two-section-plan.md"
+            adr.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(ROOT / "docs" / "adr" / "0001-progressive-two-section-plan.md", adr)
+            subprocess.run(["git", "add", "docs/adr/0001-progressive-two-section-plan.md"], cwd=exempt_repo, check=True)
+            res = self._run_repo_audit(exempt_repo)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertNotIn("docs/adr/0001-progressive-two-section-plan.md", res.stderr)
+
+    def test_synthetic_linear_algebra_example_track2_contract(self) -> None:
+        sys.path.insert(0, str(ROOT / "scripts"))
+        import checklist  # noqa: E402
+        import markdown_lint  # noqa: E402
+
+        ex_dir = ROOT / "examples" / "synthetic-linear-algebra"
+        plan_path = ex_dir / "Linear Algebra plan.md"
+        mobile_path = ex_dir / "Linear Algebra plan mobile.txt"
+        report_path = ex_dir / "Linear Algebra exam patterns.md"
+        readme_path = ex_dir / "README.md"
+
+        plan_text = plan_path.read_text(encoding="utf-8")
+        mobile_text = mobile_path.read_text(encoding="utf-8")
+        report_text = report_path.read_text(encoding="utf-8")
+        readme_text = readme_path.read_text(encoding="utf-8")
+
+        for path in (plan_path, report_path):
+            lint_res = markdown_lint.lint_file(path, root=ex_dir)
+            self.assertTrue(lint_res["ok"], f"{path.name} failed markdown lint: {lint_res['violations']}")
+        for path, text in ((plan_path, plan_text), (mobile_path, mobile_text), (report_path, report_text), (readme_path, readme_text)):
+            self.assertIsNone(markdown_lint.find_bidi_control(text), f"{path.name} contains a Unicode bidi control")
+
+        parity = checklist.validate_module_parity(plan_text, mobile_text)
+        self.assertTrue(parity["ok"], f"Example parity failed: {parity['violations']}")
+
+        self.assertIn("## Essential — 80/20", plan_text)
+        self.assertIn("## Beyond 80/20 — Road to Excellence", plan_text)
+        self.assertIn("- [ ] Essential — 80/20 complete", plan_text)
+        self.assertIn("============================\nEssential — 80/20\n============================", mobile_text)
+        self.assertIn("----------------------------\n[ ] Essential — 80/20 complete\n    Stop here or continue below.\n----------------------------", mobile_text)
+        self.assertIn("### 3. Vectors", plan_text)
+        self.assertIn("### 4. Matrices", plan_text)
+        self.assertNotIn("Optional work", plan_text)
+
+        for idx, line in enumerate(mobile_text.splitlines(), start=1):
+            self.assertLessEqual(len(line), 44, f"Mobile example line {idx} exceeds 44 chars ({len(line)}): {line!r}")
+
+        self.assertIn("Historical recurrence", report_text)
+        self.assertIn("Upcoming exam guidance", report_text)
+        self.assertNotIn("80/20 example", readme_text.lower())
+        self.assertNotIn("choose english and 80/20", readme_text.lower())
+
+    def test_local_language_audit_guard_mutations(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+
+            failing_cases = [
+                ("SKILL.md", "\nOutput language: Arabic, English, French, or custom mix with instructions.\n"),
+                ("references/intake.md", "\nOption: `D Custom mix` with mixing instructions.\n"),
+                (
+                    "references/outputs.md",
+                    "\nKeep the confirmed module name, language, mixing instructions and exam guidance.\n",
+                ),
+                ("examples/synthetic-linear-algebra/README.md", "\nAsk for custom mixed-language output.\n"),
+                ("agents/openai.yaml", "\n# Ask for language_mix_instructions during intake\n"),
+            ]
+            for idx, (rel, snippet) in enumerate(failing_cases):
+                repo = base / f"lang-fail-{idx}"
+                self._copy_tracked_repo(repo)
+                target = repo / rel
+                target.write_text(target.read_text(encoding="utf-8") + snippet, encoding="utf-8")
+                res = self._run_repo_audit(repo)
+                self.assertNotEqual(res.returncode, 0, f"Custom language regression in {rel} must fail audit")
+                self.assertIn(rel, res.stderr)
+                self.assertIn("local language", res.stderr.lower())
+
+            exempt_repo = base / "lang-exempt"
+            self._copy_tracked_repo(exempt_repo)
+            scratch = exempt_repo / ".scratch" / "language-notes.md"
+            scratch.parent.mkdir(parents=True)
+            scratch.write_text("Old note: D Custom mix with language_mix_instructions.\n", encoding="utf-8")
+            adr = exempt_repo / "docs" / "adr" / "0002-native-bidi-no-rtl-markers.md"
+            adr.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(ROOT / "docs" / "adr" / "0002-native-bidi-no-rtl-markers.md", adr)
+            subprocess.run(["git", "add", "docs/adr/0002-native-bidi-no-rtl-markers.md"], cwd=exempt_repo, check=True)
+            cl = exempt_repo / "CHANGELOG.md"
+            cl.write_text(cl.read_text(encoding="utf-8") + "\nHistorical: D Custom mix removed.\n", encoding="utf-8")
+            res = self._run_repo_audit(exempt_repo)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
+    def test_local_bidi_audit_guard_mutations(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+
+            failing_cases = [
+                ("examples/synthetic-linear-algebra/Linear Algebra plan.md", "\n\u200fArabic line\n"),
+                ("SKILL.md", "\n\u2066isolated token\u2069\n"),
+                ("references/outputs.md", "\nInsert RLM/LRI/PDI markers around Latin tokens.\n"),
+                ("references/planning.md", "\nEmit RTL markers for Arabic headings.\n"),
+                ("examples/synthetic-linear-algebra/README.md", "\nWrap Latin words in bidi isolate controls.\n"),
+            ]
+            for idx, (rel, snippet) in enumerate(failing_cases):
+                repo = base / f"bidi-fail-{idx}"
+                self._copy_tracked_repo(repo)
+                target = repo / rel
+                target.write_text(target.read_text(encoding="utf-8") + snippet, encoding="utf-8")
+                res = self._run_repo_audit(repo)
+                self.assertNotEqual(res.returncode, 0, f"Bidi regression in {rel} must fail audit")
+                self.assertIn(rel, res.stderr)
+                self.assertIn("local bidi", res.stderr.lower())
+
+            exempt_repo = base / "bidi-exempt"
+            self._copy_tracked_repo(exempt_repo)
+            scratch = exempt_repo / ".scratch" / "bidi-notes.md"
+            scratch.parent.mkdir(parents=True)
+            scratch.write_text("Old note: \u200f Insert RLM/LRI/PDI markers around Latin tokens.\n", encoding="utf-8")
+            adr = exempt_repo / "docs" / "adr" / "0002-native-bidi-no-rtl-markers.md"
+            adr.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(ROOT / "docs" / "adr" / "0002-native-bidi-no-rtl-markers.md", adr)
+            subprocess.run(["git", "add", "docs/adr/0002-native-bidi-no-rtl-markers.md"], cwd=exempt_repo, check=True)
+            out_ref = exempt_repo / "references" / "outputs.md"
+            out_ref.write_text(
+                out_ref.read_text(encoding="utf-8") + "\nNever insert RLM or generate RTL markers.\n",
+                encoding="utf-8",
+            )
+            res = self._run_repo_audit(exempt_repo)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
+    def test_local_preview_and_manual_audit_guard_mutations(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+
+            for rel in ("SKILL.md", "references/outputs.md"):
+                for marker in ("zed_preview.py", "zed-preview.json"):
+                    with self.subTest(rel=rel, marker=marker):
+                        repo = base / (Path(rel).stem + marker)
+                        self._copy_tracked_repo(repo)
+                        target = repo / rel
+                        target.write_text(target.read_text(encoding="utf-8").replace(marker, "removed"), encoding="utf-8")
+                        result = self._run_repo_audit(repo)
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertIn(f"{rel}: local preview gate contract violation (missing required reference {marker!r})", result.stderr)
+
+            # 3. Reintroducing checklist.py undo workflow in references/outputs.md fails audit
+            r3 = base / "prev-undo"
+            self._copy_tracked_repo(r3)
+            outputs3 = r3 / "references" / "outputs.md"
+            outputs3.write_text(
+                outputs3.read_text(encoding="utf-8") + '\nRun `python3 "$S/scripts/checklist.py" undo --task T01`.\n',
+                encoding="utf-8",
+            )
+            res3 = self._run_repo_audit(r3)
+            self.assertNotEqual(res3.returncode, 0)
+            self.assertIn("references/outputs.md", res3.stderr)
+            self.assertIn("local preview", res3.stderr.lower())
+
+            # 4. Untracked .scratch notes and ADR 0001 remain exempt
+            exempt_repo = base / "prev-exempt"
+            self._copy_tracked_repo(exempt_repo)
+            scratch = exempt_repo / ".scratch" / "preview.md"
+            scratch.parent.mkdir(parents=True)
+            scratch.write_text("Old note: run checklist.py undo --task T01.\n", encoding="utf-8")
+            adr = exempt_repo / "docs" / "adr" / "0001-progressive-two-section-plan.md"
+            adr.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(ROOT / "docs" / "adr" / "0001-progressive-two-section-plan.md", adr)
+            subprocess.run(["git", "add", "docs/adr/0001-progressive-two-section-plan.md"], cwd=exempt_repo, check=True)
+            res_ok = self._run_repo_audit(exempt_repo)
+            self.assertEqual(res_ok.returncode, 0, res_ok.stdout + res_ok.stderr)
+
+    def test_local_portable_preview_audit_guard_mutations_and_exemptions(self) -> None:
+        combined_key = "links_and_" + "pdf_jumps"
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+
+            # 1. Removing split check references from SKILL.md or references/outputs.md fails audit.
+            for rel in ("SKILL.md", "references/outputs.md"):
+                for token in ("ordinary_links", "portable_pdf_references", "native_pdf_navigation"):
+                    with self.subTest(rel=rel, missing_token=token):
+                        repo = base / f"miss-{Path(rel).stem}-{token}"
+                        self._copy_tracked_repo(repo)
+                        target = repo / rel
+                        target.write_text(target.read_text(encoding="utf-8").replace(token, "removed"), encoding="utf-8")
+                        res = self._run_repo_audit(repo)
+                        self.assertNotEqual(res.returncode, 0)
+                        self.assertIn(
+                            f"{rel}: local portable preview contract violation (missing required check reference {token!r})",
+                            res.stderr,
+                        )
+
+            # 2. Reintroducing combined links_and_pdf_jumps as an active requirement fails audit (local & web).
+            for idx, (rel, snippet) in enumerate([
+                ("SKILL.md", f"\nRecord verdicts for `{combined_key}` on fresh runs.\n"),
+                ("references/outputs.md", f"\nRequire `{combined_key}=pass` before delivery.\n"),
+                ("examples/synthetic-linear-algebra/README.md", f"\nCheck `{combined_key}` in preview.\n"),
+                ("assets/web-skill/SKILL.md", f"\nCheck `{combined_key}` in preview.\n"),
+            ]):
+                with self.subTest(active_regression=rel):
+                    repo = base / f"combined-fail-{idx}"
+                    self._copy_tracked_repo(repo)
+                    target = repo / rel
+                    target.write_text(target.read_text(encoding="utf-8") + snippet, encoding="utf-8")
+                    res = self._run_repo_audit(repo)
+                    self.assertNotEqual(res.returncode, 0, f"Active {combined_key} regression in {rel} must fail audit")
+                    self.assertIn(rel, res.stderr)
+                    self.assertIn("local portable preview contract violation", res.stderr)
+
+            # 3. Historical preservation wording (before or after token), untracked .scratch notes, and ADR-0003 stay exempt.
+            exempt_repo = base / "portable-exempt"
+            self._copy_tracked_repo(exempt_repo)
+            scratch = exempt_repo / ".scratch" / "preview-notes.md"
+            scratch.parent.mkdir(parents=True)
+            scratch.write_text(f"Draft note: require {combined_key}=pass.\n", encoding="utf-8")
+            out_ref = exempt_repo / "references" / "outputs.md"
+            out_ref.write_text(
+                out_ref.read_text(encoding="utf-8")
+                + f"\nPreserve historical `{combined_key}=fail` records under the old schema.\n"
+                + f"Never migrate `{combined_key}=fail` under the old schema.\n",
+                encoding="utf-8",
+            )
+            adr = exempt_repo / "docs" / "adr" / "0003-zed-preview-and-unicode-math.md"
+            adr.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(ROOT / "docs" / "adr" / "0003-zed-preview-and-unicode-math.md", adr)
+            subprocess.run(["git", "add", "docs/adr/0003-zed-preview-and-unicode-math.md"], cwd=exempt_repo, check=True)
+            res_ok = self._run_repo_audit(exempt_repo)
+            self.assertEqual(res_ok.returncode, 0, res_ok.stdout + res_ok.stderr)
 
 
 if __name__ == "__main__":

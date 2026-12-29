@@ -186,6 +186,12 @@
       "local": true,
       "web": false,
       "release": true
+    },
+    "scripts/zed_preview.py": {
+      "disposition": "runtime_helper",
+      "local": true,
+      "web": false,
+      "release": true
     }
   },
   "non_packaged": {
@@ -193,6 +199,10 @@
       "README.md": "documentation",
       "CHANGELOG.md": "changelog",
       "CONTRIBUTING.md": "documentation",
+      "GLOSSARY.md": "documentation",
+      "docs/adr/0001-progressive-two-section-plan.md": "documentation",
+      "docs/adr/0002-native-bidi-no-rtl-markers.md": "documentation",
+      "docs/adr/0003-zed-preview-and-unicode-math.md": "documentation",
       "install.sh": "installer",
       "install.ps1": "installer",
       "distribution-manifest.json": "distribution_manifest",

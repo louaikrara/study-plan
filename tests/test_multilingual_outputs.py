@@ -13,20 +13,20 @@ from tests.publication_fixture import review_for_publication
 from scripts import checklist, markdown_lint, progress, synthesis
 
 
-def _assert_balanced_bidi_isolates(testcase: unittest.TestCase, text: str, *, label: str = "text") -> None:
-    for lineno, line in enumerate(text.splitlines(), start=1):
-        depth = 0
-        for ch in line:
-            if ch in {"\u2066", "\u2067", "\u2068"}:
-                depth += 1
-            elif ch == "\u2069":
-                depth -= 1
-                testcase.assertGreaterEqual(depth, 0, f"{label} line {lineno}: unexpected PDI U+2069")
-        testcase.assertEqual(depth, 0, f"{label} line {lineno}: unclosed bidi isolate in {line!r}")
+_BIDI_CONTROLS = ("\u200f", "\u200e", "\u2066", "\u2067", "\u2068", "\u2069")
+
+
+def _assert_zero_bidi_controls(testcase: unittest.TestCase, text: str, *, label: str = "text") -> None:
+    for ch in _BIDI_CONTROLS:
+        testcase.assertNotIn(
+            ch,
+            text,
+            f"{label}: unexpected Unicode bidi control U+{ord(ch):04X} found in output",
+        )
 
 
 class TestLanguageConfigAndBidiHelpers(unittest.TestCase):
-    def test_resolve_language_config_presets_aliases_and_custom_mix(self) -> None:
+    def test_resolve_language_config_standalone_only(self) -> None:
         self.assertEqual(markdown_lint.resolve_language_config(None)["base"], "english")
         self.assertEqual(markdown_lint.resolve_language_config("ar")["base"], "arabic")
         self.assertTrue(markdown_lint.resolve_language_config("العربية")["rtl"])
@@ -34,40 +34,18 @@ class TestLanguageConfigAndBidiHelpers(unittest.TestCase):
         self.assertFalse(markdown_lint.resolve_language_config("french")["rtl"])
         self.assertEqual(markdown_lint.resolve_language_config("English")["mode"], "english")
 
-        ar_mix = markdown_lint.resolve_language_config(
+        # Retired custom mixed-language mode never produces "custom" or mix instructions
+        retired = markdown_lint.resolve_language_config(
             "custom",
             "Arabic prose with French technical terms and English code",
         )
-        self.assertEqual(ar_mix["mode"], "custom")
-        self.assertEqual(ar_mix["base"], "arabic")
-        self.assertEqual(ar_mix["headings"], "arabic")
-        self.assertEqual(ar_mix["summaries"], "arabic")
-        self.assertTrue(ar_mix["rtl"])
-        self.assertIn("French technical terms", ar_mix["mix_instructions"])
+        self.assertEqual(retired["mode"], "english")
+        self.assertEqual(retired["base"], "english")
+        self.assertEqual(retired["headings"], "english")
+        self.assertEqual(retired["summaries"], "english")
+        self.assertEqual(retired["mix_instructions"], "")
 
-        en_ar_headings = markdown_lint.resolve_language_config(
-            "custom",
-            "English explanations with Arabic headings and French technical terms",
-        )
-        self.assertEqual(en_ar_headings["base"], "english")
-        self.assertEqual(en_ar_headings["headings"], "arabic")
-        self.assertEqual(en_ar_headings["summaries"], "english")
-        self.assertFalse(en_ar_headings["rtl"])
-
-        fr_ar_summaries = markdown_lint.resolve_language_config(
-            "custom",
-            "French prose with Arabic summaries and English filenames",
-        )
-        self.assertEqual(fr_ar_summaries["base"], "french")
-        self.assertEqual(fr_ar_summaries["headings"], "french")
-        self.assertEqual(fr_ar_summaries["summaries"], "arabic")
-        self.assertFalse(fr_ar_summaries["rtl"])
-
-        ar_short = markdown_lint.resolve_language_config("custom", "ملاحظات بالعربية مع مصطلحات فرنسية")
-        self.assertEqual(ar_short["base"], "arabic")
-        self.assertTrue(ar_short["rtl"])
-
-    def test_localized_source_refs_and_bidi_lint(self) -> None:
+    def test_localized_source_refs_verbatim_titles_and_zero_bidi_lint(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             pdf_rel = "Courses/Course 03 [OOP] — محاضرة.pdf"
@@ -84,19 +62,17 @@ class TestLanguageConfigAndBidiHelpers(unittest.TestCase):
                 bold=True,
                 lang="arabic",
             )
-            # Link target stays percent-encoded with zero bidi control characters inside (...)
+            _assert_zero_bidi_controls(self, ar_md, label="ar_md")
             target_m = re.search(r"\]\(([^)]+)\)", ar_md)
             self.assertIsNotNone(target_m)
             target = target_m.group(1)
             self.assertTrue(target.endswith("#page=12"))
             self.assertIn("Course%2003%20%5BOOP%5D", target)
-            self.assertEqual(target, markdown_lint.strip_bidi_controls(target))
-            # Arabic page marker & isolated LTR numeric range / exercise identifiers
-            self.assertIn("ص.", ar_md)
-            self.assertIn("\u206612–18\u2069", ar_md)
-            self.assertIn("\u2066exercise 2\u2069", ar_md)
-            self.assertIn("\u2066parts 2–3\u2069", ar_md)
-            _assert_balanced_bidi_isolates(self, ar_md, label="ar_md")
+            # Bracket replacement ( / ) only in Markdown link display label, zero bidi controls
+            self.assertTrue(ar_md.startswith("**[Course 03 (OOP)]("))
+            self.assertIn("ص. 12–18", ar_md)
+            self.assertIn("exercise 2", ar_md)
+            self.assertIn("parts 2–3", ar_md)
 
             ar_txt = markdown_lint.format_source_ref_plain(
                 pdf_rel,
@@ -107,39 +83,57 @@ class TestLanguageConfigAndBidiHelpers(unittest.TestCase):
                 root=root,
                 lang="arabic",
             )
+            _assert_zero_bidi_controls(self, ar_txt, label="ar_txt")
             self.assertNotIn("](", ar_txt)
-            self.assertIn(f"\u2066{pdf_rel}\u2069", ar_txt)
-            self.assertIn("ص.", ar_txt)
-            self.assertIn("\u206612–18\u2069", ar_txt)
-            _assert_balanced_bidi_isolates(self, ar_txt, label="ar_txt")
+            # Literal [ / ] preserved intact in plain-text mobile output
+            self.assertIn(pdf_rel, ar_txt)
+            self.assertIn("ص. 12–18", ar_txt)
 
-            # Missing reference localized
-            self.assertIn("مرجع مفقود", markdown_lint.format_source_ref_md("", label="Streams", pages=[3, 5], root=root, lang="arabic"))
-            self.assertIn("Référence manquante", markdown_lint.format_source_ref_md("", label="Streams", pages=[3, 5], root=root, lang="french"))
-            self.assertIn("Missing reference", markdown_lint.format_source_ref_md("", label="Streams", pages=[3, 5], root=root, lang="english"))
+            # Missing reference localized with zero bidi controls
+            for lang_code, expected in (
+                ("arabic", "مرجع مفقود"),
+                ("french", "Référence manquante"),
+                ("english", "Missing reference"),
+            ):
+                missing_md = markdown_lint.format_source_ref_md("", label="Streams [Java]", pages=[3, 5], root=root, lang=lang_code)
+                self.assertIn(expected, missing_md)
+                _assert_zero_bidi_controls(self, missing_md, label=f"missing_md:{lang_code}")
 
-            # Lint accepts balanced bidi RTL Markdown link line and rejects unbalanced isolates
-            ok_doc = f"# \u200fخطة\n\n- [ ] \u200f\u2066T01\u2069 اقرأ {ar_md}\n"
+            # Lint accepts clean native-bidi Arabic with Zed-safe recurrence and Unicode math + inline code
+            ok_doc = (
+                "# خطة دراسة Algorithms [S3]\n\n"
+                "**التكرار: 5/6 امتحانات** · Insertion ABR (4×) · Parcours infixe (3×)\n\n"
+                f"- [ ] T01 اقرأ {ar_md} — الشرط `h ≤ log₂(n)` مع x² − 1\n"
+            )
             lint_ok = markdown_lint.lint_markdown(ok_doc, doc_name="POO plan.md", root=root)
             self.assertTrue(lint_ok["ok"], lint_ok["violations"])
 
-            # Arabic-only link labels stay in RTL order (not wrapped in LRI), while Latin labels get LRI
-            ar_lbl_md = markdown_lint.format_source_ref_md(
-                pdf_rel,
-                label="امتحان \u20662023\u2069",
-                pages=[4, 4],
-                exercise="exercise 2",
-                root=root,
-                lang="arabic",
-            )
-            self.assertTrue(ar_lbl_md.startswith("[امتحان \u20662023\u2069]("))
-            self.assertTrue(ar_md.startswith("**\u2066[Course 03 (OOP)]("))
-            _assert_balanced_bidi_isolates(self, ar_lbl_md, label="ar_lbl_md")
+            # Lint rejects ANY Unicode bidi control character (even balanced LRI...PDI or standalone RLM/LRM)
+            for name, ch in (
+                ("RLM", "\u200f"),
+                ("LRM", "\u200e"),
+                ("LRI_PDI", "\u2066T01\u2069"),
+                ("RLI_PDI", "\u2067نص\u2069"),
+                ("FSI_PDI", "\u2068T01\u2069"),
+            ):
+                with self.subTest(bidi=name):
+                    bad_doc = f"# خطة\n\n- [ ] {ch} اقرأ النص\n"
+                    lint_bad = markdown_lint.lint_markdown(bad_doc, doc_name="POO plan.md", root=root)
+                    self.assertFalse(lint_bad["ok"])
+                    self.assertTrue(
+                        any(v["code"] == "bidi_control_disallowed" for v in lint_bad["violations"]),
+                        lint_bad["violations"],
+                    )
 
-            bad_doc = "# \u200fخطة\n\n- [ ] \u200f\u2066T01 اقرأ النص\n"
-            lint_bad = markdown_lint.lint_markdown(bad_doc, doc_name="POO plan.md", root=root)
-            self.assertFalse(lint_bad["ok"])
-            self.assertTrue(any(v["code"] == "unbalanced_bidi_isolate" for v in lint_bad["violations"]))
+            # Raw $, \, and HTML outside code remain rejected
+            for bad_body, expected_code in (
+                ("# Title\n\nFormula $x^2$\n", "raw_dollar"),
+                ("# Title\n\nFormula \\alpha\n", "raw_backslash"),
+                ("# Title\n\nFormula x<sup>2</sup>\n", "html_tag"),
+            ):
+                res = markdown_lint.lint_markdown(bad_body, doc_name="POO plan.md", root=root)
+                self.assertFalse(res["ok"])
+                self.assertTrue(any(v["code"] == expected_code for v in res["violations"]))
 
 
 def _build_multilingual_fixture(
@@ -397,15 +391,14 @@ class TestMultilingualExamPatternsReport(unittest.TestCase):
             for language, prefix, exclusion in (
                 ("french", "Remarque", "exclu selon les consignes"),
                 ("arabic", "ملاحظة", "مستبعد وفق توجيهات"),
-                ("custom", "ملاحظة", "مستبعد وفق توجيهات"),
             ):
                 with self.subTest(language=language):
                     outputs, _ = checklist.render_module_outputs(
                         root=root, module_name="POO", study_plan=plan, synthesis_products=products,
-                        notes_by_id={task_id: ["Keep TD4"]}, output_language=language,
-                        language_mix_instructions="Arabic prose with French technical terms" if language == "custom" else None)
+                        notes_by_id={task_id: ["Keep TD4"]}, output_language=language)
                     for name in ("POO plan.md", "POO plan mobile.txt"):
                         body = outputs[name]
+                        _assert_zero_bidi_controls(self, body, label=f"{language}:{name}")
                         self.assertIn(prefix + " — ", body)
                         self.assertIn(exclusion, body)
                         self.assertNotIn("excluded by exam guidance", body)
@@ -423,42 +416,36 @@ class TestMultilingualExamPatternsReport(unittest.TestCase):
             for language, tier, once, recurring in (
                 ("french", "essentielle", "une seule fois", "récurrent"),
                 ("arabic", "أساسية", "مرة واحدة", "متكرر"),
-                ("custom", "essentielle", "une seule fois", "récurrent"),
             ):
                 with self.subTest(language=language):
                     report = synthesis.render_module_exam_patterns_md(
                         products, module_name="POO", root=root, output_language=language,
-                        language_mix_instructions="French prose with Arabic headings" if language == "custom" else None,
                         write=False)
                     for expected in (tier, once, recurring, "Focus on IOException", "Method overriding"):
                         self.assertIn(expected, report)
                     for generated in ("core", "omitted", "observed once", "single observation", "recurring across",
                                       "latest observed year", "upcoming exam guidance", "excluded by exam guidance"):
                         self.assertNotIn(generated, report)
-                    _assert_balanced_bidi_isolates(self, report)
+                    _assert_zero_bidi_controls(self, report, label=f"report:{language}")
 
-    def test_build_study_plan_carries_language_fields(self) -> None:
+    def test_build_study_plan_carries_standalone_language_without_custom_mix(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            course_map, products, profile = _build_multilingual_fixture(
-                root,
-                output_language="custom",
-                language_mix_instructions="Arabic prose with French technical terms and English code",
-            )
-            plan = synthesis.build_study_plan(
-                products,
-                strategy="80/20",
-                course_map=course_map,
-                exam_guidance=profile["exam_guidance"],
-                profile=profile,
-            )
-            self.assertEqual(plan["output_language"], "custom")
-            self.assertEqual(
-                plan["language_mix_instructions"],
-                "Arabic prose with French technical terms and English code",
-            )
+            for lang in ("arabic", "english", "french"):
+                course_map, products, profile = _build_multilingual_fixture(
+                    root,
+                    output_language=lang,
+                )
+                plan = synthesis.build_study_plan(
+                    products,
+                    course_map=course_map,
+                    exam_guidance=profile["exam_guidance"],
+                    profile=profile,
+                )
+                self.assertEqual(plan["output_language"], lang)
+                self.assertNotIn("language_mix_instructions", plan)
 
-    def test_report_renders_arabic_french_and_custom_mix_with_intact_targets(self) -> None:
+    def test_report_renders_standalone_languages_with_zero_bidi_and_intact_targets(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             _, products, profile = _build_multilingual_fixture(root, output_language="arabic")
@@ -471,9 +458,9 @@ class TestMultilingualExamPatternsReport(unittest.TestCase):
                 write=False,
             )
             self.assertTrue(markdown_lint.lint_markdown(ar_report, doc_name="POO exam patterns.md", root=root)["ok"])
-            _assert_balanced_bidi_isolates(self, ar_report, label="ar_report")
-            self.assertIn("# \u200fأنماط امتحانات \u2066POO\u2069", ar_report)
-            self.assertIn("### \u200f\u20661. Method overriding\u2069", ar_report)
+            _assert_zero_bidi_controls(self, ar_report, label="ar_report")
+            self.assertIn("# أنماط امتحانات POO", ar_report)
+            self.assertIn("### 1. Method overriding", ar_report)
             self.assertIn("توجيهات الامتحان القادم", ar_report)
             self.assertIn("الأدلة التاريخية حسب الموضوع", ar_report)
             self.assertIn("أنواع الأسئلة", ar_report)
@@ -486,16 +473,13 @@ class TestMultilingualExamPatternsReport(unittest.TestCase):
             self.assertIn("Constructor order", ar_report)
             self.assertIn("polymorphic_array", ar_report)
             self.assertIn("no instanceof", ar_report)
-            self.assertIn("\u20665/6\u2069", ar_report)
-            self.assertIn("\u20662/6\u2069", ar_report)
-            # Zero bidi control characters inside any Markdown link target
-            for target in re.findall(r"\]\(([^)]+)\)", ar_report):
-                self.assertEqual(target, markdown_lint.strip_bidi_controls(target))
+            self.assertIn("5/6 امتحانات", ar_report)
+            self.assertIn("2/6 امتحانات", ar_report)
             self.assertIn("#page=4", ar_report)
             self.assertIn("2023%20exam%20%5BFinal%5D.pdf", ar_report)
             self.assertNotIn(".exam-prep/", ar_report)
 
-            # Unreadable papers in Arabic disclose gap without 0/0
+            # Unreadable papers in Arabic disclose gap without 0/0 or bidi controls
             _, unusable_products, _ = _build_multilingual_fixture(root, output_language="arabic", unusable_only=True)
             ar_gap = synthesis.render_module_exam_patterns_md(
                 unusable_products,
@@ -507,7 +491,7 @@ class TestMultilingualExamPatternsReport(unittest.TestCase):
             self.assertIn("فجوة في الأدلة", ar_gap)
             self.assertIn("غير مقروءة", ar_gap)
             self.assertNotIn("0/0", ar_gap)
-            _assert_balanced_bidi_isolates(self, ar_gap, label="ar_gap")
+            _assert_zero_bidi_controls(self, ar_gap, label="ar_gap")
 
             # French report
             fr_report = synthesis.render_module_exam_patterns_md(
@@ -519,6 +503,7 @@ class TestMultilingualExamPatternsReport(unittest.TestCase):
                 write=False,
             )
             self.assertTrue(markdown_lint.lint_markdown(fr_report, doc_name="POO exam patterns.md", root=root)["ok"])
+            _assert_zero_bidi_controls(self, fr_report, label="fr_report")
             self.assertIn("# Motifs d'examen POO", fr_report)
             self.assertIn("Consignes pour le prochain examen", fr_report)
             self.assertIn("Preuves historiques par thème", fr_report)
@@ -531,155 +516,130 @@ class TestMultilingualExamPatternsReport(unittest.TestCase):
             self.assertIn("5/6", fr_report)
             self.assertIn("2/6", fr_report)
 
-            # Custom mixed language report preserves instruction & technical terms + RTL
-            mix_instr = "Arabic prose with French technical terms and English code"
-            mix_report = synthesis.render_module_exam_patterns_md(
-                products,
-                module_name="POO",
-                exam_guidance=profile["exam_guidance"],
-                root=root,
-                output_language="custom",
-                language_mix_instructions=mix_instr,
-                write=False,
-            )
-            self.assertTrue(markdown_lint.lint_markdown(mix_report, doc_name="POO exam patterns.md", root=root)["ok"])
-            _assert_balanced_bidi_isolates(self, mix_report, label="mix_report")
-            self.assertIn("أنماط امتحانات", mix_report)
-            self.assertIn(mix_instr, mix_report)
-            self.assertIn("Method overriding", mix_report)
-            self.assertIn("polymorphic_array", mix_report)
-
 
 class TestMultilingualModulePublication(unittest.TestCase):
-    def test_equivalent_tasks_and_progress_across_all_language_choices(self) -> None:
-        cases = [
-            ("english", None),
-            ("french", None),
-            ("arabic", None),
-            ("custom", "Arabic prose with French technical terms and English code"),
-            ("custom", "English explanations with Arabic headings and French technical terms"),
-            ("custom", "French prose with Arabic summaries and English filenames"),
-        ]
+    def test_equivalent_tasks_verbatim_titles_and_zero_bidi_across_standalone_languages(self) -> None:
+        cases = ("english", "french", "arabic")
         snapshots: list[tuple[list[tuple[bool, str]], list[str]]] = []
 
-        for lang, mix_instr in cases:
-            with self.subTest(lang=lang, mix=mix_instr):
+        for lang in cases:
+            with self.subTest(lang=lang):
                 with tempfile.TemporaryDirectory() as tmp:
                     root = Path(tmp)
                     course_map, products, profile = _build_multilingual_fixture(
                         root,
+                        module_name="POO [S3]",
                         output_language=lang,
-                        language_mix_instructions=mix_instr,
                     )
+                    # Verify verbatim original titles with brackets across headings, tasks, and links
+                    course_map["topics"][0]["title"] = "Chapitre 2 [Héritage] — Inheritance"
+                    products["frequency_matrix"]["by_topic"]["inheritance"]["title"] = "Chapitre 2 [Héritage] — Inheritance"
+                    course_map["topics"][0]["td_links"][0]["exercise"] = "Exercice 2 [Override]"
+
                     plan_data = synthesis.build_study_plan(
                         products,
-                        strategy="80/20",
                         course_map=course_map,
                         exam_guidance=profile["exam_guidance"],
                         profile=profile,
                     )
                     done_id = plan_data["tasks"][0]["id"]
-                    review_for_publication(root)
+                    review_for_publication(root, plan_data)
                     res = checklist.publish_module_outputs(
                         root,
-                        module_name="POO",
+                        module_name="POO [S3]",
                         study_plan=plan_data,
                         synthesis_products=products,
                         exam_guidance=profile["exam_guidance"],
                         completed_ids=[done_id],
                         output_language=lang,
-                        language_mix_instructions=mix_instr,
                     )
                     self.assertTrue(res["ok"])
                     self.assertEqual(res["output_language"], lang)
-                    plan_md = (root / "POO plan.md").read_text(encoding="utf-8")
-                    mobile_txt = (root / "POO plan mobile.txt").read_text(encoding="utf-8")
-                    report_md = (root / "POO exam patterns.md").read_text(encoding="utf-8")
+                    self.assertNotIn("language_mix_instructions", res)
+                    plan_md = (root / "POO [S3] plan.md").read_text(encoding="utf-8")
+                    mobile_txt = (root / "POO [S3] plan mobile.txt").read_text(encoding="utf-8")
+                    report_md = (root / "POO [S3] exam patterns.md").read_text(encoding="utf-8")
 
-                    # Lint, bidi balance, and parity hold for every language choice
-                    self.assertTrue(markdown_lint.lint_markdown(plan_md, doc_name="POO plan.md", root=root)["ok"])
-                    self.assertTrue(markdown_lint.lint_markdown(report_md, doc_name="POO exam patterns.md", root=root)["ok"])
-                    _assert_balanced_bidi_isolates(self, plan_md, label=f"plan:{lang}")
-                    _assert_balanced_bidi_isolates(self, mobile_txt, label=f"mobile:{lang}")
-                    _assert_balanced_bidi_isolates(self, report_md, label=f"report:{lang}")
+                    # Lint, zero-bidi, and parity hold for every standalone language
+                    self.assertTrue(markdown_lint.lint_markdown(plan_md, doc_name="POO [S3] plan.md", root=root)["ok"])
+                    self.assertTrue(markdown_lint.lint_markdown(report_md, doc_name="POO [S3] exam patterns.md", root=root)["ok"])
+                    _assert_zero_bidi_controls(self, plan_md, label=f"plan:{lang}")
+                    _assert_zero_bidi_controls(self, mobile_txt, label=f"mobile:{lang}")
+                    _assert_zero_bidi_controls(self, report_md, label=f"report:{lang}")
                     parity = checklist.validate_module_parity(plan_md, mobile_txt, raise_on_error=True)
                     self.assertTrue(parity["ok"])
                     self.assertNotIn("](", mobile_txt)
 
-                    # Revision line directly below title remains machine-readable
-                    self.assertEqual(markdown_lint.strip_bidi_controls(plan_md.splitlines()[1]), "Revision: 1")
-                    self.assertEqual(markdown_lint.strip_bidi_controls(mobile_txt.splitlines()[1]), "Revision: 1")
+                    # Revision line directly below title remains machine-readable without bidi wrappers
+                    self.assertEqual(plan_md.splitlines()[1], "Revision: 1")
+                    self.assertEqual(mobile_txt.splitlines()[1], "Revision: 1")
 
-                    # Link targets remain strictly intact and free of bidi controls
-                    for content in (plan_md, report_md):
-                        targets = re.findall(r"\]\(([^)]+)\)", content)
-                        self.assertGreater(len(targets), 0)
-                        for tgt in targets:
-                            self.assertEqual(tgt, markdown_lint.strip_bidi_controls(tgt))
-                        self.assertNotIn(".exam-prep/", content)
-
-                    # Exact literal filename preserved in mobile plain text
+                    # Verbatim course name and chapter/topic/exercise titles preserved with literal [ ] in headings and mobile
+                    self.assertIn("POO [S3]", plan_md.splitlines()[0])
+                    self.assertIn("POO [S3]", mobile_txt.splitlines()[0])
+                    self.assertIn("POO [S3]", report_md.splitlines()[0])
+                    self.assertIn("### 1. Chapitre 2 [Héritage] — Inheritance", plan_md)
+                    self.assertIn("1. Chapitre 2 [Héritage] — Inheritance", mobile_txt)
+                    self.assertIn("Chapitre 2 [Héritage] — Inheritance", report_md)
+                    self.assertIn("Exercice 2 [Override]", plan_md)
+                    self.assertIn("Exercice 2 [Override]", mobile_txt)
+                    # Bracket replacement ( / ) ONLY inside Markdown link display labels, %5B / %5D in URLs
+                    self.assertIn("[Course 03 (OOP) — محاضرة.pdf](Courses/Course%2003%20%5BOOP%5D", plan_md)
+                    self.assertIn("Course 03 [OOP] — محاضرة.pdf", plan_md)
                     self.assertIn("Courses/Course 03 [OOP] — محاضرة.pdf", mobile_txt)
-                    # Technical vocabulary preserved verbatim
                     self.assertIn("Method overriding", plan_md)
                     self.assertIn("Constructor order", plan_md)
                     self.assertIn("Method overriding", report_md)
 
+                    for content in (plan_md, report_md):
+                        targets = re.findall(r"\]\(([^)]+)\)", content)
+                        self.assertGreater(len(targets), 0)
+                        self.assertNotIn(".exam-prep/", content)
+
                     # Check language-specific expectations
-                    if lang == "arabic" or (lang == "custom" and mix_instr and mix_instr.startswith("Arabic prose")):
-                        self.assertIn("خطة دراسة", plan_md)
-                        self.assertIn("خطة دراسة", mobile_txt)
-                        self.assertIn("أنماط امتحانات", report_md)
+                    if lang == "arabic":
+                        self.assertIn("خطة دراسة POO [S3]", plan_md)
+                        self.assertIn("خطة دراسة POO [S3]", mobile_txt)
+                        self.assertIn("أنماط امتحانات POO [S3]", report_md)
                         self.assertIn("اقرأ", plan_md)
                         self.assertIn("حلّ", plan_md)
-                        self.assertIn("ص.", plan_md)
-                        self.assertIn("\u20665/6\u2069", plan_md)
-                        self.assertIn("\u206612–18\u2069", plan_md)
-                        self.assertIn("\u2066T01\u2069", plan_md)
-                        self.assertIn("\u2066Courses/Course 03 [OOP] — محاضرة.pdf\u2069", mobile_txt)
+                        self.assertIn("ص. 12–18", plan_md)
+                        # Zed 1.34.0 Arabic-first recurrence line with parenthesized counts
+                        self.assertIn("**التكرار: 5/6 امتحانات** · Method overriding (5×) · Constructor order (4×)", plan_md)
+                        self.assertIn("التكرار: 5/6 امتحانات · Method overriding (5×) · Constructor order (4×)", " ".join(mobile_txt.split()))
+                        self.assertNotIn("\u2060", plan_md)
                         self.assertIn("مستبعد وفق توجيهات الامتحان", plan_md)
                         self.assertIn("فجوات في الأدلة", plan_md)
-                        if lang == "custom":
-                            self.assertIn(mix_instr, plan_md)
-                            self.assertIn(mix_instr, mobile_txt)
-                            self.assertIn(mix_instr, report_md)
                     elif lang == "french":
-                        self.assertIn("Plan d'étude POO", plan_md)
-                        self.assertIn("Plan d'étude POO", mobile_txt)
-                        self.assertIn("Motifs d'examen POO", report_md)
+                        self.assertIn("Plan d'étude POO [S3]", plan_md)
+                        self.assertIn("Plan d'étude POO [S3]", mobile_txt)
+                        self.assertIn("Motifs d'examen POO [S3]", report_md)
                         self.assertIn("Lire", plan_md)
                         self.assertIn("Résoudre", plan_md)
                         self.assertIn("5/6 examens", plan_md)
                         self.assertIn("Exclu selon les consignes d'examen", plan_md)
-                    elif lang == "custom" and mix_instr and "Arabic headings" in mix_instr:
-                        self.assertIn("Study Plan", plan_md)
+                    else:
+                        self.assertIn("POO [S3] Study Plan", plan_md)
                         self.assertIn("Read", plan_md)
-                        self.assertIn("أنماط امتحانات", report_md)
-                        self.assertIn("مستبعد وفق توجيهات الامتحان", plan_md)
-                        self.assertIn(mix_instr, plan_md)
-                    elif lang == "custom" and mix_instr and "Arabic summaries" in mix_instr:
-                        self.assertIn("Plan d'étude POO", plan_md)
-                        self.assertIn("Lire", plan_md)
-                        self.assertIn("\u20665/6\u2069 امتحانات", plan_md)
-                        self.assertIn("\u20665/6\u2069 امتحانات", mobile_txt)
-                        self.assertIn(mix_instr, plan_md)
+                        self.assertIn("Solve", plan_md)
+                        self.assertIn("5/6 exams", plan_md)
 
-                    # Extract task (checked, id) list via parity-independent strip check
+                    # Extract task (checked, id) list directly without bidi markers
                     md_tasks = [
                         (m.group(1).strip() != "", m.group(2))
                         for ln in plan_md.splitlines()
-                        if (m := re.match(r"^- \[([xX ])\] [\u200e\u200f\u2066-\u2069]*(T\d+)[\u200e\u200f\u2066-\u2069]* ", ln))
+                        if (m := re.match(r"^- \[([xX ])\] (T\d+) ", ln))
                     ]
                     txt_tasks = [
                         (m.group(1).strip() != "", m.group(2))
                         for ln in mobile_txt.splitlines()
-                        if (m := re.match(r"^\[([xX ])\] [\u200e\u200f\u2066-\u2069]*(T\d+)[\u200e\u200f\u2066-\u2069]* ", ln))
+                        if (m := re.match(r"^\[([xX ])\] (T\d+) ", ln))
                     ]
                     self.assertEqual(md_tasks, txt_tasks)
                     self.assertEqual(md_tasks[0], (True, done_id))
                     snapshots.append((md_tasks, [t for _, t in md_tasks]))
 
-        # All 6 language configurations produce the exact same task sequence and completion state!
+        # All 3 standalone languages produce the exact same task sequence and completion state!
         ref_tasks, ref_ids = snapshots[0]
         for idx, (tasks_state, ids) in enumerate(snapshots[1:], start=1):
             self.assertEqual(ids, ref_ids, f"Task IDs differ for case {idx}")
@@ -694,7 +654,7 @@ class TestMultilingualModulePublication(unittest.TestCase):
                 with_exams=False,
             )
             plan_data = synthesis.build_study_plan(products, strategy="80/20", course_map=course_map, profile=profile)
-            review_for_publication(root)
+            review_for_publication(root, plan_data)
             res = checklist.publish_module_outputs(
                 root,
                 module_name="البرمجة",
@@ -708,12 +668,12 @@ class TestMultilingualModulePublication(unittest.TestCase):
             self.assertIn("لا توجد امتحانات سابقة متاحة", ar_plan)
             self.assertIn("التكرار غير متاح", ar_mob)
             self.assertIn("no_past_exams", {gap["kind"] for gap in plan_data["gaps"]})
-            for language in ("arabic", "french", "custom"):
+            for language in ("arabic", "french"):
                 outputs, _ = checklist.render_module_outputs(
                     root=root, module_name="POO", study_plan=plan_data, synthesis_products=products,
-                    output_language=language, language_mix_instructions="Arabic prose with French technical terms"
-                    if language == "custom" else None)
+                    output_language=language)
                 for body in outputs.values():
+                    _assert_zero_bidi_controls(self, body, label=f"no_exam:{language}")
                     self.assertNotIn("No past exams available", body)
                     self.assertNotIn("No matching TD/TP", body)
                     self.assertNotIn("No course reading", body)
@@ -728,7 +688,7 @@ class TestMultilingualModulePublication(unittest.TestCase):
                 unusable_only=True,
             )
             plan_data = synthesis.build_study_plan(products, strategy="80/20", course_map=course_map, profile=profile)
-            review_for_publication(root)
+            review_for_publication(root, plan_data)
             res = checklist.publish_module_outputs(
                 root,
                 module_name="POO",
@@ -745,17 +705,15 @@ class TestMultilingualModulePublication(unittest.TestCase):
                 self.assertNotIn("Past papers exist", body)
                 self.assertNotIn("0/0", body)
 
-        # CLI reads output_language & language_mix_instructions from student-profile.json
+        # CLI reads standalone output_language from student-profile.json
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            mix_instr = "Arabic prose with French technical terms"
             course_map, products, profile = _build_multilingual_fixture(
                 root,
-                output_language="custom",
-                language_mix_instructions=mix_instr,
+                output_language="arabic",
             )
             plan_data = synthesis.build_study_plan(
-                products, strategy="80/20", course_map=course_map, exam_guidance=profile["exam_guidance"], profile=profile
+                products, course_map=course_map, exam_guidance=profile["exam_guidance"], profile=profile
             )
             state_dir = root / ".exam-prep"
             (state_dir / "planning").mkdir(parents=True, exist_ok=True)
@@ -765,7 +723,7 @@ class TestMultilingualModulePublication(unittest.TestCase):
             for key, fname in synthesis.SYNTHESIS_FILENAMES.items():
                 (state_dir / "synthesis" / fname).write_text(json.dumps(products[key], ensure_ascii=False), encoding="utf-8")
 
-            review_for_publication(root)
+            review_for_publication(root, plan_data)
             proc = subprocess.run(
                 [sys.executable, "scripts/checklist.py", "publish-module", "--root", str(root)],
                 cwd=Path(__file__).resolve().parent.parent,
@@ -776,17 +734,27 @@ class TestMultilingualModulePublication(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
             payload = json.loads(proc.stdout)
             self.assertTrue(payload["ok"])
-            self.assertEqual(payload["output_language"], "custom")
+            self.assertEqual(payload["output_language"], "arabic")
+            self.assertNotIn("language_mix_instructions", payload)
             plan_md = (root / "POO plan.md").read_text(encoding="utf-8")
             self.assertIn("خطة دراسة", plan_md)
-            self.assertIn(mix_instr, plan_md)
+            _assert_zero_bidi_controls(self, plan_md, label="cli_ar_plan")
 
-    def test_parity_rejects_unbalanced_bidi_isolates(self) -> None:
-        bad_md = "# \u200fخطة\nRevision: 1\n\n### \u200f\u20661.\u2069 Inheritance\n\n- [ ] \u200f\u2066T01 اقرأ\n"
-        ok_txt = "\u200fخطة\nRevision: 1\n\n\u200f\u20661.\u2069 Inheritance\n\n[ ] \u200f\u2066T01\u2069 اقرأ\n"
-        res = checklist.validate_module_parity(bad_md, ok_txt)
-        self.assertFalse(res["ok"])
-        self.assertTrue(any("bidi" in v.lower() for v in res["violations"]))
+    def test_parity_rejects_any_unicode_bidi_controls(self) -> None:
+        clean_md = "# خطة\nRevision: 1\n\n### 1. Inheritance\n\n- [ ] T01 اقرأ\n"
+        clean_txt = "خطة\nRevision: 1\n\n1. Inheritance\n\n[ ] T01 اقرأ\n"
+        self.assertTrue(checklist.validate_module_parity(clean_md, clean_txt)["ok"])
+        for ch in _BIDI_CONTROLS:
+            with self.subTest(bidi=f"U+{ord(ch):04X}"):
+                bad_md = clean_md.replace("T01", f"{ch}T01")
+                res_md = checklist.validate_module_parity(bad_md, clean_txt)
+                self.assertFalse(res_md["ok"])
+                self.assertTrue(any("bidi" in v.lower() for v in res_md["violations"]))
+
+                bad_txt = clean_txt.replace("T01", f"{ch}T01")
+                res_txt = checklist.validate_module_parity(clean_md, bad_txt)
+                self.assertFalse(res_txt["ok"])
+                self.assertTrue(any("bidi" in v.lower() for v in res_txt["violations"]))
 
     def test_cohorts_start_separate_paragraphs_in_markdown_and_lines_on_mobile(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -798,12 +766,15 @@ class TestMultilingualModulePublication(unittest.TestCase):
                 root=root, output_language="arabic")
             for name, body in outputs.items():
                 with self.subTest(name=name):
-                    self.assertIn("\u2066final / Prof A / 2020-2025:\u2069", body)
-                    resit = "\u2066resit / Prof A / 2020-2025:\u2069"
+                    _assert_zero_bidi_controls(self, body, label=f"cohort:{name}")
+                    self.assertIn("final / Prof A / 2020-2025:", body)
+                    resit = "resit / Prof A / 2020-2025:"
                     self.assertIn(resit, body)
                     if "plan" in name:
-                        separator = "\n\n" if name.endswith(".md") else "\n"
-                        self.assertRegex(body, rf"4/5[^\n]*{separator}\u200f{resit}[^\n]*1/1")
+                        if name.endswith(".md"):
+                            self.assertRegex(body, rf"4/5[^\n]*\n\n{re.escape(resit)}[^\n]*1/1")
+                        else:
+                            self.assertRegex(body, rf"4/5[\s\S]*?\n{re.escape(resit)}[\s\S]*?1/1")
 
     def test_missing_cohort_context_limits_comparability_once_per_output(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -820,13 +791,14 @@ class TestMultilingualModulePublication(unittest.TestCase):
                         root=root, output_language=language)
                     for name, body in outputs.items():
                         with self.subTest(name=name, language=language, multiple=multiple):
-                            self.assertEqual(body.count(phrase), 1)
+                            norm_body = " ".join(body.split()) if name.endswith(".txt") else body
+                            self.assertEqual(norm_body.count(phrase), 1)
                             self.assertNotIn("unknown", body)
                             if multiple:
                                 self.assertIn("final:", body)
                                 self.assertIn("resit:", body)
 
-    def test_mixed_arabic_runs_and_nonbreaking_counts_preserve_revision(self):
+    def test_mixed_arabic_runs_and_zed_safe_counts_preserve_revision_without_bidi(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             course, products, profile = _build_multilingual_fixture(root)
@@ -840,23 +812,23 @@ class TestMultilingualModulePublication(unittest.TestCase):
                 root=root, output_language="arabic", revision=12)
             for name, body in outputs.items():
                 with self.subTest(name=name):
-                    self.assertIn("شرح \u2066Java OOP\u2069 بالعربية", body)
-                    self.assertIn("تتبّع \u2066Java\u2069 أثناء التنفيذ", body)
+                    _assert_zero_bidi_controls(self, body, label=f"mixed:{name}")
+                    self.assertIn("شرح Java OOP بالعربية", body)
+                    self.assertIn("تتبّع Java أثناء التنفيذ", body)
                     for expression in expressions:
-                        self.assertGreaterEqual(body.count(f"\u2066{expression}\u2069"), 2)
+                        self.assertGreaterEqual(body.count(expression), 2)
                     if "plan" in name:
-                        self.assertEqual(body.splitlines()[1], "\u200f\u2066Revision: 12\u2069")
+                        self.assertEqual(body.splitlines()[1], "Revision: 12")
                         self.assertEqual(progress.parse_checklist_progress(body)["revision"], 12)
-                        self.assertIn("\u20665\u2060×\u2069", body)
-                    _assert_balanced_bidi_isolates(self, body)
+                        self.assertIn("(5×)", body)
+                        self.assertIn("التكرار: 5/6 امتحانات", body)
 
-    def test_rtl_progress_sync_round_trip_and_language_switch(self) -> None:
+    def test_legacy_rtl_bidi_progress_import_and_native_bidi_round_trip(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             course_map, products, profile = _build_multilingual_fixture(root, output_language="arabic")
             plan_data = synthesis.build_study_plan(
                 products,
-                strategy="80/20",
                 course_map=course_map,
                 exam_guidance=profile["exam_guidance"],
                 profile=profile,
@@ -864,7 +836,30 @@ class TestMultilingualModulePublication(unittest.TestCase):
             self.assertGreaterEqual(len(plan_data["tasks"]), 2)
             t1, t2 = plan_data["tasks"][0]["id"], plan_data["tasks"][1]["id"]
 
-            review_for_publication(root)
+            # Legacy v2.0.0 Arabic checklists containing RLM/LRM/LRI/RLI/FSI/PDI still import cleanly
+            legacy_md = (
+                "# \u200fخطة دراسة \u2066POO\u2069\n"
+                "\u200f\u2066Revision: 3\u2069\n\n"
+                f"- [x] \u200f\u2066{t1}\u2069 اقرأ المصدر\n"
+                "  - \u200fملاحظة — \u2066Review super()\u2069\n"
+                "---\n\n"
+                "- [x] \u200fاكتمل الأساسي — \u206680/20\u2069\n\n"
+                "---\n"
+            )
+            legacy_txt = (
+                "\u200fخطة دراسة \u2066POO\u2069\n"
+                "\u200f\u2066Revision: 3\u2069\n\n"
+                f"[x] \u200e\u2068{t2}\u2069 حلّ التمرين\n"
+            )
+            parsed_legacy_md = progress.parse_checklist_progress(legacy_md)
+            parsed_legacy_txt = progress.parse_checklist_progress(legacy_txt)
+            self.assertEqual(parsed_legacy_md["revision"], 3)
+            self.assertEqual(parsed_legacy_md["checked"], [t1])
+            self.assertEqual(parsed_legacy_md["notes"].get(t1), ["Review super()"])
+            self.assertTrue(progress.parse_essential_milestone_checked(legacy_md))
+            self.assertEqual(parsed_legacy_txt["checked"], [t2])
+
+            review_for_publication(root, plan_data)
             checklist.publish_module_outputs(
                 root,
                 module_name="POO",
@@ -876,15 +871,15 @@ class TestMultilingualModulePublication(unittest.TestCase):
             plan_path = root / "POO plan.md"
             mob_path = root / "POO plan mobile.txt"
 
-            # Mark t1 done on Markdown desktop copy and t2 done on Arabic RTL mobile copy
+            # Mark t1 done on native-bidi Arabic Markdown and t2 done on Arabic mobile copy
             plan_edited = plan_path.read_text(encoding="utf-8").replace(
-                f"- [ ] \u200f\u2066{t1}\u2069",
-                f"- [x] \u200f\u2066{t1}\u2069",
+                f"- [ ] {t1} ",
+                f"- [x] {t1} ",
                 1,
             )
             mob_edited = mob_path.read_text(encoding="utf-8").replace(
-                f"[ ] \u200f\u2066{t2}\u2069",
-                f"[x] \u200f\u2066{t2}\u2069",
+                f"[ ] {t2} ",
+                f"[x] {t2} ",
                 1,
             )
             plan_path.write_text(plan_edited, encoding="utf-8")
@@ -896,7 +891,7 @@ class TestMultilingualModulePublication(unittest.TestCase):
             self.assertEqual(parsed_txt["checked"], [t2])
 
             # Republish in French -> BOTH checked tasks from Arabic Markdown & mobile survive intact!
-            review_for_publication(root)
+            review_for_publication(root, plan_data)
             res_fr = checklist.publish_module_outputs(
                 root,
                 module_name="POO",
@@ -912,6 +907,8 @@ class TestMultilingualModulePublication(unittest.TestCase):
             self.assertIn(f"- [x] {t2} ", fr_md)
             self.assertIn(f"[x] {t1} ", fr_txt)
             self.assertIn(f"[x] {t2} ", fr_txt)
+            _assert_zero_bidi_controls(self, fr_md, label="fr_md")
+            _assert_zero_bidi_controls(self, fr_txt, label="fr_txt")
             self.assertTrue(checklist.validate_module_parity(fr_md, fr_txt)["ok"])
 
             # Non-task checkbox sentence in plain text does NOT falsely match as a task ID
