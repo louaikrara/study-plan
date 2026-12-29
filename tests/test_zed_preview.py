@@ -391,6 +391,3 @@ class TestZedPreviewCLI(unittest.TestCase):
                 cwd=root,
             )
             self.assertEqual(bad_both.returncode, 2)
-
-
-
