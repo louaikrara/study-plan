@@ -8,7 +8,7 @@ import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
 
-from scripts import checklist, review_flow, subject_state, synthesis
+from scripts import checklist, intake, review_flow, subject_state, synthesis
 
 
 def _write_pdf(root: Path, rel: str) -> None:
@@ -715,7 +715,7 @@ class TestSelectionRationaleReviewAndPublicationGates(unittest.TestCase):
                     decisions=[],
                     budget_free=True,
                 )
-            with self.assertRaisesRegex(ValueError, "selection-rationale"):
+            with self.assertRaisesRegex(review_flow.GateBlockedError, "selection_rationale"):
                 checklist.publish_module_outputs(
                     root,
                     module_name="Linear Algebra",
@@ -723,6 +723,11 @@ class TestSelectionRationaleReviewAndPublicationGates(unittest.TestCase):
                     synthesis_products=products,
                 )
             self.assertFalse((root / "Linear Algebra plan.md").exists())
+
+            # Deleting selection-rationale.json automatically invalidated approvals (gate_revision bumped).
+            rev = subject_state.StateManifest(root).load()["gate_revision"]
+            self.assertEqual(rev, 2)
+            intake.approve_gate(root, "draft", revision=rev)
 
             # Corrupting selection-rationale.json (bad covered_by_task_id) also blocks review and publication.
             corrupt = json.loads(valid_rationale_bytes.decode("utf-8"))
@@ -736,10 +741,11 @@ class TestSelectionRationaleReviewAndPublicationGates(unittest.TestCase):
                     course_map=course_map,
                     evidence_products=products,
                     raw_subparts=[],
+                    revision=rev,
                     planner_context_id=dispatch["context_id"],
                     simplified_planning=True,
                 )
-            with self.assertRaisesRegex(ValueError, "covered_by_task_id|unassigned|unknown"):
+            with self.assertRaisesRegex((ValueError, review_flow.GateBlockedError), "covered_by_task_id|unassigned|unknown|adjudicated_plan"):
                 checklist.publish_module_outputs(
                     root,
                     module_name="Linear Algebra",
@@ -747,8 +753,12 @@ class TestSelectionRationaleReviewAndPublicationGates(unittest.TestCase):
                     synthesis_products=products,
                 )
 
-            # Restoring the valid persisted artifact allows publication to succeed.
+            # Restoring the valid persisted artifact and re-approving at the new revision allows publication to succeed.
             rationale_path.write_bytes(valid_rationale_bytes)
+            review_for_publication(root, plan)
+            rev = subject_state.StateManifest(root).load()["gate_revision"]
+            for stage in ("adjudicated_plan", "checklists"):
+                intake.approve_gate(root, stage, revision=rev)
             pub = checklist.publish_module_outputs(
                 root,
                 module_name="Linear Algebra",

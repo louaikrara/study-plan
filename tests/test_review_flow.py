@@ -1990,5 +1990,450 @@ class TestFiveMandatoryAudits(unittest.TestCase):
             )
 
 
+class TestSemanticDigestInvalidation(unittest.TestCase):
+    def _seed_semantic_workspace(self, root: Path) -> tuple[dict, dict, dict, dict]:
+        from scripts import synthesis
+
+        state_dir = subject_state.ensure_state_dir(root)
+        syn_dir = state_dir / "synthesis"
+        syn_dir.mkdir(parents=True, exist_ok=True)
+        course_map = {
+            "schema_version": "1.2.0",
+            "topics": [
+                {
+                    "id": "TOP01",
+                    "title": "Binary basics",
+                    "prerequisites": [],
+                    "source_ref": "course1.pdf#page=1",
+                    "passages": [
+                        {
+                            "label": "Section 1.1",
+                            "pages": [1, 2],
+                            "source_ref": "course1.pdf#page=1",
+                            "covers": ["binary conversion"],
+                        }
+                    ],
+                }
+            ],
+        }
+        products = {
+            "topic_priorities": {
+                "schema_version": "1.2.0",
+                "priorities": [
+                    {
+                        "family_id": "FAM01",
+                        "topic_id": "TOP01",
+                        "topic_ids": ["TOP01"],
+                        "label": "Convert decimal to binary",
+                        "tier": "core",
+                        "high_value": True,
+                        "recurrence": "2/2",
+                    }
+                ],
+            },
+            "frequency_matrix": {
+                "schema_version": "1.2.0",
+                "total_comparable_exams": 2,
+                "by_topic": {"TOP01": {"count": 2, "denominator": 2}},
+                "by_family": {"FAM01": {"count": 2, "denominator": 2}},
+                "recorded_at": "2026-01-01T00:00:00Z",
+            },
+            "td_tp_mapping": {
+                "schema_version": "1.2.0",
+                "mappings": [
+                    {
+                        "family_id": "FAM01",
+                        "topic_id": "TOP01",
+                        "source_ref": "td1.pdf#page=1",
+                        "exercise_label": "TD1 Ex1",
+                        "skill": "binary conversion",
+                    }
+                ],
+            },
+        }
+        profile = {
+            "execution": "interactive",
+            "final_check_policy": "automatic",
+            "exam_guidance": {"included_chapters": ["Ch1"], "notes": "No calculator"},
+            "excluded": ["TOP99"],
+            "mastered_topics": ["TOP00"],
+            "output_language": "english",
+            "updated_at": "2026-01-01T00:00:00Z",
+            "completed": ["T00"],
+            "bookkeeping": {"last_sync": "2026-01-01"},
+        }
+        subject_state.atomic_write_json(state_dir / "student-profile.json", profile)
+        subject_state.atomic_write_json(syn_dir / "frequency-matrix.json", products["frequency_matrix"])
+        plan = synthesis.build_study_plan(products, course_map=course_map, profile=profile, root=root, write=True)
+
+        plan_path = state_dir / "planning" / "study-plan.json"
+        plan["recorded_at"] = "2026-01-01T00:00:00Z"
+        plan["run_metadata"] = {"run_id": "run-001", "attempt_id": "att-1", "elapsed_seconds": 4.2}
+        subject_state.atomic_write_json(plan_path, plan)
+
+        prereq_path = state_dir / "planning" / "prerequisite-graph.json"
+        prereq_doc = json.loads(prereq_path.read_text(encoding="utf-8"))
+        prereq_doc["updated_at"] = "2026-01-01T00:00:00Z"
+        subject_state.atomic_write_json(prereq_path, prereq_doc)
+
+        sel_path = state_dir / "planning" / "selection-rationale.json"
+        sel_doc = json.loads(sel_path.read_text(encoding="utf-8"))
+        sel_doc["generated_at"] = "2026-01-01T00:00:00Z"
+        subject_state.atomic_write_json(sel_path, sel_doc)
+        return plan, profile, course_map, products
+
+    def test_canonical_semantic_digests_ignore_timestamps_and_detect_semantic_changes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "subj"
+            root.mkdir()
+            state_dir = subject_state.ensure_state_dir(root)
+            self._seed_semantic_workspace(root)
+
+            base = review_flow.compute_semantic_digests(root)
+            self.assertEqual(base["algorithm"], "sha256")
+            self.assertEqual(len(base["combined_sha256"]), 64)
+            for key in ("study_plan", "prerequisite_graph", "selection_rationale", "synthesis", "profile"):
+                self.assertEqual(len(base["artifacts"][key]), 64, key)
+            self.assertIn(".exam-prep/synthesis/frequency-matrix.json", base["synthesis_files"])
+
+            # Mutate only timestamps, run bookkeeping, and non-planning profile fields.
+            plan_path = state_dir / "planning" / "study-plan.json"
+            plan_doc = json.loads(plan_path.read_text(encoding="utf-8"))
+            plan_doc["recorded_at"] = "2027-05-05T12:34:56Z"
+            plan_doc["run_metadata"] = {"run_id": "run-999", "attempt_id": "att-99", "elapsed_seconds": 99.9}
+            plan_path.write_text(json.dumps(plan_doc, indent=4), encoding="utf-8")
+
+            prereq_path = state_dir / "planning" / "prerequisite-graph.json"
+            prereq_doc = json.loads(prereq_path.read_text(encoding="utf-8"))
+            prereq_doc["updated_at"] = "2027-05-05T12:34:56Z"
+            prereq_path.write_text(json.dumps(prereq_doc), encoding="utf-8")
+
+            sel_path = state_dir / "planning" / "selection-rationale.json"
+            sel_doc = json.loads(sel_path.read_text(encoding="utf-8"))
+            sel_doc["generated_at"] = "2027-05-05T12:34:56Z"
+            sel_path.write_text(json.dumps(sel_doc), encoding="utf-8")
+
+            freq_path = state_dir / "synthesis" / "frequency-matrix.json"
+            freq_doc = json.loads(freq_path.read_text(encoding="utf-8"))
+            freq_doc["recorded_at"] = "2027-05-05T12:34:56Z"
+            freq_path.write_text(json.dumps(freq_doc), encoding="utf-8")
+
+            profile_path = state_dir / "student-profile.json"
+            profile_doc = json.loads(profile_path.read_text(encoding="utf-8"))
+            profile_doc["updated_at"] = "2027-05-05T12:34:56Z"
+            profile_doc["completed"] = ["T00", "T01"]
+            profile_doc["bookkeeping"] = {"last_sync": "2027-05-05"}
+            profile_path.write_text(json.dumps(profile_doc), encoding="utf-8")
+
+            after_meta = review_flow.compute_semantic_digests(root)
+            self.assertEqual(review_flow.diff_semantic_digests(base, after_meta), [])
+            self.assertEqual(after_meta["combined_sha256"], base["combined_sha256"])
+
+            # Topic/plan semantic content change IS semantic and must change study_plan digest.
+            plan_doc["core_topics"][0]["title"] = "Altered topic title"
+            plan_path.write_text(json.dumps(plan_doc), encoding="utf-8")
+            reordered = review_flow.compute_semantic_digests(root)
+            drift = review_flow.diff_semantic_digests(base, reordered)
+            self.assertIn("study_plan", {d["artifact"] for d in drift})
+
+            # Planning-relevant profile fields each alter profile digest.
+            for field, new_val in (
+                ("exam_guidance", {"included_chapters": ["Ch1", "Ch2"], "notes": "Calculator allowed"}),
+                ("excluded", ["TOP98"]),
+                ("mastered_topics", ["TOP00", "TOP01"]),
+                ("output_language", "french"),
+            ):
+                mutated = dict(profile_doc)
+                mutated[field] = new_val
+                profile_path.write_text(json.dumps(mutated), encoding="utf-8")
+                prof_drift = review_flow.diff_semantic_digests(base, review_flow.compute_semantic_digests(root))
+                self.assertIn("profile", {d["artifact"] for d in prof_drift}, field)
+
+            # Adding a new synthesis artifact alters synthesis digest.
+            profile_path.write_text(json.dumps(profile_doc), encoding="utf-8")
+            extra_syn = state_dir / "synthesis" / "topic-priorities.json"
+            extra_syn.write_text(json.dumps({"priorities": []}), encoding="utf-8")
+            syn_drift = review_flow.diff_semantic_digests(base, review_flow.compute_semantic_digests(root))
+            self.assertTrue(any(d["artifact"].startswith("synthesis") for d in syn_drift))
+
+            # Tampering a digest field without updating combined_sha256 is caught.
+            tampered = json.loads(json.dumps(base))
+            tampered["artifacts"]["prerequisite_graph"] = "0" * 64
+            tamper_drift = review_flow.diff_semantic_digests(tampered, after_meta)
+            self.assertTrue(tamper_drift)
+
+    def _approve_full_bundle(self, root: Path) -> tuple[dict, dict, dict, dict]:
+        plan, profile, course_map, products = self._seed_semantic_workspace(root)
+        intake.init_approval_gates(root, execution="interactive", revision=1)
+        for stage in ("intake", "course_map", "evidence_synthesis", "draft"):
+            intake.approve_gate(root, stage, revision=1)
+        draft = {
+            "author_role": "fresh_planner",
+            "planning_mode": "simplified",
+            "complete": True,
+            "study_plan": plan,
+            "omissions": [],
+            "tradeoffs": ["Minimal reading."],
+        }
+        review_flow.prepare_reviewer_bundle(
+            root,
+            draft=draft,
+            student_requirements=profile,
+            course_map=course_map,
+            evidence_products=products,
+            raw_subparts=[],
+            planner_context_id="ctx-planner-digest",
+            simplified_planning=True,
+            require_five_audits=True,
+            write=True,
+        )
+        base_ev = [{"target": "TOP01", "ref": "course1.pdf#page=1", "check": "verified source citation"}]
+        adj = review_flow.record_adjudication(
+            root,
+            review_output={"findings": [], "checked_evidence": base_ev, "audits": make_five_audits()},
+            decisions=[],
+            draft=draft,
+            revision=1,
+            budget_free=True,
+            write=True,
+        )
+        self.assertFalse(adj["requires_rereview"])
+        self.assertFalse(adj["auto_invalidated"])
+        self.assertEqual(adj["digest_drift"], [])
+        intake.approve_gate(root, "adjudicated_plan", revision=1)
+        intake.approve_gate(root, "checklists", revision=1)
+        route = review_flow.decide_final_check_route("automatic", revision=1)
+        review_flow.record_final_check_outcome(root, route_decision=route, revision=1, outcome="passed")
+        return plan, profile, draft, adj
+
+    def test_deleted_graph_invalidates_even_when_adjudication_validation_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _, _, draft, adj = self._approve_full_bundle(root)
+            (root / ".exam-prep/planning/prerequisite-graph.json").unlink()
+            with self.assertRaisesRegex(review_flow.ReviewerValidationError, "prerequisite-graph"):
+                review_flow.record_adjudication(
+                    root, draft=draft, decisions=[], budget_free=True, write=True,
+                    review_output={"findings": [], "checked_evidence": adj["checked_evidence"],
+                                   "audits": make_five_audits()},
+                )
+            self.assertEqual(subject_state.StateManifest(root).load()["gate_revision"], 2)
+
+    def test_missing_review_digests_cannot_be_replaced_by_adjudication(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _, _, draft, adj = self._approve_full_bundle(root)
+            planning = root / ".exam-prep" / "planning"
+            (planning / "decisions.json").unlink()
+            path = planning / "reviewer-bundle.json"
+            bundle = json.loads(path.read_text(encoding="utf-8"))
+            del bundle["reviewed_digests"]
+            subject_state.atomic_write_json(path, bundle)
+            result = review_flow.record_adjudication(
+                root, draft=draft, decisions=[], budget_free=True, write=True,
+                review_output={"findings": [], "checked_evidence": adj["checked_evidence"],
+                               "audits": make_five_audits()},
+            )
+            self.assertTrue(result["auto_invalidated"])
+            self.assertEqual(subject_state.StateManifest(root).load()["gate_revision"], 2)
+
+    def test_silent_edit_before_adjudication_auto_invalidates_without_material_flag(self) -> None:
+        cases = (
+            ("study_plan_disk", "planning/study-plan.json", lambda d: d["core_topics"][0].update({"title": "Silently renamed topic"})),
+            ("prerequisite_graph", "planning/prerequisite-graph.json", lambda d: d["nodes"]["topic:TOP01"].update({"label": "Altered node"})),
+            ("selection_rationale", "planning/selection-rationale.json", lambda d: d["summary"].update({"notes": "Altered rationale note."})),
+            ("synthesis", "synthesis/frequency-matrix.json", lambda d: d["by_topic"]["TOP01"].update({"count": 1})),
+            ("profile_guidance", "student-profile.json", lambda d: d["exam_guidance"].update({"notes": "Open book"})),
+            ("profile_excluded", "student-profile.json", lambda d: d.update({"excluded": ["TOP99", "TOP01"]})),
+            ("profile_mastered", "student-profile.json", lambda d: d.update({"mastered_topics": ["TOP00", "TOP01"]})),
+            ("profile_language", "student-profile.json", lambda d: d.update({"output_language": "french"})),
+        )
+        for label, rel, mutate in cases:
+            with self.subTest(case=label):
+                with tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp) / "subj"
+                    root.mkdir()
+                    state_dir = subject_state.ensure_state_dir(root)
+                    plan, profile, course_map, products = self._seed_semantic_workspace(root)
+                    intake.init_approval_gates(root, execution="interactive", revision=1)
+                    for stage in ("intake", "course_map", "evidence_synthesis", "draft"):
+                        intake.approve_gate(root, stage, revision=1)
+                    draft = {
+                        "author_role": "fresh_planner",
+                        "planning_mode": "simplified",
+                        "complete": True,
+                        "study_plan": plan,
+                        "omissions": [],
+                        "tradeoffs": ["Minimal reading."],
+                    }
+                    bundle = review_flow.prepare_reviewer_bundle(
+                        root,
+                        draft=draft,
+                        student_requirements=profile,
+                        course_map=course_map,
+                        evidence_products=products,
+                        raw_subparts=[],
+                        planner_context_id="ctx-planner-silent",
+                        simplified_planning=True,
+                        require_five_audits=True,
+                        write=True,
+                    )
+                    intake.approve_gate(root, "adjudicated_plan", revision=1)
+                    intake.approve_gate(root, "checklists", revision=1)
+
+                    target = state_dir / rel
+                    doc = json.loads(target.read_text(encoding="utf-8"))
+                    mutate(doc)
+                    target.write_text(json.dumps(doc), encoding="utf-8")
+
+                    base_ev = [{"target": "TOP01", "ref": "course1.pdf#page=1", "check": "verified source citation"}]
+                    finding = {
+                        "id": "F1",
+                        "impact": "low",
+                        "location": "TOP01",
+                        "evidence": "Minor wording adjustment noted in TD1.",
+                        "smallest_fix": "Update wording only.",
+                    }
+                    adj = review_flow.record_adjudication(
+                        root,
+                        review_output={"findings": [finding], "checked_evidence": base_ev, "audits": make_five_audits()},
+                        decisions=[{
+                            "finding_id": "F1",
+                            "disposition": "accept",
+                            "reason": "Claimed non-material edit without flag.",
+                            "evidence": "td1.pdf#p1",
+                            "material": False,
+                        }],
+                        draft=draft,
+                        revision=1,
+                        budget_free=True,
+                        write=True,
+                    )
+                    self.assertTrue(adj["auto_invalidated"])
+                    self.assertTrue(adj["requires_rereview"])
+                    self.assertTrue(adj["approval_blocked"])
+                    self.assertEqual(adj["next_action"], "independent_rereview")
+                    self.assertEqual(adj["target_revision"], 2)
+                    self.assertTrue(adj["digest_drift"])
+                    self.assertEqual(adj["reviewed_digests"], bundle["reviewed_digests"])
+
+                    state = subject_state.StateManifest(root).load()
+                    self.assertEqual(state["gate_revision"], 2)
+                    self.assertEqual(state["approvals"]["adjudicated_plan"]["status"], "pending")
+                    self.assertEqual(state["approvals"]["checklists"]["status"], "invalidated")
+                    with self.assertRaises(review_flow.GateBlockedError):
+                        review_flow.assert_gate_approved(root, "adjudicated_plan")
+                    with self.assertRaises(review_flow.GateBlockedError):
+                        review_flow.assert_gate_approved(root, action="publish")
+
+    def test_timestamp_stability_and_post_approval_silent_edits_invalidate_gates(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "subj"
+            root.mkdir()
+            state_dir = subject_state.ensure_state_dir(root)
+            plan, profile, _draft, _adj = self._approve_full_bundle(root)
+
+            # Harmless timestamp / bookkeeping edits do NOT invalidate gates or publication.
+            for rel, patch in (
+                ("planning/study-plan.json", {"recorded_at": "2028-01-01T00:00:00Z", "run_metadata": {"run_id": "r2"}}),
+                ("planning/prerequisite-graph.json", {"updated_at": "2028-01-01T00:00:00Z"}),
+                ("planning/selection-rationale.json", {"generated_at": "2028-01-01T00:00:00Z"}),
+                ("synthesis/frequency-matrix.json", {"recorded_at": "2028-01-01T00:00:00Z"}),
+                ("student-profile.json", {"updated_at": "2028-01-01T00:00:00Z", "completed": ["T00", "T01"]}),
+            ):
+                p = state_dir / rel
+                doc = json.loads(p.read_text(encoding="utf-8"))
+                doc.update(patch)
+                p.write_text(json.dumps(doc), encoding="utf-8")
+
+            review_flow.assert_gate_approved(root, "adjudicated_plan", revision=1)
+            review_flow.assert_gate_approved(root, action="publish", revision=1)
+            review_flow.require_verified_publication(
+                state_dir, subject_state.StateManifest(root).load(), profile, plan
+            )
+
+        # Post-approval silent edit on disk invalidates at assert_gate_approved.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "subj-gate"
+            root.mkdir()
+            state_dir = subject_state.ensure_state_dir(root)
+            self._approve_full_bundle(root)
+
+            freq_path = state_dir / "synthesis" / "frequency-matrix.json"
+            freq_doc = json.loads(freq_path.read_text(encoding="utf-8"))
+            freq_doc["by_topic"]["TOP01"]["count"] = 1
+            freq_path.write_text(json.dumps(freq_doc), encoding="utf-8")
+
+            with self.assertRaisesRegex(review_flow.GateBlockedError, "synthesis"):
+                review_flow.assert_gate_approved(root, action="publish", revision=1)
+            state = subject_state.StateManifest(root).load()
+            self.assertEqual(state["gate_revision"], 2)
+            self.assertEqual(state["approvals"]["adjudicated_plan"]["status"], "pending")
+            self.assertEqual(state["approvals"]["checklists"]["status"], "invalidated")
+
+        # Post-approval silent edit in memory invalidates at require_verified_publication.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "subj-pub"
+            root.mkdir()
+            state_dir = subject_state.ensure_state_dir(root)
+            plan, profile, _draft, _adj = self._approve_full_bundle(root)
+
+            edited_plan = json.loads(json.dumps(plan))
+            edited_plan["core_topics"][0]["title"] = "Silently edited topic"
+            with self.assertRaisesRegex(ValueError, "digest"):
+                review_flow.require_verified_publication(
+                    state_dir, subject_state.StateManifest(root).load(), profile, edited_plan
+                )
+            state = subject_state.StateManifest(root).load()
+            self.assertEqual(state["gate_revision"], 2)
+            self.assertEqual(state["approvals"]["adjudicated_plan"]["status"], "pending")
+            self.assertEqual(state["approvals"]["checklists"]["status"], "invalidated")
+
+        # Stripping reviewed_digests or forging decisions.json without re-running reviewer bundle is blocked.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "subj-strip"
+            root.mkdir()
+            state_dir = subject_state.ensure_state_dir(root)
+            plan, profile, _draft, _adj = self._approve_full_bundle(root)
+
+            decisions_path = state_dir / "planning" / "decisions.json"
+            decisions_doc = json.loads(decisions_path.read_text(encoding="utf-8"))
+            decisions_doc.pop("reviewed_digests")
+            decisions_path.write_text(json.dumps(decisions_doc), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "digest"):
+                review_flow.require_verified_publication(
+                    state_dir, subject_state.StateManifest(root).load(), profile, plan
+                )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "subj-forge"
+            root.mkdir()
+            state_dir = subject_state.ensure_state_dir(root)
+            plan, profile, _draft, _adj = self._approve_full_bundle(root)
+
+            sel_path = state_dir / "planning" / "selection-rationale.json"
+            sel_doc = json.loads(sel_path.read_text(encoding="utf-8"))
+            sel_doc["summary"]["notes"] = "Forged without reviewer."
+            sel_path.write_text(json.dumps(sel_doc), encoding="utf-8")
+            decisions_path = state_dir / "planning" / "decisions.json"
+            decisions_doc = json.loads(decisions_path.read_text(encoding="utf-8"))
+            decisions_doc["reviewed_digests"] = review_flow.compute_semantic_digests(root, study_plan=plan, profile=profile)
+            decisions_path.write_text(json.dumps(decisions_doc), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "digest"):
+                review_flow.require_verified_publication(
+                    state_dir, subject_state.StateManifest(root).load(), profile, plan
+                )
+
+        # Deleting a persisted study-plan.json after approval invalidates gate.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "subj-del"
+            root.mkdir()
+            state_dir = subject_state.ensure_state_dir(root)
+            self._approve_full_bundle(root)
+            (state_dir / "planning" / "study-plan.json").unlink()
+            with self.assertRaisesRegex(review_flow.GateBlockedError, "study_plan"):
+                review_flow.assert_gate_approved(root, "adjudicated_plan", revision=1)
+
+
 if __name__ == "__main__":
     unittest.main()
