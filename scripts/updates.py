@@ -1131,17 +1131,81 @@ def _attempt_duration(attempt: Any) -> float | None:
     return None
 
 
-def _usage_field(entries: list[dict[str, Any]], key: str, unit: str) -> dict[str, Any]:
-    values = [e[key] for e in entries
-              if isinstance(e.get(key), (int, float)) and not isinstance(e.get(key), bool)]
+_NON_REPORTED_USAGE_SOURCES: frozenset[str] = frozenset({
+    "estimated",
+    "inferred",
+    "synthetic",
+    "mock",
+    "approx",
+    "approximate",
+})
+
+
+def _sanitize_usage_entry(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+    if raw.get("estimated") is True or raw.get("inferred") is True:
+        return None
+    source = str(raw.get("source") or "").strip().casefold()
+    if source in _NON_REPORTED_USAGE_SOURCES:
+        return None
+    # Subscription percentages, quota resets, and estimated/approx values are never usage evidence (D16).
+    cleaned = {
+        k: v
+        for k, v in raw.items()
+        if not str(k).casefold().startswith(("subscription", "quota", "estimated", "inferred", "approx"))
+    }
+    return cleaned if cleaned else None
+
+
+def _is_valid_usage_number(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and value >= 0
+
+
+def _usage_field(entries: list[dict[str, Any]], key: str, unit: str, *, total_attempts: int = 0) -> dict[str, Any]:
+    values = [
+        e[key]
+        for e in entries
+        if _is_valid_usage_number(e.get(key))
+    ]
+    reported_count = len(values)
+    denom = max(total_attempts, len(entries), reported_count)
+    missing_count = max(0, denom - reported_count)
     if not values:
-        return {"value": None, "unit": unit, "status": "unavailable", "source": None}
-    return {"value": _clean_number(sum(values)), "unit": unit,
-            "status": "provider_reported", "source": "provider"}
+        return {
+            "value": None,
+            "unit": unit,
+            "status": "unavailable",
+            "source": None,
+            "reported_count": 0,
+            "missing_count": missing_count,
+        }
+    return {
+        "value": _clean_number(sum(values)),
+        "unit": unit,
+        "status": "provider_reported",
+        "source": "provider",
+        "reported_count": reported_count,
+        "missing_count": missing_count,
+    }
 
 
 def _clean_number(value: float) -> int | float:
     return int(value) if float(value).is_integer() else round(float(value), 6)
+
+
+def _extract_gap_messages(raw_gaps: Any) -> list[str]:
+    out: list[str] = []
+    if not isinstance(raw_gaps, (list, tuple)):
+        return out
+    for g in raw_gaps:
+        if isinstance(g, dict):
+            msg = g.get("message") or g.get("disclosure")
+            if msg:
+                out.append(str(msg))
+        elif g is not None and str(g).strip():
+            out.append(str(g))
+    return out
 
 
 def build_run_report(
@@ -1153,11 +1217,16 @@ def build_run_report(
     queue_delay_seconds: float | None = None,
     peak_concurrency: int | None = None,
     retries: int = 0,
-    skipped_duplicates: int = 0,
+    slice_retries: int | None = None,
+    skipped_duplicates: int | None = None,
+    cache_hits: int | None = None,
+    escalations: list[dict[str, Any]] | int | None = None,
+    rejected_escalations: list[dict[str, Any]] | None = None,
     gaps: list[Any] | None = None,
     cache_reuse: dict[str, Any] | None = None,
     role_models: list[dict[str, Any]] | None = None,
     provider_usage: list[dict[str, Any]] | None = None,
+    queue_report: dict[str, Any] | None = None,
     stage_durations: dict[str, Any] | None = None,
     solution_audits: list[Any] | None = None,
     review_decisions: list[Any] | None = None,
@@ -1166,29 +1235,131 @@ def build_run_report(
     root: str | Path | None = None,
 ) -> dict[str, Any]:
     """Build an honest run report: wall vs summed worker time, provider counters only (D16)."""
-    durations = [d for d in (_attempt_duration(a) for a in (attempts or [])) if d is not None]
+    qr = queue_report if isinstance(queue_report, dict) else {}
+
+    eff_attempts: list[dict[str, Any]] = (
+        list(attempts)
+        if attempts is not None
+        else [a for a in (qr.get("attempts") or []) if isinstance(a, dict)]
+    )
+    eff_peak = peak_concurrency if peak_concurrency is not None else qr.get("peak_concurrency")
+    if skipped_duplicates is not None:
+        eff_skipped_duplicates = int(skipped_duplicates)
+    elif isinstance(qr.get("duplicate_count"), int) and not isinstance(qr.get("duplicate_count"), bool):
+        eff_skipped_duplicates = int(qr["duplicate_count"])
+    elif isinstance(qr.get("skipped_duplicates"), list):
+        eff_skipped_duplicates = len(qr["skipped_duplicates"])
+    else:
+        eff_skipped_duplicates = 0
+
+    if slice_retries is not None:
+        eff_slice_retries = int(slice_retries)
+    elif isinstance(qr.get("slice_retries"), int) and not isinstance(qr.get("slice_retries"), bool):
+        eff_slice_retries = int(qr["slice_retries"])
+    else:
+        eff_slice_retries = 0
+
+    if cache_hits is not None:
+        eff_cache_hits: int | None = int(cache_hits)
+    elif isinstance(qr.get("cache_hits"), int) and not isinstance(qr.get("cache_hits"), bool):
+        eff_cache_hits = int(qr["cache_hits"])
+    elif isinstance(cache_reuse, dict) and isinstance(cache_reuse.get("cache_hits"), int) and not isinstance(cache_reuse.get("cache_hits"), bool):
+        eff_cache_hits = int(cache_reuse["cache_hits"])
+    else:
+        eff_cache_hits = None
+
+    if isinstance(escalations, list):
+        eff_escalations = _scrub_value(list(escalations))
+        eff_escalation_count = len(eff_escalations)
+    elif isinstance(escalations, int) and not isinstance(escalations, bool):
+        eff_escalations = []
+        eff_escalation_count = max(0, int(escalations))
+    elif isinstance(qr.get("escalations"), list):
+        eff_escalations = _scrub_value(list(qr["escalations"]))
+        raw_ec = qr.get("escalation_count")
+        eff_escalation_count = (
+            int(raw_ec) if isinstance(raw_ec, int) and not isinstance(raw_ec, bool) else len(eff_escalations)
+        )
+    elif isinstance(qr.get("escalation_count"), int) and not isinstance(qr.get("escalation_count"), bool):
+        eff_escalations = []
+        eff_escalation_count = max(0, int(qr["escalation_count"]))
+    else:
+        eff_escalations = []
+        eff_escalation_count = 0
+
+    if isinstance(rejected_escalations, list):
+        eff_rejected_escalations = _scrub_value(list(rejected_escalations))
+        eff_rejected_escalation_count = len(eff_rejected_escalations)
+    elif isinstance(qr.get("rejected_escalations"), list):
+        eff_rejected_escalations = _scrub_value(list(qr["rejected_escalations"]))
+        raw_rc = qr.get("rejected_escalation_count")
+        eff_rejected_escalation_count = (
+            int(raw_rc) if isinstance(raw_rc, int) and not isinstance(raw_rc, bool) else len(eff_rejected_escalations)
+        )
+    elif isinstance(qr.get("rejected_escalation_count"), int) and not isinstance(qr.get("rejected_escalation_count"), bool):
+        eff_rejected_escalations = []
+        eff_rejected_escalation_count = max(0, int(qr["rejected_escalation_count"]))
+    else:
+        eff_rejected_escalations = []
+        eff_rejected_escalation_count = 0
+
+    merged_gaps = _handoff_list(gaps)
+    for msg in _extract_gap_messages(qr.get("evidence_gaps")):
+        if msg not in merged_gaps:
+            merged_gaps.append(msg)
+    for rej in eff_rejected_escalations:
+        if isinstance(rej, dict) and rej.get("disclosure"):
+            msg = str(rej["disclosure"])
+            if msg not in merged_gaps:
+                merged_gaps.append(msg)
+
+    durations = [d for d in (_attempt_duration(a) for a in eff_attempts) if d is not None]
     summed_worker = _clean_number(sum(durations)) if durations else None
     active = (
         _clean_number(float(active_processing_seconds)) if active_processing_seconds is not None
         else summed_worker
     )
 
-    entries = [e for e in (provider_usage or []) if isinstance(e, dict)]
-    # Subscription percentages and quota resets are never usage evidence (D16).
-    entries = [{k: v for k, v in e.items()
-                if not str(k).casefold().startswith(("subscription", "quota"))} for e in entries]
-    cost_units = {str(e.get("cost_unit")) for e in entries if e.get("cost") is not None and e.get("cost_unit")}
-    cost_field = _usage_field(entries, "cost", next(iter(cost_units)) if len(cost_units) == 1 else "unavailable")
+    if provider_usage:
+        raw_entries = list(provider_usage)
+    else:
+        raw_entries = []
+        for att in eff_attempts:
+            if not isinstance(att, dict):
+                continue
+            cand = att.get("usage") if isinstance(att.get("usage"), dict) else att.get("provider_usage")
+            if isinstance(cand, dict):
+                raw_entries.append(cand)
+    entries = [cleaned for raw in raw_entries if (cleaned := _sanitize_usage_entry(raw)) is not None]
+    total_attempts = len(eff_attempts)
+    cost_units = {
+        str(e.get("cost_unit"))
+        for e in entries
+        if _is_valid_usage_number(e.get("cost")) and e.get("cost_unit")
+    }
+    cost_field = _usage_field(
+        entries,
+        "cost",
+        next(iter(cost_units)) if len(cost_units) == 1 else "unavailable",
+        total_attempts=total_attempts,
+    )
     if len(cost_units) > 1:
-        cost_field = {"value": None, "unit": "unavailable", "status": "unavailable", "source": None}
+        cost_field = {
+            "value": None,
+            "unit": "unavailable",
+            "status": "unavailable",
+            "source": None,
+            "reported_count": 0,
+            "missing_count": max(total_attempts, len(entries)),
+        }
     usage = {
-        "input_tokens": _usage_field(entries, "input_tokens", "tokens"),
-        "output_tokens": _usage_field(entries, "output_tokens", "tokens"),
-        "cached_tokens": _usage_field(entries, "cached_tokens", "tokens"),
+        "input_tokens": _usage_field(entries, "input_tokens", "tokens", total_attempts=total_attempts),
+        "output_tokens": _usage_field(entries, "output_tokens", "tokens", total_attempts=total_attempts),
+        "cached_tokens": _usage_field(entries, "cached_tokens", "tokens", total_attempts=total_attempts),
         "cost": cost_field,
         "note": (
             "Provider-reported counters only, with units; missing fields are unavailable "
-            "and never inferred from subscription percentages or quotas."
+            "and never inferred from subscription percentages, quotas, or estimates."
         ),
     }
 
@@ -1262,9 +1433,13 @@ def build_run_report(
         f"- Active processing: {_fmt(active)}",
         f"- User wait: {_fmt(_clean_number(float(user_wait_seconds)) if user_wait_seconds is not None else None)}",
         f"- Queue delay: {_fmt(_clean_number(float(queue_delay_seconds)) if queue_delay_seconds is not None else None)}",
-        f"- Peak concurrency: {peak_concurrency if peak_concurrency is not None else 'unavailable'}",
+        f"- Peak concurrency: {eff_peak if eff_peak is not None else 'unavailable'}",
+        f"- Cache hits: {eff_cache_hits if eff_cache_hits is not None else 'unavailable'}",
         f"- Retries: {retries}",
-        f"- Skipped duplicates: {skipped_duplicates}",
+        f"- Slice retries: {eff_slice_retries}",
+        f"- Escalations: {eff_escalation_count}",
+        f"- Rejected escalations: {eff_rejected_escalation_count}",
+        f"- Skipped duplicates: {eff_skipped_duplicates}",
         f"- Validation status: {validation_label}",
         f"- Execution constraints: {constraints_label}",
         f"- Input tokens: {usage['input_tokens']['value'] if usage['input_tokens']['value'] is not None else 'unavailable'} ({usage['input_tokens']['unit']})",
@@ -1284,17 +1459,23 @@ def build_run_report(
         "active_processing_s": active,
         "user_wait_s": _clean_number(float(user_wait_seconds)) if user_wait_seconds is not None else None,
         "queue_delay_s": _clean_number(float(queue_delay_seconds)) if queue_delay_seconds is not None else None,
-        "peak_concurrency": peak_concurrency,
+        "peak_concurrency": eff_peak,
+        "cache_hits": eff_cache_hits,
         "retries": retries,
-        "skipped_duplicates": skipped_duplicates,
-        "gaps": _handoff_list(gaps),
+        "slice_retries": eff_slice_retries,
+        "escalation_count": eff_escalation_count,
+        "escalations": eff_escalations,
+        "rejected_escalation_count": eff_rejected_escalation_count,
+        "rejected_escalations": eff_rejected_escalations,
+        "skipped_duplicates": eff_skipped_duplicates,
+        "gaps": merged_gaps,
         "cache_reuse": _scrub_value(cache_reuse) if isinstance(cache_reuse, dict) else cache_reuse,
         "stage_durations": clean_stage_durations,
         "solution_audits": clean_solution_audits,
         "review_decisions": clean_review_decisions,
         "validation_status": clean_validation_status,
         "execution_constraints": clean_constraints,
-        "attempts": copy.deepcopy(attempts or []),
+        "attempts": copy.deepcopy(eff_attempts),
         "roles": roles,
         "usage": usage,
         "summary_text": summary_text,
