@@ -20,6 +20,8 @@ Answer one numbered form. Confirm the module name, choose autonomous or interact
 
 Without past papers you get the first two files, with priorities based on your course. Unreadable papers appear as evidence gaps. Repeated subparts and duplicate copies count once per sitting. Different assessment types stay separate.
 
+Default outputs are 100% portable with standard relative links and visible filenames, page ranges, and locators requiring zero desktop setup. On **Linux with Zed and Okular** (v1 scope; Windows and macOS are not supported), you can optionally opt in to one-click PDF page jumps via `scripts/native_pdf.py` (`setup`, `register` / `relink`, `unregister`, `uninstall`, `status`) and `scripts/checklist.py publish-module --native-pdf` without changing your default `application/pdf` handler or mobile plain-text output.
+
 See the [worked linear algebra example](examples/synthetic-linear-algebra/README.md).
 
 ## Resume or upgrade

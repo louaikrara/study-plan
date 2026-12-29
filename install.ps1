@@ -66,6 +66,7 @@ $SkillFiles = @(
     "scripts/inventory.py",
     "scripts/markdown_lint.py",
     "scripts/mock_isolation.py",
+    "scripts/native_pdf.py",
     "scripts/progress.py",
     "scripts/queue_manager.py",
     "scripts/review_flow.py",

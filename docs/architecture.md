@@ -6,7 +6,7 @@ This document explains how `study-plan` separates your original study materials,
 
 [`distribution-manifest.json`](../distribution-manifest.json) is the single authoritative source declaring explicit `local`, `web`, `release`, and `disposition` memberships for every tracked runtime helper, reference, asset, and legal file—plus explicit `non_packaged` rules for documentation, examples, tests, tooling, and CI config.
 
-- `tools/build_release.py` reads directly from `distribution-manifest.json` to emit deterministic `study-plan-v<version>.zip` (local coding-agent bundle, 29 files including all 17 Python helpers), `study-plan-web-skill-v<version>.zip` (strictly plain-text web bundle: `study-plan/SKILL.md`, `study-plan/LICENSE.txt`, `study-plan/NOTICE.txt`), `STUDY_PLAN_GEMINI.md`, `STUDY_PLAN_BASIC_CHAT.md`, and `SHA256SUMS.txt`.
+- `tools/build_release.py` reads directly from `distribution-manifest.json` to emit deterministic `study-plan-v<version>.zip` (local coding-agent bundle, 30 files including all 18 Python helpers), `study-plan-web-skill-v<version>.zip` (strictly plain-text web bundle: `study-plan/SKILL.md`, `study-plan/LICENSE.txt`, `study-plan/NOTICE.txt`), `STUDY_PLAN_GEMINI.md`, `STUDY_PLAN_BASIC_CHAT.md`, and `SHA256SUMS.txt`.
 - `tools/audit_repo.py` mechanically verifies `install.sh` (`SKILL_FILES`), `install.ps1` (`$SkillFiles`), Python syntax-check coverage, web-package isolation, undeclared tracked files, pinned download URLs, `LICENSE`/`NOTICE` integrity, `agents/openai.yaml` discovery metadata, Track 2 local-asset contract guards (strategy, language, bidi, and preview gate), and (with `--dist-dir`) built archive contents and checksums.
 
 ## Directory Layout Inside a Subject Folder

@@ -9,6 +9,11 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote, unquote
 
+try:
+    from scripts import native_pdf
+except ImportError:
+    import native_pdf
+
 _MOCK_NAME_RE = re.compile(r"^STUDY_MOCK_[A-Za-z0-9][A-Za-z0-9._-]*\.md$")
 _MARKING_NAME_RE = re.compile(r"^STUDY_MARKING_[A-Za-z0-9][A-Za-z0-9._-]*\.md$")
 _FENCED_ALL_DOCS: frozenset[str] = frozenset({"STUDY_SOLUTIONS.md", "EXAM_PATTERNS.md"})
@@ -26,6 +31,8 @@ _MD_LINK_TARGET_RE = re.compile(r"\]\(([^)]*)\)")
 _VALID_MD_LINK_RE = re.compile(r"\[[^\[\]]*\]\([^)]*\)")
 _CHECKBOX_PREFIX_RE = re.compile(r"^(\s*(?:[-*+] )?)\[[xX ]\] ")
 _PDF_PAGE_FRAGMENT_RE = re.compile(r"^page=([1-9]\d*)$")
+_URI_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
+_REFERENCE_URI_RE = re.compile(r"^ {0,3}\[[^\[\]]+\]:\s*<?([A-Za-z][A-Za-z0-9+.-]*:[^\s>]+)")
 
 RLM = "\u200f"
 LRM = "\u200e"
@@ -348,6 +355,55 @@ def _missing_ref_labels(lang: str) -> tuple[str, str]:
     return ("Missing reference", "locator unavailable")
 
 
+def _known_pdf_page_count(rel_posix: str, *, root: Path | None) -> int | None:
+    """Return known positive PDF page count from <root>/.exam-prep/inventory.json if available."""
+    if root is None:
+        return None
+    inv_path = root / ".exam-prep" / "inventory.json"
+    if not inv_path.is_file() or inv_path.is_symlink():
+        return None
+    try:
+        data = json.loads(inv_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+        return None
+    files = data.get("files") if isinstance(data, dict) else None
+    entry = files.get(rel_posix) if isinstance(files, dict) else None
+    pages = entry.get("pages") if isinstance(entry, dict) else None
+    if type(pages) is int and pages >= 1:
+        return pages
+    return None
+
+
+def format_native_pdf_suffix(
+    locator: str | None,
+    *,
+    pages: Any = None,
+    subject_id: str | None = None,
+    root: Path | None = None,
+    lang: str = "english",
+) -> str:
+    """Return ' · [Open p. N in Okular](study-plan-pdf://...)' for valid paged PDFs when opted in, else ''."""
+    if not subject_id:
+        return ""
+    eff_lang = _normalize_single_lang(lang) or "english"
+    first_page, _ = format_page_range(pages, lang=eff_lang)
+    if first_page is None:
+        return ""
+    safe_loc = _is_safe_rel_locator(locator)
+    if not safe_loc or not safe_loc.lower().endswith(".pdf"):
+        return ""
+    if root is not None and not _is_valid_local_file(safe_loc, root=root):
+        return ""
+    known_pages = _known_pdf_page_count(safe_loc, root=root)
+    if known_pages is not None and first_page > known_pages:
+        return ""
+    try:
+        action = native_pdf.format_native_pdf_action_md(subject_id, safe_loc, first_page, lang=eff_lang)
+    except native_pdf.NativePdfError:
+        return ""
+    return f" · {action}"
+
+
 def format_source_ref_md(
     locator: str | None,
     *,
@@ -358,6 +414,7 @@ def format_source_ref_md(
     root: Path | None = None,
     bold: bool = False,
     lang: str = "english",
+    native_pdf_subject_id: str | None = None,
 ) -> str:
     """Format a validated local Markdown reference with PDF page jump, or flag missing evidence."""
     eff_lang = _normalize_single_lang(lang) or "english"
@@ -384,7 +441,15 @@ def format_source_ref_md(
     if desc:
         visible_parts.append(desc)
     tail = sep.join(visible_parts)
-    return f"{head} — {tail}" if tail else head
+    base_ref = f"{head} — {tail}" if tail else head
+    suffix = format_native_pdf_suffix(
+        safe_loc,
+        pages=pages,
+        subject_id=native_pdf_subject_id,
+        root=root,
+        lang=eff_lang,
+    )
+    return f"{base_ref}{suffix}"
 
 
 def format_source_ref_plain_parts(
@@ -572,6 +637,7 @@ def lint_markdown(
     max_table_cols: int = 4,
     max_table_line_len: int = 100,
     check_links: bool = True,
+    allow_native_pdf_links: bool = False,
     raise_on_error: bool = False,
 ) -> dict[str, Any]:
     """Validate Markdown in three phases: fenced code blocks, inline code spans, then prose/tables/links."""
@@ -784,8 +850,69 @@ def lint_markdown(
             targets = _MD_LINK_TARGET_RE.findall(link_scan)
             if link_scan.count("](") != len(targets):
                 violations.append(_violation("broken_link_syntax", "Broken Markdown link syntax.", line=lineno))
+            # A reference destination can follow the label on the next line.
+            definition_line = link_scan
+            if lineno > 1 and re.fullmatch(r" {0,3}\[[^\[\]]+\]:\s*", lines[lineno - 2]):
+                definition_line = lines[lineno - 2] + link_scan
+            definition = _REFERENCE_URI_RE.match(definition_line)
+            if definition:
+                targets.append(definition.group(1))
             for target in targets:
                 links.append(target)
+                if _URI_SCHEME_RE.match(target):
+                    if not allow_native_pdf_links:
+                        violations.append(
+                            _violation(
+                                "custom_scheme_link_disallowed",
+                                f"custom URI scheme link is disallowed in portable output: {target}",
+                                line=lineno,
+                                target=target,
+                            )
+                        )
+                        continue
+                    if not target.startswith(f"{native_pdf.SCHEME}://"):
+                        violations.append(
+                            _violation(
+                                "custom_scheme_link_disallowed",
+                                f"unsupported URI scheme in link: {target}",
+                                line=lineno,
+                                target=target,
+                            )
+                        )
+                        continue
+                    try:
+                        parsed_native = native_pdf.parse_native_pdf_uri(target, strict_encoding=True)
+                    except native_pdf.NativePdfError as exc:
+                        violations.append(
+                            _violation(
+                                "invalid_native_pdf_link",
+                                f"invalid native PDF link {target}: {exc.message}",
+                                line=lineno,
+                                target=target,
+                            )
+                        )
+                        continue
+                    if root is not None and not _is_valid_local_file(parsed_native.rel_file, root=root):
+                        violations.append(
+                            _violation(
+                                "invalid_native_pdf_link",
+                                f"native PDF target does not exist inside subject root: {target}",
+                                line=lineno,
+                                target=target,
+                            )
+                        )
+                        continue
+                    known_pages = _known_pdf_page_count(parsed_native.rel_file, root=root)
+                    if known_pages is not None and parsed_native.page > known_pages:
+                        violations.append(
+                            _violation(
+                                "invalid_native_pdf_link",
+                                f"native PDF page {parsed_native.page} exceeds known page count {known_pages}: {target}",
+                                line=lineno,
+                                target=target,
+                            )
+                        )
+                    continue
                 if target.count("#") > 1:
                     violations.append(
                         _violation("invalid_link_fragment", f"invalid link fragment {target}", line=lineno, target=target)
@@ -830,6 +957,7 @@ def lint_file(
     allow_fenced_code: bool | None = None,
     allow_tables: bool | None = None,
     check_links: bool = True,
+    allow_native_pdf_links: bool = False,
     raise_on_error: bool = False,
 ) -> dict[str, Any]:
     """Read a UTF-8 Markdown file and validate it with lint_markdown."""
@@ -844,6 +972,7 @@ def lint_file(
         allow_fenced_code=allow_fenced_code,
         allow_tables=allow_tables,
         check_links=check_links,
+        allow_native_pdf_links=allow_native_pdf_links,
         raise_on_error=raise_on_error,
     )
 
@@ -864,6 +993,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--no-fenced", action="store_true", help="Explicitly disallow fenced code blocks.")
     parser.add_argument("--no-tables", action="store_true", help="Explicitly disallow Markdown tables.")
     parser.add_argument("--no-links", action="store_true", help="Skip local file link checks.")
+    parser.add_argument(
+        "--allow-native-pdf-links",
+        action="store_true",
+        help="Validate opt-in study-plan-pdf:// links instead of rejecting custom schemes.",
+    )
     args = parser.parse_args(argv)
 
     allow_fenced: bool | None = None
@@ -885,6 +1019,7 @@ def main(argv: list[str] | None = None) -> int:
             allow_fenced_code=allow_fenced,
             allow_tables=allow_tables,
             check_links=not args.no_links,
+            allow_native_pdf_links=bool(args.allow_native_pdf_links),
         )
     except OSError as exc:
         print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))

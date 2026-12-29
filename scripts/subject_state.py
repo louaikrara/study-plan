@@ -392,7 +392,20 @@ class StateManifest:
         status: str = "active",
     ) -> dict[str, Any]:
         self._require_parent_writer()
-        record: dict[str, Any] = {
+        return self.save(self.initial_record(
+            subject_name=subject_name, subject_id=subject_id, phase=phase, status=status
+        ))
+
+    def initial_record(
+        self,
+        *,
+        subject_name: str | None = None,
+        subject_id: str | None = None,
+        phase: str = "init",
+        status: str = "active",
+    ) -> dict[str, Any]:
+        """Construct initial state without writing it before registration succeeds."""
+        return {
             "schema_version": SCHEMA_VERSION,
             "subject_id": subject_id or f"subj-{uuid.uuid4().hex[:12]}",
             "subject_name": subject_name,
@@ -406,7 +419,6 @@ class StateManifest:
             "owner_role": "parent",
             "updated_at": _utc_now(),
         }
-        return self.save(record)
 
     def update(self, **changes: Any) -> dict[str, Any]:
         self._require_parent_writer()

@@ -3451,6 +3451,7 @@ def render_module_exam_patterns_md(
     owner_role: str = "parent",
     output_language: str | None = None,
     language_mix_instructions: str | None = None,
+    native_pdf_subject_id: str | None = None,
 ) -> str:
     """Render <Module> exam patterns.md with linked evidence and guidance separated from history (#23, #24)."""
     report_name = subject_state.module_output_names(module_name, include_report=True)["report"]
@@ -3778,6 +3779,7 @@ def render_module_exam_patterns_md(
                     subpart=q.get("subpart"),
                     root=canonical_root,
                     lang=base_lang,
+                    native_pdf_subject_id=native_pdf_subject_id,
                 )
                 lines.append(f"  {_bullet(ref_md)}")
         else:
@@ -3797,7 +3799,13 @@ def render_module_exam_patterns_md(
 
     md = "\n".join(lines).rstrip() + "\n"
     if canonical_root is not None:
-        markdown_lint.lint_markdown(md, doc_name=report_name, root=canonical_root, raise_on_error=True)
+        markdown_lint.lint_markdown(
+            md,
+            doc_name=report_name,
+            root=canonical_root,
+            allow_native_pdf_links=bool(native_pdf_subject_id),
+            raise_on_error=True,
+        )
 
     if write and canonical_root is not None:
         target_path = canonical_root / report_name
