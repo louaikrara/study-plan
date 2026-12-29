@@ -472,8 +472,8 @@ class TestLegacyCustomLanguageMigration(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "choose a standalone"):
                 checklist.publish_module_outputs(root, module_name="Algos", study_plan=stale_plan, synthesis_products=syn)
             self.assertFalse((root / "Algos plan.md").exists())
-            self.assertEqual(json.loads((state_dir / "student-profile.json").read_text()), unresolved)
-            self.assertEqual(json.loads((state_dir / "planning/study-plan.json").read_text()), stale_plan)
+            self.assertEqual(json.loads((state_dir / "student-profile.json").read_text(encoding="utf-8")), unresolved)
+            self.assertEqual(json.loads((state_dir / "planning/study-plan.json").read_text(encoding="utf-8")), stale_plan)
             subject_state.atomic_write_json(state_dir / "student-profile.json", legacy_profile)
             pub = checklist.publish_module_outputs(
                 root, module_name="Algos", study_plan=stale_plan, synthesis_products=syn

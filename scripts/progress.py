@@ -337,7 +337,7 @@ def _continues_formula_note(
     # from a separate handwritten note using the last published text.
     if exported:
         joined = _formula_note_text(f"{previous} {line}")
-        if any(original.startswith(joined) for original in exported):
+        if any(mobile.startswith(joined) for mobile in exported):
             return True
     return bool(
         in_formula_block and "`" not in line

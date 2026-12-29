@@ -379,7 +379,7 @@ class TestModulePublication(unittest.TestCase):
                 route = review_flow.decide_final_check_route(policy, risk_signals=profile["risk_signals"])
                 review_flow.record_final_check_outcome(root, route_decision=route, outcome="passed")
                 self.assertTrue(publish()["ok"])
-            record = json.loads((base / "planning/decisions.json").read_text())
+            record = json.loads((base / "planning/decisions.json").read_text(encoding="utf-8"))
             del record["reading_minimality_audit"]["shorten_passage"]
             subject_state.atomic_write_json(base / "planning/decisions.json", record)
             with self.assertRaisesRegex(ValueError, "shorten_passage"):

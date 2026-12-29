@@ -580,7 +580,7 @@ class TestReadingMinimalityReviewFlow(unittest.TestCase):
             root = Path(tmp)
             cm, products, profile = _make_disjoint_fixture(root)
             synthesis.build_study_plan(products, course_map=cm, profile=profile, root=root, write=True)
-            plan = json.loads((root / ".exam-prep/planning/study-plan.json").read_text())
+            plan = json.loads((root / ".exam-prep/planning/study-plan.json").read_text(encoding="utf-8"))
             plan["tasks"][0]["justification"]["needed_by_task_ids"] = []
             review = {"findings": [], "checked_evidence": [{"target": "T01", "check": "Checked division steps"}],
                       "reading_minimality_audit": READING_AUDIT}
