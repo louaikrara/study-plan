@@ -635,6 +635,77 @@ def _extract_reading_justifications(draft: dict[str, Any]) -> dict[str, dict[str
     return out
 
 
+def _extract_study_plan_doc(root: Path, draft_or_plan: dict[str, Any] | None) -> dict[str, Any] | None:
+    if isinstance(draft_or_plan, dict):
+        nested = draft_or_plan.get("study_plan")
+        if isinstance(nested, dict):
+            return nested
+        if "tasks" in draft_or_plan or "core_topics" in draft_or_plan:
+            return draft_or_plan
+    plan_path = root / subject_state.STATE_DIR_NAME / "planning" / "study-plan.json"
+    if plan_path.is_file():
+        loaded = json.loads(plan_path.read_text(encoding="utf-8"))
+        if isinstance(loaded, dict):
+            return loaded
+    return None
+
+
+def _check_prerequisite_graph_gate(
+    root: Path,
+    draft_or_plan: dict[str, Any] | None,
+    *,
+    require: bool = False,
+    error_cls: type[Exception] = ValueError,
+) -> dict[str, Any] | None:
+    """Enforce a valid persisted prerequisite graph on fresh runs while keeping legacy v2.0.0 readable."""
+    canonical_root = subject_state.resolve_subject_root(root)
+    graph_path = canonical_root / synthesis.PREREQUISITE_GRAPH_REL
+
+    def _raise(msg: str, cause: Exception | None = None) -> None:
+        if error_cls is ReviewerValidationError:
+            err = ReviewerValidationError([msg])
+        else:
+            err = error_cls(msg)
+        if cause is not None:
+            raise err from cause
+        raise err
+
+    sources: list[dict[str, Any]] = []
+    if isinstance(draft_or_plan, dict):
+        sources.append(draft_or_plan)
+        if isinstance(draft_or_plan.get("study_plan"), dict):
+            sources.append(draft_or_plan["study_plan"])
+    for rel in ("planning/study-plan.json", "state.json"):
+        p = canonical_root / subject_state.STATE_DIR_NAME / rel
+        if p.is_file():
+            try:
+                loaded = json.loads(p.read_text(encoding="utf-8"))
+            except (OSError, ValueError, json.JSONDecodeError):
+                loaded = None
+            if isinstance(loaded, dict):
+                sources.append(loaded)
+
+    has_marker = any(
+        src.get("requires_prerequisite_graph") is True
+        or bool(src.get("prerequisite_graph_rel"))
+        or bool(src.get("prerequisite_graph"))
+        for src in sources
+    )
+    if not require and not graph_path.is_file() and not has_marker:
+        return None
+    if not graph_path.is_file():
+        _raise(f"Missing required prerequisite graph at {synthesis.PREREQUISITE_GRAPH_REL}.")
+    try:
+        graph = synthesis.load_prerequisite_graph(canonical_root)
+        study_plan = _extract_study_plan_doc(canonical_root, draft_or_plan)
+        synthesis.validate_prerequisite_graph(graph, study_plan=study_plan, raise_on_error=True)
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        if isinstance(exc, synthesis.PrerequisiteGraphError) and error_cls is ValueError:
+            raise
+        _raise(str(exc), cause=exc)
+    return graph
+
+
 def prepare_reviewer_bundle(
     root: str | Path,
     *,
@@ -653,6 +724,7 @@ def prepare_reviewer_bundle(
     reviewer_config: dict[str, Any] | None = None,
     reviewer_context_id: str | None = None,
     simplified_planning: bool = False,
+    require_prerequisite_graph: bool = False,
     write: bool = False,
     owner_role: str = "parent",
 ) -> dict[str, Any]:
@@ -669,6 +741,12 @@ def prepare_reviewer_bundle(
     if is_simplified and mock is not None:
         raise ReviewerBundleError("Mocks are dropped from simplified planning and cannot be included in the reviewer bundle.")
     _validate_complete_draft(draft, simplified_planning=is_simplified)
+    prereq_graph = _check_prerequisite_graph_gate(
+        canonical_root,
+        draft,
+        require=require_prerequisite_graph,
+        error_cls=ReviewerBundleError,
+    )
 
     if not isinstance(student_requirements, dict) or not isinstance(course_map, dict) or not isinstance(evidence_products, dict):
         raise ReviewerBundleError(
@@ -744,6 +822,9 @@ def prepare_reviewer_bundle(
     }
     if is_simplified or reading_justifications:
         bundle["reading_justifications"] = reading_justifications
+    if prereq_graph is not None:
+        bundle["prerequisite_graph_rel"] = synthesis.PREREQUISITE_GRAPH_REL
+        bundle["prerequisite_graph"] = copy.deepcopy(prereq_graph)
 
     if write:
         plan_dir = subject_state.ensure_state_dir(canonical_root) / "planning"
@@ -1114,6 +1195,7 @@ def record_adjudication(
     next_revision: int | None = None,
     force_major_rewrite: bool = False,
     budget_free: bool = False,
+    require_prerequisite_graph: bool = False,
     write: bool = False,
     owner_role: str = "parent",
 ) -> dict[str, Any]:
@@ -1123,6 +1205,12 @@ def record_adjudication(
 
     canonical_root = subject_state.resolve_subject_root(root)
     context = _review_draft(canonical_root, draft)
+    _check_prerequisite_graph_gate(
+        canonical_root,
+        context,
+        require=require_prerequisite_graph,
+        error_cls=ReviewerValidationError,
+    )
     is_budget_free = budget_free or _simplified(context)
     validated = validate_reviewer_output(
         review_output, draft=context, budget_free=is_budget_free, raise_on_error=True
@@ -1494,6 +1582,7 @@ def require_verified_publication(base: Path, state: dict, profile: dict, plan: d
         if errors:
             raise ValueError("Publication blocked: " + "; ".join(errors))
         _require_reading_evidence(plan)
+    _check_prerequisite_graph_gate(base.parent, plan, error_cls=ValueError)
     if any(type(value) is not int or value != revision for value in (
         review.get("revision"), route.get("revision"), outcome.get("revision"), outcome.get("verified_revision")
     )):

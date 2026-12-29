@@ -1,0 +1,668 @@
+"""Tests for persisted recursive prerequisite graph stage and deterministic validator (#49)."""
+from __future__ import annotations
+
+import io
+import json
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
+
+from scripts import checklist, curriculum, review_flow, subject_state, synthesis
+
+
+def _write_pdf(root: Path, rel: str) -> None:
+    path = root / rel
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"%PDF-1.4\n%%EOF\n")
+
+
+def _make_chain_fixture(root: Path) -> tuple[dict, dict, dict]:
+    _write_pdf(root, "Courses/ch1-matrices.pdf")
+    _write_pdf(root, "Courses/ch2-determinants.pdf")
+    _write_pdf(root, "Courses/ch3-eigenvalues.pdf")
+    _write_pdf(root, "TD/td1.pdf")
+    _write_pdf(root, "Exams/2024.pdf")
+    _write_pdf(root, "Exams/2025.pdf")
+
+    course_map = {
+        "schema_version": "1.2.0",
+        "topics": [
+            {
+                "topic_id": "matrices",
+                "title": "Matrix operations",
+                "source_id": "C01",
+                "locator": "Courses/ch1-matrices.pdf",
+                "pages": [1, 6],
+                "prerequisites": [],
+                "emphasized": False,
+                "td_links": [],
+            },
+            {
+                "topic_id": "determinants",
+                "title": "Determinants",
+                "source_id": "C02",
+                "locator": "Courses/ch2-determinants.pdf",
+                "pages": [1, 5],
+                "prerequisites": ["matrices"],
+                "emphasized": False,
+                "td_links": [],
+            },
+            {
+                "topic_id": "eigenvalues",
+                "title": "Eigenvalues and eigenvectors",
+                "source_id": "C03",
+                "locator": "Courses/ch3-eigenvalues.pdf",
+                "pages": [1, 8],
+                "prerequisites": ["determinants"],
+                "emphasized": True,
+                "td_links": [
+                    {
+                        "td_id": "td1-ex1",
+                        "source_id": "TD01",
+                        "locator": "TD/td1.pdf",
+                        "pages": [1, 2],
+                        "exercise": "Exercise 1",
+                    }
+                ],
+            },
+        ],
+    }
+
+    reconciled = {
+        "assessments": [
+            {
+                "canonical_assessment_id": "a-2024",
+                "sitting_id": "a-2024",
+                "year": 2024,
+                "assessment_type": "final",
+                "instructor": "Prof A",
+                "syllabus_period": "2023-2025",
+                "readability": "readable",
+                "statement_sources": ["Exams/2024.pdf"],
+                "source_locator": "Exams/2024.pdf",
+            },
+            {
+                "canonical_assessment_id": "a-2025",
+                "sitting_id": "a-2025",
+                "year": 2025,
+                "assessment_type": "final",
+                "instructor": "Prof A",
+                "syllabus_period": "2023-2025",
+                "readability": "readable",
+                "statement_sources": ["Exams/2025.pdf"],
+                "source_locator": "Exams/2025.pdf",
+            },
+        ],
+        "question_bank": [
+            {
+                "canonical_id": "q-2024-1",
+                "canonical_assessment_id": "a-2024",
+                "sitting_id": "a-2024",
+                "year": 2024,
+                "family_id": "FAM-eigen",
+                "pattern_label": "Compute eigenvalues of a 3x3 matrix",
+                "topic_ids": ["eigenvalues"],
+                "final_scope": "in_scope",
+                "source_locator": "Exams/2024.pdf",
+                "pages": [1, 1],
+                "exercise": "Exercise 1",
+            },
+            {
+                "canonical_id": "q-2025-1",
+                "canonical_assessment_id": "a-2025",
+                "sitting_id": "a-2025",
+                "year": 2025,
+                "family_id": "FAM-eigen",
+                "pattern_label": "Compute eigenvalues of a 3x3 matrix",
+                "topic_ids": ["eigenvalues"],
+                "final_scope": "in_scope",
+                "source_locator": "Exams/2025.pdf",
+                "pages": [1, 1],
+                "exercise": "Exercise 1",
+            },
+        ],
+        "exclusions": [],
+        "unreadable_sources": [],
+    }
+    products = synthesis.synthesize_evidence(reconciled, course_map=course_map, write=False)
+    profile = {"module_name": "Linear Algebra", "subject": "Linear Algebra"}
+    return course_map, products, profile
+
+
+class TestPrerequisiteGraph(unittest.TestCase):
+    def test_valid_recursive_chain_persists_before_study_plan_drafting(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            course_map, products, profile = _make_chain_fixture(root)
+
+            pre_graph = synthesis.build_prerequisite_graph(
+                products,
+                course_map=course_map,
+                profile=profile,
+                root=root,
+                write=True,
+            )
+            graph_path = root / subject_state.STATE_DIR_NAME / "planning" / "prerequisite-graph.json"
+            self.assertTrue(graph_path.is_file())
+            self.assertEqual(pre_graph["schema_version"], synthesis.PREREQUISITE_GRAPH_SCHEMA_VERSION)
+            self.assertTrue(pre_graph["validation"]["ok"])
+            self.assertIn("qt:FAM-eigen", pre_graph["targets"]["question_types"])
+            self.assertEqual(pre_graph["targets"]["study_tasks"], [])
+            self.assertEqual(
+                pre_graph["chains"]["qt:FAM-eigen"],
+                [["qt:FAM-eigen", "topic:eigenvalues", "topic:determinants", "topic:matrices"]],
+            )
+            self.assertEqual(pre_graph["nodes"]["topic:matrices"]["termination"], "source_backed_foundation")
+            self.assertIn("topic:matrices", pre_graph["terminal_endpoints"]["source_backed_foundations"])
+
+            # Loading back returns the exact persisted document.
+            loaded = synthesis.load_prerequisite_graph(root)
+            self.assertEqual(loaded, pre_graph)
+
+            # Independent validation confirms every chain terminates cleanly.
+            val = synthesis.validate_prerequisite_graph(loaded, raise_on_error=True)
+            self.assertTrue(val["ok"])
+            self.assertEqual(val["violations"], [])
+
+            # Drafting the study plan attaches study_task nodes linked to the persisted graph.
+            plan = synthesis.build_study_plan(
+                products,
+                course_map=course_map,
+                profile=profile,
+                root=root,
+                write=True,
+            )
+            self.assertEqual(plan["prerequisite_graph_rel"], synthesis.PREREQUISITE_GRAPH_REL)
+            self.assertTrue(plan["requires_prerequisite_graph"])
+            persisted = json.loads(graph_path.read_text(encoding="utf-8"))
+            all_task_ids = [f"task:{t['id']}" for t in plan["tasks"] + plan["optional_tasks"]]
+            self.assertEqual(sorted(persisted["targets"]["study_tasks"]), sorted(all_task_ids))
+            exam_task = next(t for t in plan["tasks"] if t.get("family_id") == "FAM-eigen")
+            self.assertIn(
+                [f"task:{exam_task['id']}", "qt:FAM-eigen", "topic:eigenvalues", "topic:determinants", "topic:matrices"],
+                persisted["chains"][f"task:{exam_task['id']}"],
+            )
+            val_with_plan = synthesis.validate_prerequisite_graph(persisted, study_plan=plan, raise_on_error=True)
+            self.assertTrue(val_with_plan["ok"])
+
+    def test_mastered_topic_terminates_recursion_without_hiding_downstream_ungrounded_prereq(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            course_map, products, profile = _make_chain_fixture(root)
+            # Remove matrices (making determinants' upstream prerequisite ungrounded/missing)
+            # and declare determinants mastered.
+            course_map["topics"] = [t for t in course_map["topics"] if t["topic_id"] != "matrices"]
+            course_map["topics"][0]["prerequisites"] = ["missing_arithmetic_basics"]
+            if isinstance(products.get("frequency_matrix", {}).get("by_topic"), dict):
+                products["frequency_matrix"]["by_topic"].pop("matrices", None)
+            profile_mastered = {**profile, "mastered_topics": ["determinants"]}
+
+            graph = synthesis.build_prerequisite_graph(
+                products,
+                course_map=course_map,
+                profile=profile_mastered,
+                root=root,
+                write=True,
+            )
+            self.assertEqual(graph["nodes"]["topic:determinants"]["termination"], "mastered_topic")
+            self.assertTrue(graph["nodes"]["topic:determinants"]["mastered"])
+            self.assertEqual(graph["nodes"]["topic:determinants"]["prerequisites"], [])
+            self.assertEqual(graph["nodes"]["topic:determinants"]["stopped_prerequisites"], ["missing_arithmetic_basics"])
+            self.assertNotIn("topic:missing_arithmetic_basics", graph["nodes"])
+            self.assertIn("topic:determinants", graph["terminal_endpoints"]["mastered_topics"])
+            self.assertEqual(
+                graph["chains"]["qt:FAM-eigen"],
+                [["qt:FAM-eigen", "topic:eigenvalues", "topic:determinants"]],
+            )
+
+            # Downstream study plan skips unchecked intro readings/bridging for mastered topic
+            # while still building tasks for eigenvalues.
+            plan = synthesis.build_study_plan(
+                products,
+                course_map=course_map,
+                profile=profile_mastered,
+                root=root,
+                write=True,
+            )
+            self.assertFalse(any(g["kind"] == "missing_foundation" for g in plan["gaps"]))
+
+            # A downstream ungrounded sibling prerequisite on eigenvalues is NOT masked by determinants' mastery.
+            persisted = synthesis.load_prerequisite_graph(root)
+            assert persisted is not None
+            tampered = json.loads(json.dumps(persisted))
+            tampered["nodes"]["topic:ungrounded_sibling"] = {
+                "id": "topic:ungrounded_sibling",
+                "kind": "topic",
+                "label": "Ungrounded sibling",
+                "topic_id": "ungrounded_sibling",
+                "prerequisites": [],
+                "mastered": False,
+                "evidence_gap": None,
+                "termination": None,
+            }
+            tampered["nodes"]["topic:eigenvalues"]["prerequisites"].append("topic:ungrounded_sibling")
+            res = synthesis.validate_prerequisite_graph(tampered, study_plan=plan)
+            self.assertFalse(res["ok"])
+            self.assertTrue(any(v["kind"] == "ungrounded_prerequisite" and v.get("node_id") == "topic:ungrounded_sibling" for v in res["violations"]))
+
+    def test_mastered_topic_declared_outside_course_map_terminates_cleanly(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            course_map, products, profile = _make_chain_fixture(root)
+            course_map["topics"][0]["prerequisites"] = ["high_school_algebra"]
+            profile_mastered = {**profile, "mastered_topics": ["high_school_algebra"]}
+            graph = synthesis.build_prerequisite_graph(
+                products,
+                course_map=course_map,
+                profile=profile_mastered,
+            )
+            self.assertEqual(graph["nodes"]["topic:high_school_algebra"]["termination"], "mastered_topic")
+            self.assertTrue(graph["nodes"]["topic:high_school_algebra"]["mastered"])
+            self.assertIn("topic:high_school_algebra", graph["terminal_endpoints"]["mastered_topics"])
+
+    def test_missing_foundation_evidence_gaps_and_inline_callout_enforcement(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            course_map, products, profile = _make_chain_fixture(root)
+            # Remove matrices' locator so it becomes an auto-detected missing foundation,
+            # and add an explicit missing foundation targeting the exam_practice task on eigenvalues.
+            course_map["topics"][0]["locator"] = ""
+            course_map["topics"][2]["missing_foundations"] = [
+                {
+                    "foundation": "Complex numbers",
+                    "detail": "Characteristic polynomials can yield complex roots; review complex arithmetic first.",
+                    "dependent_task_kind": "exam_practice",
+                }
+            ]
+
+            pre_graph = synthesis.build_prerequisite_graph(
+                products,
+                course_map=course_map,
+                profile=profile,
+                root=root,
+                write=True,
+            )
+            self.assertTrue(pre_graph["validation"]["ok"])
+            self.assertEqual(pre_graph["nodes"]["topic:matrices"]["termination"], "missing_foundation_gap")
+            self.assertEqual(pre_graph["nodes"]["topic:matrices"]["evidence_gap"]["kind"], "missing_foundation")
+            self.assertIn("topic:matrices", pre_graph["terminal_endpoints"]["missing_foundation_gaps"])
+
+            plan = synthesis.build_study_plan(
+                products,
+                course_map=course_map,
+                profile=profile,
+                root=root,
+                write=True,
+            )
+            graph = synthesis.load_prerequisite_graph(root)
+            assert graph is not None
+            self.assertTrue(synthesis.validate_prerequisite_graph(graph, study_plan=plan)["ok"])
+            # Explicit task-specific missing foundation is bound to the exam_practice task node.
+            exam_task = next(t for t in plan["tasks"] if t["kind"] == "exam_practice")
+            read_eigen = next(t for t in plan["tasks"] if t["kind"] == "read" and t["topic_id"] == "eigenvalues")
+            self.assertTrue(any("complex" in p for p in graph["nodes"][f"task:{exam_task['id']}"]["prerequisites"]))
+            self.assertFalse(any("complex" in p for p in graph["nodes"][f"task:{read_eigen['id']}"]["prerequisites"]))
+
+            # Removing the inline callout from the dependent task causes validation to reject.
+            stripped_plan = json.loads(json.dumps(plan))
+            for task in stripped_plan["tasks"]:
+                task.pop("missing_foundations", None)
+            res = synthesis.validate_prerequisite_graph(graph, study_plan=stripped_plan)
+            self.assertFalse(res["ok"])
+            self.assertTrue(any(v["kind"] == "unflagged_missing_foundation" for v in res["violations"]))
+
+            # Placing the callout ONLY on a later task after an earlier dependent task jumps ahead is rejected.
+            late_plan = json.loads(json.dumps(plan))
+            for task in late_plan["tasks"]:
+                task.pop("missing_foundations", None)
+            late_plan["optional_tasks"] = list(late_plan["optional_tasks"]) + [
+                {
+                    "id": "T99",
+                    "kind": "exam_practice",
+                    "topic_id": "eigenvalues",
+                    "title": "Later task carrying callout",
+                    "missing_foundations": [
+                        {"foundation": "Complex numbers", "detail": "Too late for earlier task."}
+                    ],
+                }
+            ]
+            res_late = synthesis.validate_prerequisite_graph(graph, study_plan=late_plan)
+            self.assertFalse(res_late["ok"])
+            self.assertTrue(
+                any(
+                    v["kind"] == "unflagged_missing_foundation" and v.get("task_id") == exam_task["id"]
+                    for v in res_late["violations"]
+                )
+            )
+
+    def test_rejects_cycles_dangling_refs_and_ungrounded_leaves(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            course_map, products, profile = _make_chain_fixture(root)
+
+            # 1. Multi-node cycle in course_map prevents persisting either artifact.
+            cyclic_cm = json.loads(json.dumps(course_map))
+            cyclic_cm["topics"][0]["prerequisites"] = ["eigenvalues"]
+            with self.assertRaises(synthesis.PrerequisiteGraphError) as ctx:
+                synthesis.build_prerequisite_graph(products, course_map=cyclic_cm, profile=profile, root=root, write=True)
+            self.assertTrue(any(v["kind"] == "cycle" for v in ctx.exception.violations))
+            graph_path = root / subject_state.STATE_DIR_NAME / "planning" / "prerequisite-graph.json"
+            plan_path = root / subject_state.STATE_DIR_NAME / "planning" / "study-plan.json"
+            self.assertFalse(graph_path.exists())
+
+            with self.assertRaises(synthesis.PrerequisiteGraphError):
+                synthesis.build_study_plan(products, course_map=cyclic_cm, profile=profile, root=root, write=True)
+            self.assertFalse(plan_path.exists())
+
+            # 2. Self-loop cycle rejected by validator.
+            self_loop = {
+                "schema_version": synthesis.PREREQUISITE_GRAPH_SCHEMA_VERSION,
+                "nodes": {
+                    "topic:a": {
+                        "id": "topic:a",
+                        "kind": "topic",
+                        "label": "A",
+                        "prerequisites": ["topic:a"],
+                        "mastered": False,
+                        "evidence_gap": None,
+                        "termination": None,
+                    }
+                },
+                "targets": {"question_types": [], "study_tasks": []},
+            }
+            res_loop = synthesis.validate_prerequisite_graph(self_loop)
+            self.assertFalse(res_loop["ok"])
+            self.assertTrue(any(v["kind"] == "cycle" for v in res_loop["violations"]))
+
+            # 3. Dangling prerequisite and target references rejected.
+            dangling = {
+                "schema_version": synthesis.PREREQUISITE_GRAPH_SCHEMA_VERSION,
+                "nodes": {
+                    "topic:a": {
+                        "id": "topic:a",
+                        "kind": "topic",
+                        "label": "A",
+                        "prerequisites": ["topic:missing"],
+                        "mastered": False,
+                        "evidence_gap": None,
+                        "termination": None,
+                    }
+                },
+                "targets": {"question_types": ["qt:ghost"], "study_tasks": []},
+            }
+            res_dang = synthesis.validate_prerequisite_graph(dangling)
+            self.assertFalse(res_dang["ok"])
+            dangling_kinds = [v["kind"] for v in res_dang["violations"]]
+            self.assertEqual(dangling_kinds.count("dangling_reference"), 2)
+
+            # 4. Invalid termination claim (source_backed_foundation without locator) rejected.
+            bad_term = {
+                "schema_version": synthesis.PREREQUISITE_GRAPH_SCHEMA_VERSION,
+                "nodes": {
+                    "topic:a": {
+                        "id": "topic:a",
+                        "kind": "topic",
+                        "label": "A",
+                        "prerequisites": [],
+                        "mastered": False,
+                        "evidence_gap": None,
+                        "termination": "source_backed_foundation",
+                    }
+                },
+                "targets": {"question_types": [], "study_tasks": []},
+            }
+            res_term = synthesis.validate_prerequisite_graph(bad_term)
+            self.assertFalse(res_term["ok"])
+            self.assertTrue(any(v["kind"] == "invalid_termination" for v in res_term["violations"]))
+
+            # 5. build_study_plan rejects an explicitly supplied invalid prerequisite_graph before writing.
+            with self.assertRaises(synthesis.PrerequisiteGraphError):
+                synthesis.build_study_plan(
+                    products,
+                    course_map=course_map,
+                    profile=profile,
+                    prerequisite_graph=dangling,
+                    root=root,
+                    write=True,
+                )
+            self.assertFalse(plan_path.exists())
+
+    def test_cli_prerequisites_validate_prerequisites_and_brief_linkage(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            course_map, products, profile = _make_chain_fixture(root)
+            state_dir = subject_state.ensure_state_dir(root)
+            synth_dir = state_dir / "synthesis"
+            synth_dir.mkdir(parents=True, exist_ok=True)
+            for key, fname in synthesis.SYNTHESIS_FILENAMES.items():
+                subject_state.atomic_write_json(synth_dir / fname, products[key])
+            subject_state.atomic_write_json(state_dir / curriculum.COURSE_MAP_FILENAME, course_map)
+            subject_state.atomic_write_json(state_dir / "student-profile.json", profile)
+
+            def _run_cli(argv: list[str]) -> tuple[int, dict]:
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    code = synthesis.main(argv)
+                return code, json.loads(buf.getvalue())
+
+            # Missing persisted graph fails validation CLI with exit code 2.
+            code_missing, res_missing = _run_cli(["validate-prerequisites", "--root", str(root), "--json"])
+            self.assertEqual(code_missing, 2)
+            self.assertFalse(res_missing["ok"])
+
+            # Explicit stage command emits persisted prerequisite-graph.json before study-plan drafting.
+            code_build, res_build = _run_cli(["prerequisites", "--root", str(root), "--write", "--json"])
+            self.assertEqual(code_build, 0)
+            self.assertTrue(res_build["ok"])
+            graph_path = state_dir / "planning" / "prerequisite-graph.json"
+            self.assertTrue(graph_path.is_file())
+            self.assertFalse((state_dir / "planning" / "study-plan.json").exists())
+
+            code_val, res_val = _run_cli(["validate-prerequisites", "--root", str(root), "--json"])
+            self.assertEqual(code_val, 0)
+            self.assertTrue(res_val["ok"])
+
+            # Brief references the persisted graph and includes a compact summary.
+            brief = synthesis.build_planner_brief(products, profile=profile, root=root, write=True)
+            self.assertIn(synthesis.PREREQUISITE_GRAPH_REL, brief["deeper_lookup_references"])
+            self.assertEqual(brief["prerequisite_graph_summary"]["question_type_count"], 1)
+            self.assertIn("topic:matrices", brief["prerequisite_graph_summary"]["terminal_endpoints"]["source_backed_foundations"])
+
+            # Tampering with persisted graph (cycle) causes validate-prerequisites CLI to exit 1.
+            tampered = json.loads(graph_path.read_text(encoding="utf-8"))
+            tampered["nodes"]["topic:matrices"]["prerequisites"] = ["topic:eigenvalues"]
+            tampered["nodes"]["topic:matrices"]["termination"] = None
+            graph_path.write_text(json.dumps(tampered), encoding="utf-8")
+            code_bad, res_bad = _run_cli(["validate-prerequisites", "--root", str(root), "--json"])
+            self.assertEqual(code_bad, 1)
+            self.assertFalse(res_bad["ok"])
+            self.assertTrue(any(v["kind"] == "cycle" for v in res_bad["violations"]))
+
+    def test_fresh_run_requires_valid_graph_before_review_and_publication(self) -> None:
+        from tests.publication_fixture import READING_AUDIT, review_for_publication
+        from tests.test_intake import make_base_capabilities
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            course_map, products, profile = _make_chain_fixture(root)
+            state_dir = subject_state.ensure_state_dir(root)
+            subject_state.atomic_write_json(state_dir / "student-profile.json", profile)
+            subject_state.StateManifest(root).init(subject_name="Linear Algebra")
+            manifest = subject_state.StateManifest(root)
+            st = manifest.load()
+            st["execution"] = "interactive"
+            st["gate_revision"] = 1
+            st.setdefault("approvals", {})["draft"] = {"revision": 1, "status": "approved", "note": "ok"}
+            st["approvals"]["adjudicated_plan"] = {"revision": 1, "status": "approved", "note": "ok"}
+            st["approvals"]["checklists"] = {"revision": 1, "status": "approved", "note": "ok"}
+            manifest.save(st)
+
+            plan = synthesis.build_study_plan(products, course_map=course_map, profile=profile, root=root, write=True)
+            brief = synthesis.build_planner_brief(products, profile=profile, study_plan=plan, root=root, write=True)
+            dispatch = review_flow.prepare_planner_dispatch(root, brief=brief, capabilities=make_base_capabilities(), write=True)
+            draft = {
+                "author_role": "fresh_planner",
+                "planning_mode": "simplified",
+                "complete": True,
+                "study_plan": plan,
+                "omissions": [],
+                "tradeoffs": ["Matrix basics precede determinants and eigenvalues."],
+            }
+            graph_path = state_dir / "planning" / "prerequisite-graph.json"
+            valid_graph_bytes = graph_path.read_bytes()
+
+            # Valid persisted graph succeeds in reviewer bundle and is attached for review.
+            bundle = review_flow.prepare_reviewer_bundle(
+                root,
+                draft=draft,
+                student_requirements=profile,
+                course_map=course_map,
+                evidence_products=products,
+                raw_subparts=[],
+                planner_context_id=dispatch["context_id"],
+                simplified_planning=True,
+                write=True,
+            )
+            self.assertEqual(bundle["prerequisite_graph_rel"], synthesis.PREREQUISITE_GRAPH_REL)
+            self.assertEqual(bundle["prerequisite_graph"]["schema_version"], synthesis.PREREQUISITE_GRAPH_SCHEMA_VERSION)
+
+            review_for_publication(root, plan)
+
+            # Deleting prerequisite-graph.json blocks review bundle, adjudication, and publication.
+            graph_path.unlink()
+            with self.assertRaisesRegex(review_flow.ReviewerBundleError, "prerequisite-graph"):
+                review_flow.prepare_reviewer_bundle(
+                    root,
+                    draft=draft,
+                    student_requirements=profile,
+                    course_map=course_map,
+                    evidence_products=products,
+                    raw_subparts=[],
+                    planner_context_id=dispatch["context_id"],
+                    simplified_planning=True,
+                )
+            with self.assertRaisesRegex(ValueError, "prerequisite-graph"):
+                review_flow.record_adjudication(
+                    root,
+                    draft=draft,
+                    review_output={
+                        "findings": [],
+                        "reading_minimality_audit": READING_AUDIT,
+                        "checked_evidence": [{"target": "eigenvalues", "check": "Checked prereq chain"}],
+                    },
+                    decisions=[],
+                    budget_free=True,
+                )
+            with self.assertRaisesRegex(ValueError, "prerequisite-graph"):
+                checklist.publish_module_outputs(
+                    root,
+                    module_name="Linear Algebra",
+                    study_plan=plan,
+                    synthesis_products=products,
+                )
+            self.assertFalse((root / "Linear Algebra plan.md").exists())
+
+            # Corrupting prerequisite-graph.json (cycle) also blocks review and publication.
+            corrupt = json.loads(valid_graph_bytes.decode("utf-8"))
+            corrupt["nodes"]["topic:matrices"]["prerequisites"] = ["topic:eigenvalues"]
+            corrupt["nodes"]["topic:matrices"]["termination"] = None
+            graph_path.write_text(json.dumps(corrupt), encoding="utf-8")
+            with self.assertRaisesRegex(review_flow.ReviewerBundleError, "[Cc]yclic"):
+                review_flow.prepare_reviewer_bundle(
+                    root,
+                    draft=draft,
+                    student_requirements=profile,
+                    course_map=course_map,
+                    evidence_products=products,
+                    raw_subparts=[],
+                    planner_context_id=dispatch["context_id"],
+                    simplified_planning=True,
+                )
+            with self.assertRaisesRegex(ValueError, "[Cc]yclic"):
+                checklist.publish_module_outputs(
+                    root,
+                    module_name="Linear Algebra",
+                    study_plan=plan,
+                    synthesis_products=products,
+                )
+
+            # Restoring the valid persisted graph allows publication to succeed.
+            graph_path.write_bytes(valid_graph_bytes)
+            pub = checklist.publish_module_outputs(
+                root,
+                module_name="Linear Algebra",
+                study_plan=plan,
+                synthesis_products=products,
+            )
+            self.assertTrue(pub["ok"])
+            self.assertTrue((root / "Linear Algebra plan.md").is_file())
+
+    def test_legacy_v2_subject_state_remains_readable_without_prerequisite_graph(self) -> None:
+        from tests.publication_fixture import READING_AUDIT, review_for_publication
+        from tests.test_intake import make_base_capabilities
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            course_map, products, profile = _make_chain_fixture(root)
+            state_dir = subject_state.ensure_state_dir(root)
+            subject_state.atomic_write_json(state_dir / "student-profile.json", profile)
+            subject_state.StateManifest(root).init(subject_name="Linear Algebra")
+            manifest = subject_state.StateManifest(root)
+            st = manifest.load()
+            st["execution"] = "interactive"
+            st["gate_revision"] = 1
+            st["approvals"] = {
+                stage: {"revision": 1, "status": "approved", "note": "legacy"}
+                for stage in ("intake", "course_map", "evidence_synthesis", "draft", "adjudicated_plan", "checklists")
+            }
+            manifest.save(st)
+
+            # Construct legacy v2.0.0 study-plan.json (schema_version 1.2.0, no prerequisite_graph_rel / no graph file).
+            legacy_plan = synthesis.build_study_plan(products, course_map=course_map, profile=profile, write=False)
+            self.assertNotIn("prerequisite_graph_rel", legacy_plan)
+            self.assertNotIn("requires_prerequisite_graph", legacy_plan)
+            subject_state.atomic_write_json(state_dir / "planning" / "study-plan.json", legacy_plan)
+            self.assertIsNone(synthesis.load_prerequisite_graph(root))
+
+            draft = {
+                "author_role": "fresh_planner",
+                "planning_mode": "simplified",
+                "complete": True,
+                "study_plan": legacy_plan,
+                "omissions": [],
+                "tradeoffs": ["Legacy v2.0.0 plan without persisted prerequisite graph."],
+            }
+            brief = synthesis.build_planner_brief(products, profile=profile, study_plan=legacy_plan, root=root, write=True)
+            dispatch = review_flow.prepare_planner_dispatch(root, brief=brief, capabilities=make_base_capabilities(), write=True)
+            bundle = review_flow.prepare_reviewer_bundle(
+                root,
+                draft=draft,
+                student_requirements=profile,
+                course_map=course_map,
+                evidence_products=products,
+                raw_subparts=[],
+                planner_context_id=dispatch["context_id"],
+                simplified_planning=True,
+                write=True,
+            )
+            self.assertNotIn("prerequisite_graph", bundle)
+
+            review_for_publication(root, legacy_plan)
+            review_flow.record_adjudication(
+                root,
+                draft=draft,
+                review_output={
+                    "findings": [],
+                    "reading_minimality_audit": READING_AUDIT,
+                    "checked_evidence": [{"target": "eigenvalues", "check": "Legacy upgrade checked"}],
+                },
+                decisions=[],
+                budget_free=True,
+                write=True,
+            )
+            review_flow.require_verified_publication(state_dir, manifest.load(), profile, legacy_plan)
+
+
+if __name__ == "__main__":
+    unittest.main()
