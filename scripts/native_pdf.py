@@ -709,7 +709,8 @@ def setup_native_pdf(
 
     # Conflict checks before writing anything
     existing_handler = _query_mime_default(MIME_TYPE, paths=paths, env=eff)
-    if existing_handler and existing_handler != DESKTOP_ID:
+    desktop_exists, desktop_managed = _read_managed_marker(paths.desktop_path, MANAGED_DESKTOP_MARKER)
+    if existing_handler and (existing_handler != DESKTOP_ID or not desktop_managed):
         raise NativePdfError(
             EXIT_CONFLICT,
             f"Refusing to overwrite foreign scheme handler for {MIME_TYPE}: {existing_handler}",
@@ -722,7 +723,6 @@ def setup_native_pdf(
             f"Refusing to overwrite unmanaged file at {paths.launcher_path}",
         )
 
-    desktop_exists, desktop_managed = _read_managed_marker(paths.desktop_path, MANAGED_DESKTOP_MARKER)
     if desktop_exists and not desktop_managed:
         raise NativePdfError(
             EXIT_CONFLICT,

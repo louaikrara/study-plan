@@ -388,6 +388,17 @@ class TestNativePdfLifecycle(unittest.TestCase):
             self.assertTrue(launcher.is_file())
             self.assertTrue(desktop.is_file())
 
+    def test_setup_refuses_same_id_without_managed_local_desktop(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            sandbox = _IsolatedNativeEnv(Path(td))
+            binding = "[Default Applications]\nx-scheme-handler/study-plan-pdf=study-plan-pdf.desktop\n"
+            sandbox.mimeapps_path.write_text(binding, encoding="utf-8")
+            with self.assertRaises(native_pdf.NativePdfError):
+                native_pdf.setup_native_pdf(env=sandbox.env)
+            self.assertEqual(sandbox.mimeapps_path.read_text(encoding="utf-8"), binding)
+            self.assertFalse((sandbox.data_home / "applications/study-plan-pdf.desktop").exists())
+            self.assertFalse((sandbox.home / ".local/bin/study-plan-pdf-open").exists())
+
     def test_uninstall_removes_kde_associations_only_for_managed_desktop(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             sandbox = _IsolatedNativeEnv(Path(td))
@@ -847,10 +858,12 @@ class TestNativePdfMarkdownLint(unittest.TestCase):
     def test_reference_definitions_obey_native_link_policy(self) -> None:
         uri = "study-plan-pdf://open?subject=s&file=a.pdf&page=2"
         body = f"[open][ref]\n\n[ref]: {uri}\n"
-        self.assertFalse(markdown_lint.lint_markdown(body)["ok"])
-        self.assertTrue(markdown_lint.lint_markdown(body, allow_native_pdf_links=True)["ok"])
-        invalid = body.replace("page=2", "page=0")
-        self.assertFalse(markdown_lint.lint_markdown(invalid, allow_native_pdf_links=True)["ok"])
+        for definition in (body, body.replace("[ref]: ", "[ref]:\n  ")):
+            with self.subTest(definition=definition):
+                self.assertFalse(markdown_lint.lint_markdown(definition)["ok"])
+                self.assertTrue(markdown_lint.lint_markdown(definition, allow_native_pdf_links=True)["ok"])
+                invalid = definition.replace("page=2", "page=0")
+                self.assertFalse(markdown_lint.lint_markdown(invalid, allow_native_pdf_links=True)["ok"])
 
     def test_lint_rejects_custom_scheme_by_default_and_validates_strictly_when_enabled(self) -> None:
         with tempfile.TemporaryDirectory() as td:

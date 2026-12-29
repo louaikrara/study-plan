@@ -850,7 +850,11 @@ def lint_markdown(
             targets = _MD_LINK_TARGET_RE.findall(link_scan)
             if link_scan.count("](") != len(targets):
                 violations.append(_violation("broken_link_syntax", "Broken Markdown link syntax.", line=lineno))
-            definition = _REFERENCE_URI_RE.match(link_scan)
+            # A reference destination can follow the label on the next line.
+            definition_line = link_scan
+            if lineno > 1 and re.fullmatch(r" {0,3}\[[^\[\]]+\]:\s*", lines[lineno - 2]):
+                definition_line = lines[lineno - 2] + link_scan
+            definition = _REFERENCE_URI_RE.match(definition_line)
             if definition:
                 targets.append(definition.group(1))
             for target in targets:
