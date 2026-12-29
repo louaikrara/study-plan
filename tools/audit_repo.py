@@ -244,6 +244,71 @@ def audit_pinned_urls(root: Path, files: list[Path], manifest: dict | None, vers
                     errors.append(f"{rel}:{idx}: outdated release archive reference {ref!r} (expected {tag!r}): {m.group(0)}")
 
 
+WEB_ASSET_PATHS: tuple[str, ...] = (
+    "assets/web-skill/SKILL.md",
+    "assets/STUDY_PLAN_GEMINI.md",
+    "assets/STUDY_PLAN_BASIC_CHAT.md",
+)
+
+WEB_ASSET_BIDI_CONTROL_RE = re.compile(r"[\u200e\u200f\u2066-\u2069]")
+
+WEB_ASSET_STALE_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\bchoose\s+80/20\b", re.I), "stale selectable 80/20 vs Excellence strategy prompt"),
+    (re.compile(r"\b(?:80/20|excellence)\s+strategy\b", re.I), "stale selectable strategy terminology"),
+    (re.compile(r"\bcustom\s+mix\b", re.I), "stale custom mixed-language prompt"),
+    (re.compile(r"\bhow\s+to\s+handle\s+technical\s+vocabulary\b", re.I), "stale mixed-language technical vocabulary follow-up"),
+    (
+        re.compile(r"\b(?:insert|emit|add|use|wrap\s+with)\s+(?:unicode\s+)?(?:rlm|lrm|lri|rli|fsi|pdi)\b", re.I),
+        "stale generated Unicode bidi marker rule",
+    ),
+    (re.compile(r"\bexplicit\s+undo\b", re.I), "stale explicit undo workflow rule"),
+)
+
+WEB_ASSET_REQUIRED_MARKERS: tuple[tuple[str, str], ...] = (
+    ("essential", "Essential (80/20) progressive section"),
+    ("road to excellence", "Road to Excellence progressive section"),
+    ("milestone", "manual Essential milestone checkbox"),
+    ("zero prior knowledge", "zero-prior-knowledge default"),
+    ("missing foundation", "inline missing-foundation callout"),
+    ("disjoint", "disjoint targeted prerequisite reading"),
+    ("reading minimality", "independent reading-minimality challenge"),
+    ("verbatim", "verbatim original source titles/labels"),
+    ("arabic, english, or french", "standalone Arabic, English, or French language rule"),
+    ("bidi", "zero generated Unicode bidi controls rule"),
+    ("44", "phone-width (~44 char) wrapped mobile checklist rule"),
+    ("unicode math", "Unicode math + inline code rule"),
+    ("zed", "Zed Markdown preview target and Arabic formatting"),
+    ("unverified", "honest unverified live Zed preview disclosure"),
+)
+
+
+def audit_web_assets(root: Path, tracked_files: list[Path], errors: list[str]) -> None:
+    """Audit tracked web/chat assets for Track 2 parity and zero stale regressions."""
+    tracked_by_rel = {p.relative_to(root).as_posix(): p for p in tracked_files}
+    for rel in WEB_ASSET_PATHS:
+        path = tracked_by_rel.get(rel)
+        if path is None or not path.is_file():
+            errors.append(f"Missing tracked web/chat asset: {rel}")
+            continue
+        try:
+            text = path.read_text(encoding="utf-8")
+        except UnicodeDecodeError:
+            errors.append(f"{rel}: non-UTF-8 web/chat asset")
+            continue
+
+        for lineno, line in enumerate(text.splitlines(), start=1):
+            if WEB_ASSET_BIDI_CONTROL_RE.search(line):
+                errors.append(f"{rel}:{lineno}: literal Unicode bidi control character is forbidden in web/chat assets")
+            for pattern, label in WEB_ASSET_STALE_PATTERNS:
+                if pattern.search(line):
+                    errors.append(f"{rel}:{lineno}: {label}: {line.strip()[:120]}")
+
+        lowered = text.lower()
+        for token, description in WEB_ASSET_REQUIRED_MARKERS:
+            if token not in lowered:
+                errors.append(f"{rel}: missing required Track 2 directive ({description}): expected {token!r}")
+
+
 def audit_dist_dir(root: Path, dist_dir: Path, manifest: dict, version: str, errors: list[str]) -> None:
     declared = manifest.get("files", {})
     release_cfg = manifest.get("release", {})
@@ -399,6 +464,8 @@ def main(argv: list[str] | None = None) -> int:
 
     if version:
         audit_pinned_urls(root, files, manifest, version, errors)
+
+    audit_web_assets(root, tracked_files, errors)
 
     if args.dist_dir and manifest and version:
         audit_dist_dir(root, Path(args.dist_dir).resolve(), manifest, version, errors)

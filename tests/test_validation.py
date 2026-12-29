@@ -483,7 +483,7 @@ class TestValidationAndRelease(unittest.TestCase):
     _CORE_LOWER = (
         "union of sittings", "no exams", "canonical id", "never quote",
         "family formation", "worker prompt", "no secondary upload is required to start",
-        "never claim you launched, timed, or cancelled", "explicit undo", "stable ids",
+        "never claim you launched, timed, or cancelled", "100% manual", "stable ids",
         "independent review", "instructor guidance", "prerequisites", "rtl",
     )
     _FORBIDDEN_BROWSER_CONTROLS = (
@@ -520,9 +520,9 @@ class TestValidationAndRelease(unittest.TestCase):
                 self.assertIn(token, lowered, f"{label} core missing directive: {token}")
             for token in ("td", "tp", "readable", "plain text", "reconcil", "completion", "subpart"):
                 self.assertIn(token, lowered, f"{label} core missing directive: {token}")
-            # One numbered intake: visible numbers 1-6 as line starts.
+            # One numbered intake: visible numbers 1-5 as line starts (strategy question removed).
             numbers = {int(m.group(1)) for m in re.finditer(r"^([1-9])\.", core, flags=re.M)}
-            self.assertTrue({1, 2, 3, 4, 5, 6}.issubset(numbers), f"{label} intake not numbered 1-6: {sorted(numbers)}")
+            self.assertEqual(numbers, {1, 2, 3, 4, 5}, f"{label} intake not numbered 1-5: {sorted(numbers)}")
             for forbidden in self._FORBIDDEN_BROWSER_CONTROLS:
                 self.assertNotIn(forbidden, lowered, f"{label} core must omit local control: {forbidden}")
 
