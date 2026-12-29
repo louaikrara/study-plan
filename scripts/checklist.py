@@ -1529,7 +1529,7 @@ def _record_exported(root: Path, base: Path, stats: dict[str, Any]) -> None:
 
 
 def _sanitize_module_text(text: Any) -> str:
-    cleaned = str(text or "").replace("\r\n", "\n").replace("\r", "\n")
+    cleaned = markdown_lint.strip_bidi_controls(str(text or "")).replace("\r\n", "\n").replace("\r", "\n")
     cleaned = cleaned.replace("$", "").replace("***", "**").replace("___", "__")
     cleaned = re.sub(r"<[^>]+>", "", cleaned)
     cleaned = cleaned.replace("\\", "")
@@ -2141,7 +2141,7 @@ def _collect_module_progress(
             return
         bucket = notes_by_id.setdefault(tid, [])
         for raw in items:
-            cleaned = " ".join(str(raw).split()).strip()
+            cleaned = " ".join(markdown_lint.strip_bidi_controls(str(raw)).split()).strip()
             if cleaned and cleaned not in bucket:
                 bucket.append(cleaned)
 
@@ -2214,6 +2214,8 @@ def _collect_module_progress(
     ]
     parsed_imports: list[dict[str, Any]] = []
     milestone_states: list[bool] = []
+    on_disk_task_ids: set[str] = set()
+    on_disk_checked: set[str] = set()
     for path in candidate_files:
         if path.is_file():
             try:
@@ -2226,22 +2228,20 @@ def _collect_module_progress(
             parsed = progress.parse_checklist_progress(raw)
             parsed["source"] = path.name
             translate = legacy_id if path.name in {"STUDY_CHECKLIST.md", "STUDY_CHECKLIST_MOBILE.txt"} else saved_id
-            parsed["checked"] = [translate(tid) for tid in parsed["checked"]]
+            mapped_ids = [translate(tid) for tid in parsed["task_ids"]]
+            mapped_checked = [translate(tid) for tid in parsed["checked"]]
+            on_disk_task_ids.update(mapped_ids)
+            on_disk_checked.update(mapped_checked)
+            parsed["task_ids"] = mapped_ids
+            parsed["checked"] = mapped_checked
             parsed_imports.append(parsed)
             for tid, nlist in (parsed.get("notes") or {}).items():
                 _merge_notes(translate(tid), nlist)
+    del confirm_conflicts  # On-disk checklists are the direct source of truth on publish/upgrade.
     conflicts: list[dict[str, Any]] = []
     ignored_stale_undo: list[str] = []
     if parsed_imports:
-        merge_res = progress.merge_progress(
-            parsed_imports,
-            base_checked=completed,
-            undo_revisions=undo_revs,
-            confirm_conflicts=confirm_conflicts,
-        )
-        completed = set(merge_res["merged_checked"])
-        conflicts = list(merge_res.get("conflicts") or ())
-        ignored_stale_undo = list(merge_res.get("ignored_stale_undo") or ())
+        completed = (completed - on_disk_task_ids) | on_disk_checked
     elif undo_revs:
         completed -= set(undo_revs.keys())
     return {
@@ -2250,6 +2250,7 @@ def _collect_module_progress(
         "conflicts": conflicts,
         "ignored_stale_undo": ignored_stale_undo,
         "essential_milestone_checked": any(milestone_states),
+        "on_disk_task_ids": sorted(on_disk_task_ids),
     }
 
 
@@ -2315,8 +2316,13 @@ def render_module_outputs(
     include_report = not is_no_exam
 
     eff_lang_raw = output_language if output_language is not None else study_plan.get("output_language")
-    del language_mix_instructions  # Retired custom mixed-language mode.
-    lang_cfg = markdown_lint.resolve_language_config(eff_lang_raw)
+    legacy_lang = markdown_lint.resolve_legacy_language(
+        eff_lang_raw,
+        language_mix_instructions or study_plan.get("language_mix_instructions"),
+    )
+    lang_cfg = markdown_lint.resolve_language_config(
+        legacy_lang["language"] if legacy_lang["resolved"] else eff_lang_raw,
+    )
     base_lang = lang_cfg["base"]
     tx = _MODULE_TEXT[base_lang]
 
@@ -2615,12 +2621,38 @@ def publish_module_outputs(
         review_flow.assert_gate_approved(canonical_root, stage="checklists")
     profile_doc = _read_optional("student-profile.json", base=base) or {}
     review_flow.require_verified_publication(base, state_doc, profile_doc, study_plan)
-    del language_mix_instructions  # Retired custom mixed-language mode.
-    eff_lang = (
-        output_language
-        if output_language is not None
-        else (study_plan.get("output_language") or profile_doc.get("output_language"))
+    prof_legacy_lang = markdown_lint.resolve_legacy_language(
+        profile_doc.get("output_language"),
+        profile_doc.get("language_mix_instructions"),
     )
+    plan_legacy_lang = markdown_lint.resolve_legacy_language(
+        study_plan.get("output_language"),
+        study_plan.get("language_mix_instructions") or profile_doc.get("language_mix_instructions"),
+    )
+    if output_language is not None:
+        arg_legacy_lang = markdown_lint.resolve_legacy_language(
+            output_language,
+            language_mix_instructions or profile_doc.get("language_mix_instructions"),
+        )
+        eff_lang = arg_legacy_lang["language"] if arg_legacy_lang["resolved"] else output_language
+        lang_disclosure = arg_legacy_lang["disclosure"]
+    elif plan_legacy_lang["migrated_from_custom"] and plan_legacy_lang["resolved"]:
+        eff_lang = plan_legacy_lang["language"]
+        lang_disclosure = plan_legacy_lang["disclosure"]
+    elif prof_legacy_lang["migrated_from_custom"] and prof_legacy_lang["resolved"] and (
+        not study_plan.get("output_language")
+        or plan_legacy_lang["migrated_from_custom"]
+        or (study_plan.get("output_language") == "english" and not study_plan.get("language_migration_disclosure"))
+    ):
+        eff_lang = prof_legacy_lang["language"]
+        lang_disclosure = prof_legacy_lang["disclosure"]
+    else:
+        eff_lang = study_plan.get("output_language") or profile_doc.get("output_language")
+        lang_disclosure = (
+            prof_legacy_lang["disclosure"]
+            or plan_legacy_lang["disclosure"]
+            or study_plan.get("language_migration_disclosure")
+        )
     eff_rev = revision
     if eff_rev is None:
         prog_existing = progress.load_progress(base)
@@ -2705,6 +2737,11 @@ def publish_module_outputs(
 
     # Persist progress metadata, notes archive, task_id_map, and output_revision under .exam-prep/
     prog_doc = progress.load_progress(base)
+    governed = set(collected.get("on_disk_task_ids") or ())
+    if governed and prog_doc.get("undo_revisions"):
+        prog_doc["undo_revisions"] = {
+            k: v for k, v in prog_doc["undo_revisions"].items() if k not in governed
+        }
     prog_doc["exported_revision"] = eff_rev
     prog_doc["exported_checked"] = sorted(preserved_checked)
     prog_doc["essential_milestone_checked"] = milestone_checked
@@ -2725,6 +2762,16 @@ def publish_module_outputs(
     ]
     if preserved_notes:
         progress.write_notes_archive(base, preserved_notes, task_order)
+
+    if profile_doc and (
+        (prof_legacy_lang["migrated_from_custom"] and prof_legacy_lang["resolved"])
+        or prof_legacy_lang["dropped_mix_instructions"]
+    ):
+        updated_profile = dict(profile_doc)
+        if prof_legacy_lang["migrated_from_custom"] and prof_legacy_lang["resolved"]:
+            updated_profile["output_language"] = prof_legacy_lang["language"]
+        updated_profile.pop("language_mix_instructions", None)
+        subject_state.atomic_write_json(base / "student-profile.json", updated_profile)
 
     manifest = subject_state.StateManifest(canonical_root, owner_role=owner_role)
     if manifest.exists():
@@ -2749,6 +2796,8 @@ def publish_module_outputs(
         "retired_outputs": retired_outputs,
         "protected_unowned_files": protected_unowned,
     }
+    if lang_disclosure:
+        result["language_migration_disclosure"] = lang_disclosure
     subject_state.atomic_write_json(base / "validation.json", result)
     return result
 
@@ -2763,12 +2812,16 @@ def load_module_inputs(base: Path, module_name: str | None) -> dict[str, Any]:
         obj = _read_optional(f"synthesis/{fname}", base=base)
         if obj is not None:
             products[key] = obj
+    legacy_lang = markdown_lint.resolve_legacy_language(
+        profile.get("output_language"),
+        profile.get("language_mix_instructions"),
+    )
     return {
         "module_name": name,
         "study_plan": read("planning/study-plan.json", base=base),
         "synthesis_products": products,
         "exam_guidance": profile.get("exam_guidance"),
-        "output_language": profile.get("output_language"),
+        "output_language": legacy_lang["language"] if legacy_lang["resolved"] else profile.get("output_language"),
     }
 
 

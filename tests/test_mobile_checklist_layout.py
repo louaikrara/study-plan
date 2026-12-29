@@ -599,6 +599,89 @@ class TestMobileWrappedTaskLayout(unittest.TestCase):
                     continue
                 self.assertLessEqual(len(ln), _WRAP_LIMIT, f"Line exceeds {_WRAP_LIMIT}: {ln!r}")
 
+    def test_unprefixed_student_notes_mentioning_filenames_or_exercises_are_preserved_without_importing_generated_lines(self) -> None:
+        wrapped_mobile = (
+            "Architecture Study Plan\n"
+            "Revision: 2\n\n"
+            "Essential — 80/20\n\n"
+            "1. Binary representation\n\n"
+            "1/1 exams\n\n"
+            "[x] T01 Read — Binary conversion\n"
+            "  Courses/Course 01 [ABR] — محاضرة.pdf\n"
+            "  pp. 9–12\n"
+            "  Check Course 01.pdf\n"
+            "  Exercise 2 needs review\n"
+            "  Open foo/bar.pdf tomorrow\n"
+            "  Part 2 was tricky\n\n"
+            "[ ] T02 Solve — Base conversions\n"
+            "  My Courses/Course 02 [Root].pdf\n"
+            "  Exercise 2 needs review\n\n"
+            "[ ] T03 Read — Summary\n"
+            "  STUDY_MOCK_M01.md\n"
+            "  pp. 1–2, Exercise 1: Base conversions,\n"
+            "    parts (a)–(c)\n"
+            "  Check Course 01.pdf\n\n"
+            "[ ] T04 Read — Missing notes\n"
+            "  Missing reference: Very long lecture\n"
+            "    notes [ABR]\n"
+            "  pp. 3–5\n"
+            "  Question 3 took 20 minutes\n\n"
+            "[ ] T05 Solve — Legacy single-line\n"
+            "  Note: Revisit edge case\n"
+            "  Course 02 [Root].pdf\n"
+            "  pp. 7–8\n"
+            "  Check Course 01.pdf\n"
+        )
+        parsed = progress.parse_checklist_progress(wrapped_mobile)
+        self.assertEqual(parsed["task_ids"], ["T01", "T02", "T03", "T04", "T05"])
+        self.assertEqual(parsed["checked"], ["T01"])
+        self.assertEqual(
+            parsed["notes"],
+            {
+                "T01": [
+                    "Check Course 01.pdf",
+                    "Exercise 2 needs review",
+                    "Open foo/bar.pdf tomorrow",
+                    "Part 2 was tricky",
+                ],
+                "T02": ["Exercise 2 needs review"],
+                "T03": ["Check Course 01.pdf"],
+                "T04": ["Question 3 took 20 minutes"],
+                "T05": ["Revisit edge case", "Check Course 01.pdf"],
+            },
+        )
+
+        # Legacy single-line module task with path already on the header line.
+        legacy_single_line = (
+            "Architecture Study Plan\n"
+            "Revision: 1\n\n"
+            "[x] T01 Read Courses/Course 01.pdf — pp. 1–2\n"
+            "  Check Course 01.pdf\n"
+            "  Exercise 2 needs review\n"
+        )
+        parsed_legacy = progress.parse_checklist_progress(legacy_single_line)
+        self.assertEqual(
+            parsed_legacy["notes"],
+            {"T01": ["Check Course 01.pdf", "Exercise 2 needs review"]},
+        )
+
+        # Legacy v1.2.0 checklist with multiple refs keeps real refs ignored and note preserved.
+        legacy_v12 = (
+            "Systems Lab Plan\n"
+            "Revision: 2\n\n"
+            "D1\n\n"
+            "[x] T01 (25 min) Learn span.\n"
+            "  notes/lab.md\n"
+            "  R1 extra reference\n"
+            "  Check Course 01.pdf\n"
+            "  Exercise 2 needs review\n"
+        )
+        parsed_v12 = progress.parse_checklist_progress(legacy_v12)
+        self.assertEqual(
+            parsed_v12["notes"],
+            {"T01": ["Check Course 01.pdf", "Exercise 2 needs review"]},
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

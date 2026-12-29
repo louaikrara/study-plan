@@ -10,8 +10,9 @@ from pathlib import Path
 from typing import Any
 
 try:
-    from scripts import subject_state
+    from scripts import markdown_lint, subject_state
 except ImportError:
+    import markdown_lint
     import subject_state
 
 INTAKE_MAP_FILENAME = "intake-map.json"
@@ -575,14 +576,20 @@ def build_intake_form(
         suppressed.append({"key": key, "reason": reason})
 
     reused_keys: list[str] = []
+    disclosures: list[str] = []
+    legacy_lang = markdown_lint.resolve_legacy_language(
+        prof.get("output_language"),
+        prof.get("language_mix_instructions"),
+    )
+    if legacy_lang["disclosure"]:
+        disclosures.append(str(legacy_lang["disclosure"]))
     settled_roles = prof.get("role_selections")
     if not isinstance(settled_roles, dict):
         settled_roles = prof.get("roles") if isinstance(prof.get("roles"), dict) else {}
 
     def is_settled(key: str) -> bool:
         if key == "output_language":
-            val = _clean_text(prof.get("output_language"))
-            return bool(val and _parse_language(val) is not None)
+            return bool(legacy_lang["resolved"])
         if key in prof and prof[key] is not None:
             if isinstance(prof[key], str) and not prof[key].strip():
                 return False
@@ -940,6 +947,7 @@ def build_intake_form(
         "follow_up_required": bool(ordered),
         "defaults_summary": defaults_summary,
         "limitations": limitations,
+        "disclosures": disclosures,
     }
 
     if persist and root is not None:
@@ -1001,6 +1009,9 @@ def render_intake_form(form: dict[str, Any]) -> str:
     if form.get("promised_future_exams"):
         lines.append("")
         lines.append("Future exam upload noted; exam-reader questions are deferred until papers arrive.")
+    for disc in form.get("disclosures") or []:
+        lines.append("")
+        lines.append(f"Note: {disc}")
 
     return "\n".join(lines) + "\n"
 
@@ -1451,8 +1462,16 @@ def parse_intake_reply(
 
     # Reuse settled profile values for keys not explicitly overridden or conflicted.
     reused_keys: list[str] = []
+    disclosures: list[str] = []
+    legacy_lang = markdown_lint.resolve_legacy_language(
+        prof.get("output_language"),
+        prof.get("language_mix_instructions"),
+    )
+    if legacy_lang["disclosure"]:
+        disclosures.append(str(legacy_lang["disclosure"]))
     skip_profile_keys = {
         "strategy",
+        "language_mix_instructions",
         "grants",
         "promised_future_uploads",
         "promised_future_exams",
@@ -1461,11 +1480,22 @@ def parse_intake_reply(
         "role_selections",
         "roles",
     }
+    if legacy_lang["migrated_from_custom"]:
+        skip_profile_keys.add("output_language")
     for key, val in prof.items():
         if key in skip_profile_keys or key in answers or key in conflict_keys:
             continue
         answers[key] = copy.deepcopy(val)
         reused_keys.append(key)
+    if (
+        legacy_lang["migrated_from_custom"]
+        and legacy_lang["resolved"]
+        and "output_language" not in answers
+        and "output_language" not in conflict_keys
+    ):
+        answers["output_language"] = legacy_lang["language"]
+        if "output_language" not in reused_keys:
+            reused_keys.append("output_language")
 
     # Apply defaults for non-required, non-conflicted unanswered questions when bulk accepted.
     defaulted_keys: list[str] = []
@@ -1598,6 +1628,7 @@ def parse_intake_reply(
         "fallbacks": copy.deepcopy(answers.get("fallbacks") or {}),
         "grants": grants,
         "consent": consent,
+        "disclosures": disclosures,
     }
 
 
@@ -1993,10 +2024,15 @@ def validate_model_and_consent(
             })
         effective_workers = max(0, min(requested_workers, effective_cap))
 
+    sel_legacy_lang = markdown_lint.resolve_legacy_language(
+        selections.get("output_language"),
+        selections.get("language_mix_instructions"),
+    )
+    eff_output_lang = sel_legacy_lang["language"] if sel_legacy_lang["resolved"] else selections.get("output_language")
     effective_settings = {
         "module_name": selections.get("module_name") or selections.get("subject"),
         "execution": selections.get("execution"),
-        "output_language": selections.get("output_language"),
+        "output_language": eff_output_lang,
         "professor_messages": selections.get("professor_messages", "none"),
         "scope_topics": selections.get("scope_topics", "confirmed_syllabus"),
         "exclusions": selections.get("exclusions", "none"),

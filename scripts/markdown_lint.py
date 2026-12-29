@@ -75,6 +75,128 @@ def _normalize_single_lang(raw: str | None) -> str | None:
     return None
 
 
+_LEGACY_CUSTOM_LANG_VALUES: frozenset[str] = frozenset({"custom", "custom mix", "mix", "mixed"})
+_SUPPORTED_LANG_PATTERNS: tuple[tuple[str, str], ...] = (
+    ("arabic", r"(?:\barabic\b|\bar\b|\barab\b|العربية|عربي)"),
+    ("english", r"(?:\benglish\b|\ben\b|\banglaise?\b|الإنجليزية|انجليزي)"),
+    ("french", r"(?:\bfrench\b|\bfr\b|\bfrançais\b|\bfrancais\b|الفرنسية|فرنسي)"),
+)
+_UNSUPPORTED_LANG_PATTERN = (
+    r"(?:\bgerman\b|\bdeutsch\b|\bspanish\b|\bespagnol\b|\bitalian\b|\bitalien\b|"
+    r"\bportuguese\b|\brussian\b|\bchinese\b|\bjapanese\b|\bkorean\b|\bdutch\b|"
+    r"\bturkish\b|\bpersian\b|\bfarsi\b|\burdu\b|\bhebrew\b)"
+)
+_PROSE_ROLE_WORDS = (
+    r"(?:prose|explanations?|explain|text|body|summaries|summary|headings?|"
+    r"narratives?|output|plan|main\s+language|base\s+language|default\s+language|base)"
+)
+_ANY_LANG_PATTERN = "|".join(pat for _, pat in _SUPPORTED_LANG_PATTERNS) + "|" + _UNSUPPORTED_LANG_PATTERN
+_LANG_BEFORE_ROLE_RE = re.compile(rf"({_ANY_LANG_PATTERN})\s+{_PROSE_ROLE_WORDS}\b", re.I)
+_ROLE_BEFORE_LANG_RE = re.compile(rf"\b{_PROSE_ROLE_WORDS}\s*(?:in|is|:|=)\s*(?:the\s+)?({_ANY_LANG_PATTERN})", re.I)
+_ANY_LANG_RE = re.compile(_ANY_LANG_PATTERN, re.I)
+_EQUAL_MIX_RE = re.compile(r"\b(?:equally|equal\s+mix|50\s*/\s*50|both)\b", re.I)
+_SECONDARY_CTX_RE = re.compile(r"\b(?:keep|retain|leave|preserve|terms?|code|titles?|labels?|verbatim|technical)\b", re.I)
+
+
+def _match_supported_lang_token(token: str) -> str | None:
+    for code, pat in _SUPPORTED_LANG_PATTERNS:
+        if re.fullmatch(pat, token.strip(), re.I):
+            return code
+    return None
+
+
+def _infer_legacy_mix_base_language(mix_instructions: str | None) -> str | None:
+    text = " ".join(str(mix_instructions or "").split()).strip()
+    if not text:
+        return None
+    explicit_matches: set[str | None] = set()
+    for regex in (_LANG_BEFORE_ROLE_RE, _ROLE_BEFORE_LANG_RE):
+        for match in regex.finditer(text):
+            explicit_matches.add(_match_supported_lang_token(match.group(1)))
+    if explicit_matches:
+        if len(explicit_matches) == 1:
+            return next(iter(explicit_matches))
+        return None
+
+    hits: list[tuple[int, int, str | None]] = [
+        (m.start(), m.end(), _match_supported_lang_token(m.group(0)))
+        for m in _ANY_LANG_RE.finditer(text)
+    ]
+    supported_codes: list[str] = []
+    for _, _, code in hits:
+        if code is not None and code not in supported_codes:
+            supported_codes.append(code)
+    if not supported_codes:
+        return None
+    if _EQUAL_MIX_RE.search(text) and len(supported_codes) >= 2:
+        return None
+    if len(supported_codes) == 1:
+        return supported_codes[0]
+    first_start, first_end, first_code = hits[0]
+    second_start = hits[1][0]
+    if first_code is None:
+        return None
+    prefix = text[:first_start]
+    between = text[first_end:second_start]
+    if not _SECONDARY_CTX_RE.search(prefix) and re.search(r"(?:\bwith\b|\bkeep\b|[,;])", between, re.I):
+        return first_code
+    return None
+
+
+def resolve_legacy_language(
+    output_language: str | None = None,
+    language_mix_instructions: str | None = None,
+) -> dict[str, Any]:
+    """Resolve a saved legacy language profile (including 'custom') before English fallback."""
+    raw_lang = " ".join(str(output_language or "").split()).strip()
+    low_lang = raw_lang.casefold()
+    has_mix = bool(str(language_mix_instructions or "").strip())
+    single = _normalize_single_lang(raw_lang)
+    if single is not None:
+        disclosure = (
+            f"Dropped retired 'language_mix_instructions'; kept standalone '{single}'."
+            if has_mix
+            else None
+        )
+        return {
+            "language": single,
+            "resolved": True,
+            "migrated_from_custom": False,
+            "dropped_mix_instructions": has_mix,
+            "disclosure": disclosure,
+        }
+    if low_lang in _LEGACY_CUSTOM_LANG_VALUES:
+        inferred = _infer_legacy_mix_base_language(language_mix_instructions)
+        if inferred is not None:
+            return {
+                "language": inferred,
+                "resolved": True,
+                "migrated_from_custom": True,
+                "dropped_mix_instructions": True,
+                "disclosure": (
+                    f"Legacy 'custom' language profile resolved to standalone '{inferred}'; "
+                    "retired 'language_mix_instructions' was dropped."
+                ),
+            }
+        return {
+            "language": None,
+            "resolved": False,
+            "migrated_from_custom": True,
+            "dropped_mix_instructions": has_mix,
+            "disclosure": (
+                "Legacy 'custom' language profile could not be resolved to Arabic, English, or French; "
+                "please choose a standalone output language."
+            ),
+        }
+    return {
+        "language": None,
+        "resolved": False,
+        "migrated_from_custom": False,
+        "dropped_mix_instructions": has_mix,
+        "disclosure": None,
+    }
+
+
 def resolve_language_config(
     output_language: str | None = None,
     language_mix_instructions: str | None = None,

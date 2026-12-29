@@ -50,9 +50,15 @@ MISSING_REFERENCE_PREFIXES: tuple[str, ...] = (
     "Référence manquante:",
     "مرجع مفقود:",
 )
-_PAGE_LOCATOR_RE = re.compile(r"^(?:pp?\.|ص\.)\s*\d+", re.I)
+_PAGE_LOCATOR_RE = re.compile(r"^(?:pp?\.|ص\.)\s*\d+(?:\s*[–-]\s*\d+)?(?:\s*[,،].+)?$", re.I)
 _EX_LOCATOR_RE = re.compile(
-    r"^(?:exercises?|exercices?|exo\.?|ex\.?|warm-up|parts?|parties?|subparts?|questions?|problèmes?|problems?|q\.?|تمرين|تمارين|التمرين|مسألة|الجزء|فقرة)\s+[\d(]",
+    r"^(?:exercises?|exercices?|exo\.?|ex\.?|warm-up|parts?|parties?|subparts?|questions?|problèmes?|problems?|q\.?|تمرين|تمارين|التمرين|مسألة|الجزء|فقرة)\s*[\d(][\dA-Za-z()–-]*(?:$|[:;,،—–\-\[(]|\s+[:;,،—–\-\[(])",
+    re.I,
+)
+_HEADER_REF_RE = re.compile(
+    r"(?:\.(?:md|txt|pdf|png|jpe?g|gif|bmp|webp|csv|json|tex|html?)(?=\s|$)|"
+    + "|".join(re.escape(p) for p in MISSING_REFERENCE_PREFIXES)
+    + r")",
     re.I,
 )
 
@@ -97,7 +103,7 @@ def _generated_prefixes(labels: dict[str, str]) -> tuple[str, ...]:
     return tuple(f"{eff[k]} — " for k in ("answers", "done", "help", "pacing"))
 
 
-def _is_ref_line(body: str) -> bool:
+def _is_ref_line(body: str, *, allow_spaced_path: bool = False) -> bool:
     stripped = _BIDI_RE.sub("", body).strip()
     if not stripped:
         return True
@@ -108,9 +114,11 @@ def _is_ref_line(body: str) -> bool:
         return True
     if "/" in first:
         return True
-    if _REF_EXT_RE.search(first) or _REF_EXT_RE.search(stripped):
+    if _REF_EXT_RE.search(first):
         return True
-    if re.search(r"STUDY_(?:MOCK|MARKING)_[A-Za-z0-9][A-Za-z0-9._-]*\.md$", stripped):
+    if re.fullmatch(r"STUDY_(?:MOCK|MARKING)_[A-Za-z0-9][A-Za-z0-9._-]*\.md", stripped):
+        return True
+    if allow_spaced_path and _REF_EXT_RE.search(stripped):
         return True
     return False
 
@@ -198,7 +206,7 @@ def parse_checklist_progress(
     current: str | None = None
 
     def _add_note(task_id: str, note: str) -> None:
-        note = " ".join(note.split()).strip()
+        note = " ".join(_BIDI_RE.sub("", note).split()).strip()
         if note:
             notes.setdefault(task_id, []).append(note)
 
@@ -262,30 +270,44 @@ def parse_checklist_progress(
         footer_headings = {eff_labels["sources"], eff_labels["marking_guides"]}
         in_note = False
         in_head = False
+        in_ref = False
+        in_locator = False
+        seen_ref = False
+        seen_locator = False
         for line in lines:
-            if line in footer_headings:
+            if _BIDI_RE.sub("", line).strip() in footer_headings:
                 current = None
                 in_note = False
                 in_head = False
+                in_ref = False
+                in_locator = False
+                seen_ref = False
+                seen_locator = False
                 continue
             tm = txt_task_pat.match(_BIDI_RE.sub("", line))
             if tm:
                 current = tm.group(2)
-                task_ids.append(current)
                 titles[current] = tm.group(3 if use_module_re else 4)
+                task_ids.append(current)
                 if tm.group(1).strip():
                     checked.append(current)
                 in_note = False
                 in_head = True
+                in_ref = False
+                in_locator = False
+                seen_ref = bool(use_module_re and _HEADER_REF_RE.search(titles[current]))
+                seen_locator = False
                 continue
             if current is None or not line.strip():
                 if not line.strip():
                     in_note = False
                     in_head = False
+                    in_ref = False
+                    in_locator = False
                 continue
             if line.startswith("    "):
                 if in_note and notes.get(current):
-                    notes[current][-1] = f"{notes[current][-1]} {line.strip()}".strip()
+                    notes[current][-1] = f"{notes[current][-1]} {_BIDI_RE.sub('', line).strip()}".strip()
                 elif in_head and current in titles:
                     titles[current] = f"{titles[current]} {_BIDI_RE.sub('', line).strip()}".strip()
                 continue
@@ -295,25 +317,55 @@ def parse_checklist_progress(
                 note = _BIDI_RE.sub("", body)
                 if is_missing_foundation_line(note):
                     in_note = False
+                    in_ref = False
+                    in_locator = False
                     continue
                 if note.startswith(("Note — ", "Remarque — ", "ملاحظة — ")):
                     _add_note(current, note.partition(" — ")[2])
                     in_note = True
-                elif body.startswith("Note:") or body.startswith("Notes:"):
-                    _add_note(current, body.split(":", 1)[1])
+                    in_ref = False
+                    in_locator = False
+                elif note.startswith(("Note:", "Notes:")):
+                    _add_note(current, note.split(":", 1)[1])
                     in_note = True
-                elif body.startswith(gen_prefixes):
+                    in_ref = False
+                    in_locator = False
+                elif note.startswith(gen_prefixes):
                     in_note = False
-                elif _is_ref_line(body) or (use_module_re and _is_locator_line(body)):
+                    in_ref = False
+                    in_locator = False
+                elif use_module_re:
+                    if not seen_ref and _is_ref_line(body, allow_spaced_path=True):
+                        seen_ref = True
+                        in_ref = True
+                        in_locator = False
+                        in_note = False
+                    elif not seen_locator and _is_locator_line(body):
+                        seen_locator = True
+                        in_locator = True
+                        in_ref = False
+                        in_note = False
+                    else:
+                        _add_note(current, body)
+                        in_note = True
+                        in_ref = False
+                        in_locator = False
+                elif _is_ref_line(body):
                     in_note = False
+                    in_ref = True
                 else:
                     _add_note(current, body)
                     in_note = True
+                    in_ref = False
                 continue
             # Any other non-indented line is a section/day heading ending the block.
             current = None
             in_note = False
             in_head = False
+            in_ref = False
+            in_locator = False
+            seen_ref = False
+            seen_locator = False
 
     return {
         "format": detected,
@@ -1478,6 +1530,9 @@ def migrate_v11_subject(root: Path) -> dict[str, Any]:
     )
     labels = tasks_new.get("labels") if isinstance(tasks_new.get("labels"), dict) else {}
     parsed_notes: dict[str, list[str]] = {}
+    on_disk_task_ids: set[str] = set()
+    on_disk_checked: set[str] = set()
+    saw_on_disk = False
     for name in ("STUDY_CHECKLIST.md", "STUDY_CHECKLIST_MOBILE.txt"):
         path = resolved / name
         if path.is_file():
@@ -1485,12 +1540,16 @@ def migrate_v11_subject(root: Path) -> dict[str, Any]:
                 parsed = parse_checklist_progress(path.read_text(encoding="utf-8-sig"), labels=labels)
             except (OSError, UnicodeDecodeError):
                 continue
-            checked_set.update(parsed["checked"])
+            saw_on_disk = True
+            on_disk_task_ids.update(parsed["task_ids"])
+            on_disk_checked.update(parsed["checked"])
             for tid, notes in (parsed.get("notes") or {}).items():
                 bucket = parsed_notes.setdefault(tid, [])
                 for note in notes:
                     if note not in bucket:
                         bucket.append(note)
+    if saw_on_disk:
+        checked_set = (checked_set - on_disk_task_ids) | on_disk_checked
 
     # --- Flag legacy sequential needs without inferring prerequisites. ---
     sequential: list[dict[str, Any]] = []

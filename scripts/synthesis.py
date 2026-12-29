@@ -3293,9 +3293,13 @@ def render_module_exam_patterns_md(
     if is_no_exam:
         raise ValueError("Cannot render exam patterns report when no past papers are available.")
 
-    del language_mix_instructions  # Retired custom mixed-language mode.
+    raw_lang = output_language if output_language is not None else tp.get("output_language")
+    legacy_lang = markdown_lint.resolve_legacy_language(
+        raw_lang,
+        language_mix_instructions or tp.get("language_mix_instructions"),
+    )
     lang_cfg = markdown_lint.resolve_language_config(
-        output_language if output_language is not None else tp.get("output_language"),
+        legacy_lang["language"] if legacy_lang["resolved"] else raw_lang,
     )
     base_lang = lang_cfg["base"]
     tx = _REPORT_TEXT[base_lang]
@@ -3922,24 +3926,24 @@ def _collect_completed_task_ids(
         try:
             canonical = subject_state.resolve_subject_root(root)
             state_dir = canonical / subject_state.STATE_DIR_NAME
-            candidates: list[Path] = [
-                canonical / "STUDY_CHECKLIST.md",
-                canonical / "STUDY_CHECKLIST_MOBILE.txt",
+            disk_prof: dict[str, Any] = {}
+            disk_prof_path = state_dir / "student-profile.json"
+            if disk_prof_path.is_file():
+                loaded_prof = json.loads(disk_prof_path.read_text(encoding="utf-8"))
+                if isinstance(loaded_prof, dict):
+                    disk_prof = loaded_prof
+            merged_prof = {**disk_prof, **prof}
+            existing_disk = [
+                p for p in progress._discover_checklist_paths(canonical, state_dir, merged_prof) if p.is_file()
             ]
-            mod_name = str(prof.get("module_name") or prof.get("subject") or "").strip()
-            if not mod_name and (state_dir / "student-profile.json").is_file():
-                disk_prof = json.loads((state_dir / "student-profile.json").read_text(encoding="utf-8"))
-                if isinstance(disk_prof, dict):
-                    mod_name = str(disk_prof.get("module_name") or disk_prof.get("subject") or "").strip()
-            if mod_name:
-                names = subject_state.module_output_names(mod_name, include_report=False)
-                candidates.extend([canonical / names["plan"], canonical / names["mobile"]])
-            existing_disk = [p for p in candidates if p.is_file()]
             if existing_disk:
+                on_disk_task_ids: set[str] = set()
+                on_disk_checked: set[str] = set()
                 for p in existing_disk:
                     parsed = progress.parse_checklist_progress(p.read_text(encoding="utf-8-sig"))
-                    for tid in parsed.get("checked") or ():
-                        completed.add(str(tid).strip())
+                    on_disk_task_ids.update(str(tid).strip() for tid in parsed.get("task_ids") or () if str(tid).strip())
+                    on_disk_checked.update(str(tid).strip() for tid in parsed.get("checked") or () if str(tid).strip())
+                completed = (completed - on_disk_task_ids) | on_disk_checked
             else:
                 prog_path = state_dir / "progress.json"
                 if prog_path.is_file():
@@ -4828,8 +4832,12 @@ def build_study_plan(
                 str(cg.get("detail") or cg.get("kind") or "coverage gap"), count=cg.get("count"),
             )
 
-    lang_cfg = markdown_lint.resolve_language_config(
+    legacy_lang = markdown_lint.resolve_legacy_language(
         (profile or {}).get("output_language"),
+        (profile or {}).get("language_mix_instructions"),
+    )
+    lang_cfg = markdown_lint.resolve_language_config(
+        legacy_lang["language"] if legacy_lang["resolved"] else (profile or {}).get("output_language"),
     )
     for gap in gaps:
         localized = gap_detail(gap, lang_cfg["base"])
@@ -4877,6 +4885,8 @@ def build_study_plan(
         plan["mastered_topics"] = mastered_raw
     if skipped_mastered_topics:
         plan["skipped_mastered_topics"] = skipped_mastered_topics
+    if legacy_lang["disclosure"]:
+        plan["language_migration_disclosure"] = legacy_lang["disclosure"]
 
     if write and root is not None:
         canonical_root = subject_state.resolve_subject_root(root)
