@@ -1150,6 +1150,14 @@ def resolve_native_pdf_target(
     pdfinfo_timeout: float = 5.0,
 ) -> dict[str, Any]:
     """Validate URI, registry, subject root, inventory, symlinks, page bounds, and Okular presence."""
+    # KDE may deliver %20 as ASCII spaces. Restore only the file value
+    # before validation, leaving escapes intact for the parser's single decode.
+    if isinstance(uri, str) and " " in uri:
+        prefix, sep, query = uri.partition("?")
+        uri = prefix + sep + "&".join(
+            pair.replace(" ", "%20") if pair.startswith("file=") else pair
+            for pair in query.split("&")
+        )
     parsed = parse_native_pdf_uri(uri, strict_encoding=False)
     eff = _effective_env(env)
     paths = resolve_host_paths(eff)

@@ -299,6 +299,7 @@ class _IsolatedNativeEnv:
         return subj
 
 
+@unittest.skipUnless(sys.platform.startswith("linux"), "Desktop setup requires Linux")
 class TestNativePdfLifecycle(unittest.TestCase):
     """Seam 2: setup, register/relink, unregister, uninstall, status, conflicts, and tool absence."""
 
@@ -509,6 +510,7 @@ class TestNativePdfLifecycle(unittest.TestCase):
             self.assertIn("bin%%20dir/study-plan-pdf-open", desktop_text)
 
 
+@unittest.skipUnless(sys.platform.startswith("linux"), "Desktop setup requires Linux")
 class TestNativePdfRuntimeOpen(unittest.TestCase):
     """Seam 3: Runtime validation, exact argv dispatch, security boundaries, and folder moves."""
 
@@ -568,6 +570,59 @@ class TestNativePdfRuntimeOpen(unittest.TestCase):
             )
             for argv in calls:
                 self.assertNotIn("--unique", argv)
+
+    def test_launcher_accepts_kde_and_journal_file_arguments(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            sandbox = _IsolatedNativeEnv(Path(td))
+            name = "Lecture Notes [Series A].pdf"
+            root = sandbox.create_subject("math", [name])
+            pdf = str((root / name).resolve())
+            sandbox.set_pdfinfo_map({pdf: 8})
+            native_pdf.setup_native_pdf(env=sandbox.env)
+            sid = native_pdf.register_subject(root, env=sandbox.env)["subject_id"]
+            for file_arg in (
+                "Lecture%20Notes%20%5BSeries%20A%5D.pdf",
+                "Lecture Notes %5BSeries A%5D.pdf",
+                "Lecture Notes [Series A].pdf",
+                "Lecture Notes%20%5BSeries%20A%5D.pdf",
+            ):
+                with self.subTest(file_arg=file_arg):
+                    uri = f"study-plan-pdf://open?subject={sid}&file={file_arg}&page=2"
+                    proc = self._run_launcher(sandbox, uri)
+                    self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+                    self.assertEqual(
+                        self._okular_calls(sandbox)[-1],
+                        [str(sandbox.bin_dir / "okular"), "--page", "2", pdf],
+                    )
+
+    def test_desktop_spaces_do_not_relax_other_runtime_checks(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            sandbox = _IsolatedNativeEnv(Path(td))
+            root = sandbox.create_subject("math", ["Lecture Notes.pdf"])
+            sandbox.set_pdfinfo_map({str((root / "Lecture Notes.pdf").resolve()): 8})
+            native_pdf.setup_native_pdf(env=sandbox.env)
+            sid = native_pdf.register_subject(root, env=sandbox.env)["subject_id"]
+            uri = f"study-plan-pdf://open?subject={sid}&file=Lecture Notes.pdf&page=2"
+            with self.assertRaises(native_pdf.NativePdfError):
+                native_pdf.parse_native_pdf_uri(uri)
+            for bad in (
+                uri.replace("open?", "open ?"),
+                uri.replace(sid, sid + " "),
+                uri.replace("file=", "file ="),
+                uri.replace("page=2", "page= 2"),
+                uri.replace(" ", "\t"),
+                uri.replace(" ", "\n"),
+                uri.replace(" ", "\u00a0"),
+                uri.replace("Notes", "%ZZNotes"),
+                uri.replace("Lecture", "%2E%2E/Lecture"),
+                uri.replace("Lecture", "Other"),
+                uri.replace("Lecture", "Lecture;"),
+                uri.replace("page=2", "page=9"),
+                uri + "&file=Lecture Notes.pdf",
+            ):
+                with self.subTest(bad=bad):
+                    self.assertNotEqual(self._run_launcher(sandbox, bad).returncode, 0)
+            self.assertEqual(self._okular_calls(sandbox), [])
 
     def test_launcher_rejects_missing_or_extra_cli_arguments(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -796,6 +851,8 @@ class TestNativePdfMarkdownLint(unittest.TestCase):
 
             # Enabled opt-in lint MUST still reject foreign schemes, bad hosts, extra params, missing PDFs, page 0
             bad_targets = [
+                "study-plan-pdf://open?subject=subj-abc123&file=Lecture Notes %5BSeries A%5D.pdf&page=2",
+                "study-plan-pdf://open?subject=subj-abc123&file=Lecture Notes [Series A].pdf&page=2",
                 "okular://open?subject=subj-abc123&file=Lecture%20Notes%20%5BSeries%20A%5D.pdf&page=2",
                 "file:///tmp/Lecture%20Notes%20%5BSeries%20A%5D.pdf",
                 "study-plan-pdf://badhost?subject=subj-abc123&file=Lecture%20Notes%20%5BSeries%20A%5D.pdf&page=2",
@@ -1159,6 +1216,7 @@ class TestNativePdfPublishIntegration(unittest.TestCase):
             self.assertEqual(sandbox.mimeapps_path.read_text(encoding="utf-8"), before_mime)
             self.assertTrue(checklist.verify_module_outputs(subj, module_name="Applied Mathematics")["ok"])
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Desktop setup requires Linux")
     def test_opt_in_publish_emits_portable_plus_native_links_preserves_mobile_and_roundtrips_progress(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
@@ -1352,7 +1410,7 @@ class TestNativePdfPublishIntegration(unittest.TestCase):
                 (subj / "Applied Mathematics plan.md").read_text(encoding="utf-8"),
             )
 
-    def test_opt_in_publish_localized_labels_en_fr_ar_and_end_to_end_move_recovery(self) -> None:
+    def test_opt_in_publish_localized_labels_en_fr_ar(self) -> None:
         expected_labels = {
             "english": "[Open p. 2 in Okular](",
             "french": "[Ouvrir p. 2 dans Okular](",
@@ -1379,7 +1437,8 @@ class TestNativePdfPublishIntegration(unittest.TestCase):
                 self.assertNotIn("study-plan-pdf://", mobile_txt)
                 self.assertTrue(checklist.validate_module_parity(plan_md, mobile_txt)["ok"])
 
-        # End-to-end: publish opt-in -> extract actual generated URI from plan & report -> move folder -> relink -> launch!
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Desktop setup requires Linux")
+    def test_published_links_work_after_move_and_relink(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
             sandbox = _IsolatedNativeEnv(tmp)
