@@ -2646,6 +2646,28 @@ class TestSemanticDigestInvalidation(unittest.TestCase):
                     planner_context_id="ctx-corrupt",
                 )
 
+    def test_init_approval_gates_fails_closed_on_corrupt_planning_json_and_checks_all_markers(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "corrupt-plan"
+            root.mkdir()
+            plan_dir = root / ".exam-prep" / "planning"
+            plan_dir.mkdir(parents=True, exist_ok=True)
+            (plan_dir / "study-plan.json").write_text("{broken json", encoding="utf-8")
+            state = intake.init_approval_gates(root, execution="autonomous", revision=1)
+            self.assertTrue(state.get("requires_five_audits"))
+            self.assertTrue(state.get("requires_prerequisite_graph"))
+            self.assertTrue(state.get("requires_selection_rationale"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "mixed-markers"
+            root.mkdir()
+            plan_dir = root / ".exam-prep" / "planning"
+            plan_dir.mkdir(parents=True, exist_ok=True)
+            (plan_dir / "study-plan.json").write_text(json.dumps({"tasks": []}), encoding="utf-8")
+            (plan_dir / "decisions.json").write_text(json.dumps({"audits": {}}), encoding="utf-8")
+            state = intake.init_approval_gates(root, execution="autonomous", revision=1)
+            self.assertTrue(state.get("requires_five_audits"))
+
 
 if __name__ == "__main__":
     unittest.main()

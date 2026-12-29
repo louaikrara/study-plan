@@ -5820,14 +5820,23 @@ def _preserve_custom_graph_edges(
     if not isinstance(src_nodes, dict) or not isinstance(dst_nodes, dict):
         return final_graph
     changed = False
-    existing_concept_sigs: set[tuple[str, str]] = {
-        (
-            str((node.get("evidence_gap") or {}).get("foundation") or "").strip(),
-            str((node.get("evidence_gap") or {}).get("detail") or "").strip(),
-        )
+    task_referenced: set[str] = {
+        str(raw_pr).strip()
         for node in dst_nodes.values()
-        if isinstance(node, dict) and node.get("kind") == "concept"
+        if isinstance(node, dict) and node.get("kind") == "study_task"
+        for raw_pr in (node.get("prerequisites") or ())
     }
+    task_scoped_concept_sigs: set[tuple[str, str]] = set()
+    for nid, node in dst_nodes.items():
+        if not isinstance(node, dict) or node.get("kind") != "concept":
+            continue
+        eg = node.get("evidence_gap") if isinstance(node.get("evidence_gap"), dict) else None
+        if eg is None:
+            continue
+        if nid in task_referenced or eg.get("inline_before_task_id") or eg.get("inline_before_task_ids"):
+            sig = (str(eg.get("foundation") or "").strip(), str(eg.get("detail") or "").strip())
+            if sig != ("", ""):
+                task_scoped_concept_sigs.add(sig)
     for nid, src_node in src_nodes.items():
         if not isinstance(src_node, dict) or src_node.get("kind") not in {"topic", "question_type"}:
             continue
@@ -5841,13 +5850,11 @@ def _preserve_custom_graph_edges(
                 continue
             src_pr = src_nodes.get(pr_id)
             if isinstance(src_pr, dict) and src_pr.get("kind") == "concept":
-                sig = (
-                    str((src_pr.get("evidence_gap") or {}).get("foundation") or "").strip(),
-                    str((src_pr.get("evidence_gap") or {}).get("detail") or "").strip(),
-                )
-                if sig in existing_concept_sigs:
-                    continue
-                existing_concept_sigs.add(sig)
+                eg = src_pr.get("evidence_gap") if isinstance(src_pr.get("evidence_gap"), dict) else None
+                if eg is not None:
+                    sig = (str(eg.get("foundation") or "").strip(), str(eg.get("detail") or "").strip())
+                    if sig in task_scoped_concept_sigs:
+                        continue
             if pr_id not in dst_nodes and isinstance(src_pr, dict):
                 dst_nodes[pr_id] = copy.deepcopy(src_pr)
             if pr_id in dst_nodes:
@@ -5885,16 +5892,32 @@ def _preserve_custom_graph_edges(
 def _predraft_graph_covers_inputs(
     candidate: dict[str, Any],
     expected_base: dict[str, Any],
+    *,
+    excluded_topic_ids: set[str] | None = None,
 ) -> bool:
     cand_nodes = candidate.get("nodes")
     exp_nodes = expected_base.get("nodes")
     if not isinstance(cand_nodes, dict) or not isinstance(exp_nodes, dict):
         return False
-    return all(
-        nid in cand_nodes
-        for nid, node in exp_nodes.items()
-        if isinstance(node, dict) and node.get("kind") in {"topic", "question_type"}
-    )
+    if bool(candidate.get("is_no_exam")) != bool(expected_base.get("is_no_exam")):
+        return False
+    if list(candidate.get("mastered_topics") or ()) != list(expected_base.get("mastered_topics") or ()):
+        return False
+    for nid, node in exp_nodes.items():
+        if not isinstance(node, dict) or node.get("kind") not in {"topic", "question_type"}:
+            continue
+        cand_node = cand_nodes.get(nid)
+        if not isinstance(cand_node, dict):
+            return False
+        if node.get("kind") == "topic" and bool(cand_node.get("mastered")) != bool(node.get("mastered")):
+            return False
+    if excluded_topic_ids:
+        for nid, cand_node in cand_nodes.items():
+            if isinstance(cand_node, dict) and cand_node.get("kind") == "topic":
+                tid = str(cand_node.get("topic_id") or (nid[len("topic:"):] if str(nid).startswith("topic:") else "")).strip()
+                if tid in excluded_topic_ids:
+                    return False
+    return True
 
 
 def build_study_plan(
@@ -5936,7 +5959,16 @@ def build_study_plan(
             synthesis_products, course_map=course_map, exam_guidance=exam_guidance,
             profile=profile, write=False, owner_role=owner_role,
         )
-        if _predraft_graph_covers_inputs(previous_graph, expected_base):
+        resolved_check = _resolve_planning_scope(
+            synthesis_products,
+            course_map=course_map,
+            exam_guidance=exam_guidance,
+            profile=profile,
+        )
+        excl_tids = set(resolved_check["g_excl_topics"]) | {
+            tid for tid, cm_t in resolved_check["cm_topics"].items() if cm_t.get("excluded")
+        }
+        if _predraft_graph_covers_inputs(previous_graph, expected_base, excluded_topic_ids=excl_tids):
             graph = previous_graph
     with subject_state.preserve_update(canonical):
         try:

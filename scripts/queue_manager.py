@@ -2387,7 +2387,11 @@ class DispatchQueue:
             for list_key in ("slices", "items", "records"):
                 entries = default.get(list_key)
                 if isinstance(entries, list) and any(
-                    isinstance(e, dict) and (e.get("slice_id") is not None or e.get("id") is not None)
+                    isinstance(e, dict)
+                    and (
+                        e.get("slice_id") is not None
+                        or (e.get("id") is not None and str(e.get("id")) in all_item_keys)
+                    )
                     for e in entries
                 ):
                     id_set = set(item_keys)
@@ -2418,7 +2422,11 @@ class DispatchQueue:
     ) -> dict[str, Any]:
         batch_items = [it for it in (batch.get("items") or []) if isinstance(it, dict)]
         lineage_id = str(batch.get("lineage_id") or batch["batch_id"])
-        already = self.accepted_slices.get(lineage_id) or {}
+        already = {
+            sid
+            for sid, rec in (self.accepted_slices.get(lineage_id) or {}).items()
+            if isinstance(rec, dict) and rec.get("coverage")
+        }
         accepted_ids = self._match_batch_slice_ids(batch_items, val_res.get("accepted_slices"))
         raw_rejected = val_res.get("rejected_slices")
         rejected_ids = self._match_batch_slice_ids(batch_items, raw_rejected)

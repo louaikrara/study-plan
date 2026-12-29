@@ -562,6 +562,47 @@ class SliceLevelRetryAndReconciliationTests(unittest.TestCase):
             self.assertEqual(q2.accepted_slices["B001"]["S1"]["coverage"], {"topics": ["T1", "UNVERIFIED_S2"]})
             self.assertEqual(q2.accepted_slices["B001"]["S1"]["coverage_scope"], "batch_unscoped")
 
+    def test_domain_records_with_question_ids_are_not_stripped_as_slice_filtered(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            items = [{"id": "S1", "locator": "exam.pdf", "role": "exam", "page_range": [1, 2], "pages": 2}]
+            q = qm.DispatchQueue(Path(tmp), batches=qm.plan_batches(items))
+            c1 = q.claim_next_eligible(now=0)
+            payload = {"records": [{"id": "Q1", "prompt": "Solve x+1=0"}]}
+            q.on_terminal_event(c1["attempt_id"], outcome="completed", result=payload, now=1)
+            lin = q.reconcile_lineage_slices("B001")
+            self.assertTrue(lin["ok"])
+            self.assertEqual(lin["slices"][0]["coverage"], payload)
+
+    def test_partial_retry_repairs_empty_coverage_placeholder(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            items = [
+                {"id": "S1", "locator": "course.pdf", "role": "course", "page_range": [1, 1], "pages": 1, "group_id": "g1"},
+                {"id": "S2", "locator": "course.pdf", "role": "course", "page_range": [2, 2], "pages": 1, "group_id": "g1"},
+            ]
+            q = qm.DispatchQueue(Path(tmp), batches=qm.plan_batches(items))
+            c1 = q.claim_next_eligible(now=0)
+            q.on_terminal_event(c1["attempt_id"], outcome="completed", result={}, now=1)
+            self.assertFalse(q.reconcile_lineage_slices("B001")["ok"])
+            # Now simulate a partial retry on the same lineage supplying real coverage for S1 while rejecting S2.
+            q.batches["B001"]["status"] = "pending"
+            q.batches["B001"]["active_attempt_id"] = None
+            c2 = q.claim_next_eligible(now=2)
+            rec = q.on_terminal_event(
+                c2["attempt_id"],
+                outcome="completed",
+                result={"topics": ["T1"]},
+                now=3,
+                validate_fn=lambda _ev: {
+                    "ok": False,
+                    "accepted_slices": ["S1"],
+                    "rejected_slices": ["S2"],
+                    "accepted_coverage": {"S1": {"topics": ["T1"]}},
+                },
+            )
+            self.assertEqual(rec["accepted_slice_ids"], ["S1"])
+            self.assertEqual(rec["retry_slice_ids"], ["S2"])
+            self.assertEqual(q.accepted_slices["B001"]["S1"]["coverage"], {"topics": ["T1"]})
+
     def test_first_attempt_records_accepted_coverage(self):
         with tempfile.TemporaryDirectory() as tmp:
             items = [{"id": sid, "locator": "course.pdf", "role": "course",

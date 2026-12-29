@@ -323,6 +323,103 @@ class TestPrerequisiteGraph(unittest.TestCase):
             self.assertIn("qt:F2", persisted["nodes"])
             self.assertTrue(synthesis.validate_prerequisite_graph(persisted, study_plan=plan)["ok"])
 
+    def test_custom_shared_concept_gap_preserved_and_mastery_or_exclusion_rebuilds_stale_graph(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "shared"
+            course_map = {
+                "schema_version": "1.2.0",
+                "topics": [
+                    {"topic_id": "A", "title": "Topic A", "prerequisites": [], "locator": "course.pdf", "pages": [1, 2]},
+                    {"topic_id": "B", "title": "Topic B", "prerequisites": [], "locator": "course.pdf", "pages": [3, 4]},
+                ],
+            }
+            products = {
+                "topic_priorities": {
+                    "schema_version": "1.2.0",
+                    "priorities": [
+                        {"family_id": "FA", "topic_id": "A", "topic_ids": ["A"], "label": "Task A", "tier": "core", "rank": 1},
+                        {"family_id": "FB", "topic_id": "B", "topic_ids": ["B"], "label": "Task B", "tier": "core", "rank": 2},
+                    ],
+                },
+                "frequency_matrix": {
+                    "schema_version": "1.2.0",
+                    "total_comparable_exams": 2,
+                    "by_topic": {
+                        "A": {"total_present_sittings": 2, "is_recurring_any_cohort": True},
+                        "B": {"total_present_sittings": 2, "is_recurring_any_cohort": True},
+                    },
+                    "by_family": {
+                        "FA": {"total_present_sittings": 2, "is_recurring_any_cohort": True},
+                        "FB": {"total_present_sittings": 2, "is_recurring_any_cohort": True},
+                    },
+                },
+                "td_tp_mapping": {
+                    "schema_version": "1.2.0",
+                    "bridges": [
+                        {"family_id": "FA", "topic_id": "A", "source_ref": "td1.pdf#page=1", "exercise": "TD1 Ex1", "skill": "skill a"},
+                        {"family_id": "FB", "topic_id": "B", "source_ref": "td1.pdf#page=2", "exercise": "TD1 Ex2", "skill": "skill b"},
+                    ],
+                },
+            }
+            profile = {"execution": "autonomous", "has_exams": True}
+            pre = synthesis.build_prerequisite_graph(products, course_map=course_map, profile=profile, root=root, write=True)
+            pre["nodes"]["concept:shared_lemma"] = {
+                "id": "concept:shared_lemma",
+                "kind": "concept",
+                "label": "Shared lemma",
+                "prerequisites": [],
+                "mastered": False,
+                "source_locator": "course.pdf",
+                "evidence_gap": None,
+                "termination": "source_backed_foundation",
+            }
+            pre["nodes"]["topic:A"]["prerequisites"].append("concept:shared_lemma")
+            pre["nodes"]["topic:A"]["termination"] = None
+            pre["nodes"]["topic:B"]["prerequisites"].append("concept:shared_lemma")
+            pre["nodes"]["topic:B"]["termination"] = None
+            subject_state.atomic_write_json(root / synthesis.PREREQUISITE_GRAPH_REL, pre)
+
+            synthesis.build_study_plan(products, course_map=course_map, profile=profile, root=root, write=True)
+            persisted = synthesis.load_prerequisite_graph(root)
+            self.assertIn("concept:shared_lemma", persisted["nodes"]["topic:A"]["prerequisites"])
+            self.assertIn("concept:shared_lemma", persisted["nodes"]["topic:B"]["prerequisites"])
+
+        # Mastery flip invalidates stale pre-draft graph instead of reusing mastered=False.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "mastery"
+            course_map = {
+                "schema_version": "1.2.0",
+                "topics": [
+                    {"topic_id": "A", "title": "Topic A", "prerequisites": ["B"], "locator": "course.pdf", "pages": [1, 2]},
+                    {"topic_id": "B", "title": "Topic B", "prerequisites": [], "locator": "course.pdf", "pages": [3, 4]},
+                ],
+            }
+            products = {
+                "topic_priorities": {
+                    "schema_version": "1.2.0",
+                    "priorities": [{"family_id": "FA", "topic_id": "A", "topic_ids": ["A"], "label": "Task A", "tier": "core", "rank": 1}],
+                },
+                "frequency_matrix": {
+                    "schema_version": "1.2.0",
+                    "total_comparable_exams": 2,
+                    "by_topic": {"A": {"total_present_sittings": 2, "is_recurring_any_cohort": True}},
+                    "by_family": {"FA": {"total_present_sittings": 2, "is_recurring_any_cohort": True}},
+                },
+            }
+            synthesis.build_prerequisite_graph(products, course_map=course_map, profile={"execution": "autonomous"}, root=root, write=True)
+            # Now mark B mastered AND remove A->B edge in course_map (stale graph still has mastered=False and B).
+            course_map_mastered = {
+                "schema_version": "1.2.0",
+                "topics": [
+                    {"topic_id": "A", "title": "Topic A", "prerequisites": [], "locator": "course.pdf", "pages": [1, 2]},
+                    {"topic_id": "B", "title": "Topic B", "prerequisites": [], "locator": "course.pdf", "pages": [3, 4]},
+                ],
+            }
+            profile_mastered = {"execution": "autonomous", "mastered_topics": ["B"]}
+            synthesis.build_study_plan(products, course_map=course_map_mastered, profile=profile_mastered, root=root, write=True)
+            persisted = synthesis.load_prerequisite_graph(root)
+            self.assertNotIn("topic:B", persisted["nodes"]["topic:A"]["prerequisites"])
+
     def test_valid_recursive_chain_persists_before_study_plan_drafting(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

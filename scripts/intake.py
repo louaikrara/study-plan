@@ -2968,6 +2968,13 @@ def init_approval_gates(
 
     state["execution"] = execution
     state_dir = manifest.root / subject_state.STATE_DIR_NAME
+    track3_keys = (
+        "requires_five_audits",
+        "requires_prerequisite_graph",
+        "requires_selection_rationale",
+        "prerequisite_graph_rel",
+        "selection_rationale_rel",
+    )
     has_track3_artifact = any(
         (manifest.root / rel).is_file()
         for rel in (
@@ -2975,30 +2982,22 @@ def init_approval_gates(
             ".exam-prep/planning/selection-rationale.json",
         )
     )
-    has_track3_marker = any(
-        state.get(k) is True
-        for k in ("requires_five_audits", "requires_prerequisite_graph", "requires_selection_rationale")
-    )
+    has_track3_marker = any(bool(state.get(k)) for k in track3_keys)
     has_legacy_artifact = False
-    if not has_track3_artifact and not has_track3_marker:
-        for rel in ("planning/study-plan.json", "planning/decisions.json"):
-            p = state_dir / rel
-            if p.is_file():
-                try:
-                    doc = json.loads(p.read_text(encoding="utf-8"))
-                except (OSError, json.JSONDecodeError, UnicodeDecodeError):
-                    doc = {}
-                if isinstance(doc, dict) and not any(
-                    doc.get(k) is True
-                    for k in (
-                        "requires_five_audits",
-                        "requires_prerequisite_graph",
-                        "requires_selection_rationale",
-                    )
-                ):
-                    has_legacy_artifact = True
-                    break
-    if not has_legacy_artifact:
+    for rel in ("planning/study-plan.json", "planning/reviewer-bundle.json", "planning/decisions.json"):
+        p = state_dir / rel
+        if not p.is_file():
+            continue
+        doc = _load_json(p)
+        if doc is None:
+            # Corrupt/unreadable planning JSON fails closed to Track 3 strictness.
+            has_track3_marker = True
+            continue
+        if any(bool(doc.get(k)) for k in track3_keys) or (rel == "planning/decisions.json" and "audits" in doc):
+            has_track3_marker = True
+        elif rel in {"planning/study-plan.json", "planning/decisions.json"}:
+            has_legacy_artifact = True
+    if not (has_legacy_artifact and not has_track3_artifact and not has_track3_marker):
         state["requires_five_audits"] = True
         state["requires_prerequisite_graph"] = True
         state["requires_selection_rationale"] = True
