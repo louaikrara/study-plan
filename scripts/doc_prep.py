@@ -364,12 +364,7 @@ def _require_positive_finite_float(value: Any, name: str) -> float:
 
 
 def _page_unit_weight(page: dict[str, Any]) -> float:
-    cls = str(page.get("classification") or "searchable")
-    if cls == "scanned":
-        return float(queue_manager.SCAN_UNIT_RATE)
-    if cls in {"diagram_heavy", "mixed"}:
-        return float(queue_manager.DENSE_UNIT_RATE)
-    return float(queue_manager.TEXT_UNIT_RATE)
+    return queue_manager.page_unit_weight_for_classification(page.get("classification"))
 
 
 def _greedy_partition(
@@ -1014,14 +1009,13 @@ def _attach_page_renders(
     for raw_page in pages:
         page = dict(raw_page)
         pnum = int(page["page"])
-        cls = str(page.get("classification") or "")
         if not page.get("needs_vision"):
             page["visual_reader"] = None
             _set_render_state(page, status="not_needed")
             updated_pages.append(page)
             continue
 
-        page["visual_reader"] = "difficult_scan" if cls == "scanned" else None
+        page["visual_reader"] = "difficult_scan"
         if not render_pages:
             _set_render_state(page, status="skipped")
             updated_pages.append(page)

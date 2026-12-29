@@ -11,9 +11,10 @@ from pathlib import Path
 from typing import Any
 
 try:
-    from scripts import checkpoints, subject_state
+    from scripts import checkpoints, queue_manager, subject_state
 except ImportError:
     import checkpoints
+    import queue_manager
     import subject_state
 
 EVIDENCE_REGIMES: tuple[str, ...] = (
@@ -35,7 +36,8 @@ CURRICULUM_PRIORITIES_FILENAME = "curriculum-priorities.json"
 UNAVAILABLE = "unavailable"
 MAX_GLOBAL_WORKERS = 5
 DEFAULT_MAX_RETRIES = 2
-NO_EXAM_FORBIDDEN_ROLES: frozenset[str] = frozenset({"exam_reader", "difficult_scan"})
+NO_EXAM_FORBIDDEN_ROLES: frozenset[str] = queue_manager.EXAM_ONLY_WORKER_ROLES
+_EXAM_SOURCE_ROLES: frozenset[str] = queue_manager.EXAM_SOURCE_ROLES
 RETIRED_WORKER_ROLES: frozenset[str] = frozenset({"solution_specialist"})
 TP_REQUIRED_FIELDS: tuple[str, ...] = (
     "equipment",
@@ -1729,7 +1731,6 @@ _FORBIDDEN_TASK_TYPES = frozenset({
     "exam_read",
     "exam_scan",
     "past_paper_read",
-    "difficult_scan",
     "exam_reader",
 })
 _HISTORICAL_SYNTH_KEYS = frozenset({
@@ -1768,7 +1769,7 @@ _PLAN_PAST_PAPER_REQUEST_PATTERNS = (
 _PLAN_ABSENT_READER_PATTERNS = (
     re.compile(
         r"\b(?:waiting\s+on|depends?\s+on|fallback\s+from|requires?|assigned\s+to|retry(?:ing)?)\s+"
-        r"(?:an?\s+|the\s+)?(?:exam_reader|difficult_scan|exam\s+reader)\b",
+        r"(?:an?\s+|the\s+)?(?:exam_reader|exam\s+reader)\b",
         re.I,
     ),
 )
@@ -1946,6 +1947,18 @@ def _check_value_not_unavailable(raw_val: str) -> bool:
     return cleaned not in {"unavailable", "none", "unknown", "n/a", "not available"}
 
 
+def _record_targets_exam_source(rec: dict[str, Any]) -> bool:
+    source_role = str(rec.get("source_role") or rec.get("role_source") or "").strip().casefold()
+    if source_role in _EXAM_SOURCE_ROLES:
+        return True
+    items = rec.get("items")
+    if isinstance(items, list):
+        for it in items:
+            if isinstance(it, dict) and str(it.get("role") or "").strip().casefold() in _EXAM_SOURCE_ROLES:
+                return True
+    return False
+
+
 def validate_no_exam_invariants(
     state: dict[str, Any] | None = None,
     queue_state: dict[str, Any] | None = None,
@@ -1969,7 +1982,9 @@ def validate_no_exam_invariants(
                 "location": f"state.{loc}",
                 "message": f"Retired worker role {role!r} cannot be dispatched",
             })
-        elif role in NO_EXAM_FORBIDDEN_ROLES or kind in _FORBIDDEN_TASK_TYPES:
+        elif role in NO_EXAM_FORBIDDEN_ROLES or kind in _FORBIDDEN_TASK_TYPES or (
+            role == "difficult_scan" and _record_targets_exam_source(rec)
+        ):
             violations.append({
                 "code": "exam_reader_dispatch",
                 "location": f"state.{loc}",
@@ -1985,7 +2000,7 @@ def validate_no_exam_invariants(
     if isinstance(state, dict):
         for att_id in state.get("attempt_ids") or ():
             att_s = str(att_id).lower()
-            if "exam_reader" in att_s or "difficult_scan" in att_s:
+            if "exam_reader" in att_s:
                 violations.append({
                     "code": "exam_reader_dispatch",
                     "location": "state.attempt_ids",
@@ -2002,7 +2017,9 @@ def validate_no_exam_invariants(
                 "location": f"queue.{loc}",
                 "message": f"Retired worker role {role!r} cannot be queued or dispatched",
             })
-        elif role in NO_EXAM_FORBIDDEN_ROLES or kind in _FORBIDDEN_TASK_TYPES:
+        elif role in NO_EXAM_FORBIDDEN_ROLES or kind in _FORBIDDEN_TASK_TYPES or (
+            role == "difficult_scan" and _record_targets_exam_source(rec)
+        ):
             violations.append({
                 "code": "exam_reader_dispatch",
                 "location": f"queue.{loc}",
@@ -2066,8 +2083,8 @@ def validate_no_exam_invariants(
             role in NO_EXAM_FORBIDDEN_ROLES
             or kind in _FORBIDDEN_TASK_TYPES
             or "exam_reader" in label
-            or "difficult_scan" in label
             or "exam_read" in label
+            or (role == "difficult_scan" and _record_targets_exam_source(rec))
         ):
             violations.append({
                 "code": "exam_reader_timer",
@@ -2183,31 +2200,38 @@ def _load_accepted_material_chunks(
             continue
         role = str(att.get("role") or "")
         accepted_map = att.get("accepted_chunks") or {}
-        if role in {"exam_reader", "difficult_scan"}:
+        if role == "exam_reader":
+            continue
+        if role == "difficult_scan" and _record_targets_exam_source(att):
+            continue
+        loaded_material_chunks: list[dict[str, Any]] = []
+        loaded_exam_only_chunk = False
+        if accepted_map:
+            cdir = checkpoints.chunk_dir(root, aid)
+            for cid in sorted(accepted_map.keys()):
+                meta = accepted_map[cid]
+                fname = str(meta.get("file") or f"{cid}.json")
+                fpath = cdir / fname
+                if not fpath.is_file():
+                    continue
+                payload = json.loads(fpath.read_text(encoding="utf-8"))
+                if not isinstance(payload, dict):
+                    continue
+                has_material = role in {"course_reader", "td_tp_reader"} or any(
+                    payload.get(k) for k in ("topics", "exercises", "tps", "learning_outcomes", "terminology")
+                )
+                if has_material:
+                    loaded_material_chunks.append(payload)
+                elif role == "difficult_scan":
+                    loaded_exam_only_chunk = True
+        if role == "difficult_scan" and loaded_exam_only_chunk and not loaded_material_chunks:
             continue
         for g in att.get("gaps") or ():
             entry = copy.deepcopy(g) if isinstance(g, dict) else {"reason": str(g)}
             entry.setdefault("attempt_id", aid)
             ledger_gaps.append(entry)
-        if not accepted_map:
-            continue
-        cdir = checkpoints.chunk_dir(root, aid)
-        loaded_any = False
-        for cid in sorted(accepted_map.keys()):
-            meta = accepted_map[cid]
-            fname = str(meta.get("file") or f"{cid}.json")
-            fpath = cdir / fname
-            if not fpath.is_file():
-                continue
-            payload = json.loads(fpath.read_text(encoding="utf-8"))
-            if not isinstance(payload, dict):
-                continue
-            if role in {"course_reader", "td_tp_reader"} or any(
-                payload.get(k) for k in ("topics", "exercises", "tps", "learning_outcomes", "terminology")
-            ):
-                chunks.append(payload)
-                loaded_any = True
-        if loaded_any:
+        if loaded_material_chunks:
+            chunks.extend(loaded_material_chunks)
             attempt_ids.append(aid)
     return (chunks, attempt_ids, ledger_gaps)
 

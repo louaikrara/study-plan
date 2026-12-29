@@ -6805,6 +6805,7 @@ def build_study_plan(
         plan["requires_prerequisite_graph"] = True
         plan["selection_rationale_rel"] = SELECTION_RATIONALE_REL
         plan["requires_selection_rationale"] = True
+        plan["requires_five_audits"] = True
         final_graph = build_prerequisite_graph(
             synthesis_products,
             course_map=course_map,
@@ -6835,6 +6836,7 @@ def build_study_plan(
                 prerequisite_graph_rel=PREREQUISITE_GRAPH_REL,
                 requires_selection_rationale=True,
                 selection_rationale_rel=SELECTION_RATIONALE_REL,
+                requires_five_audits=True,
             )
 
     return plan

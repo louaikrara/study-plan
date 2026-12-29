@@ -177,8 +177,9 @@ class TestStudyPlanWorkflow(unittest.TestCase):
         bundle = review_flow.prepare_reviewer_bundle(
             root, draft=draft, student_requirements=profile, course_map=course, evidence_products=products,
             raw_subparts=reconciled["question_bank"], planner_context_id=dispatch["context_id"], write=True)
-        from tests.publication_fixture import READING_AUDIT
+        from tests.publication_fixture import FIVE_AUDITS, READING_AUDIT
         review = receive("reviewer", settings["resolved_roles"]["reviewer"]["resolved"], bundle, {
+            "audits": FIVE_AUDITS,
             "reading_minimality_audit": READING_AUDIT,
             "findings": [], "checked_evidence": [{"target": "rank", "ref": "TD 1 p. 1",
                                                  "check": "Rank exercise follows reading"}],

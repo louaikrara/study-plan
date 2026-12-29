@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 
 from scripts import curriculum, evidence, intake, review_flow, subject_state, synthesis
-from tests.publication_fixture import READING_AUDIT
+from tests.publication_fixture import FIVE_AUDITS, READING_AUDIT
 from tests.sim_host import FakeClock, SimulatedHost
 
 
@@ -1116,7 +1116,15 @@ class TestBudgetFreePlanningAndReviewFlow(unittest.TestCase):
 
             # Major rewrite adjudication routes back to fresh matching planner
             intake.init_approval_gates(root, execution="autonomous", revision=1)
+            maj_audits = copy.deepcopy(FIVE_AUDITS)
+            maj_audits["progression"]["status"] = "fail"
+            maj_audits["progression"]["evidence"] = "Missing prerequisite ordering in draft for TOP-INHERIT."
+            maj_audits["progression"]["checks"]["prerequisites_before_dependents"]["status"] = "fail"
+            maj_audits["progression"]["checks"]["prerequisites_before_dependents"]["evidence"] = (
+                "TOP-INHERIT appears before prerequisite TOP-CLASSES in the draft."
+            )
             review_out = {
+                "audits": maj_audits,
                 "reading_minimality_audit": READING_AUDIT,
                 "findings": [
                     {

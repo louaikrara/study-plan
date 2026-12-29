@@ -779,9 +779,10 @@ class TestReadingMinimalityReviewFlow(unittest.TestCase):
             self.assertEqual(valid_rm["missing_reading_minimality_checks"], [])
 
             # Adjudicate and publish cleanly with zero justification leakage.
+            from tests.publication_fixture import FIVE_AUDITS
             adj = review_flow.record_adjudication(
                 root,
-                review_output=valid_rm,
+                review_output={**valid_rm, "audits": FIVE_AUDITS},
                 decisions=[
                     {
                         "finding_id": "R1",
