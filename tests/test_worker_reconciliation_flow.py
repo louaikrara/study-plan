@@ -175,10 +175,11 @@ class MaterialChunkAndTimerTests(unittest.TestCase):
                 checkpoints.register_attempt(
                     root, attempt_id="bad-reg-1", batch_id="B099", role="solution_specialist", now=clock.now,
                 )
-            with self.assertRaises(ValueError):
-                checkpoints.register_attempt(
-                    root, attempt_id="bad-reg-2", batch_id="B098", role="difficult_scan", has_exams=False, now=clock.now,
-                )
+            # Track 3 (#62): non-exam difficult_scan remains permitted when past papers are absent.
+            non_exam_scan = checkpoints.register_attempt(
+                root, attempt_id="ok-scan-no-exam", batch_id="B098", role="difficult_scan", has_exams=False, now=clock.now,
+            )
+            self.assertEqual(non_exam_scan["role"], "difficult_scan")
 
             # Course chunk with topics (no questions) is valid; empty summary-only chunk is rejected.
             course_chunk = {
