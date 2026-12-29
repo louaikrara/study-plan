@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import ast
 import hashlib
 import json
 import re
@@ -949,6 +950,104 @@ def audit_contributor_agent_docs(
             )
 
 
+_NON_TEXT_OPEN_RECEIVERS = frozenset({
+    "os",
+    "mod",
+    "zipfile",
+    "tarfile",
+    "webbrowser",
+    "fitz",
+    "pdfplumber",
+    "zf",
+    "tf",
+})
+_UTF8_ENCODINGS = frozenset({"utf-8", "utf8", "utf-8-sig"})
+
+
+def _const_str(node: ast.AST | None) -> str | None:
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    return None
+
+
+def audit_scripts_stdlib_only(root: Path, tracked_files: list[Path], errors: list[str]) -> None:
+    script_files = [
+        p for p in tracked_files
+        if p.suffix == ".py" and p.relative_to(root).as_posix().startswith("scripts/")
+    ]
+    local_modules = {p.stem for p in script_files} | {"scripts"}
+    allowed = set(sys.stdlib_module_names) | {"__future__"} | local_modules
+    for p in script_files:
+        rel = p.relative_to(root).as_posix()
+        try:
+            tree = ast.parse(p.read_text(encoding="utf-8"), filename=rel)
+        except (OSError, SyntaxError, UnicodeDecodeError) as exc:
+            errors.append(f"{rel}: failed to parse Python source for stdlib audit: {exc}")
+            continue
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    top = alias.name.split(".")[0]
+                    if top not in allowed:
+                        errors.append(f"{rel}:{node.lineno}: non-stdlib import in scripts/: {top!r}")
+            elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                top = node.module.split(".")[0]
+                if top not in allowed:
+                    errors.append(f"{rel}:{node.lineno}: non-stdlib import in scripts/: {top!r}")
+
+
+def audit_python_utf8_io(root: Path, tracked_files: list[Path], errors: list[str]) -> None:
+    py_files = [
+        p for p in tracked_files
+        if p.suffix == ".py"
+        and p.relative_to(root).as_posix().startswith(("scripts/", "tests/"))
+    ]
+    for p in py_files:
+        rel = p.relative_to(root).as_posix()
+        try:
+            tree = ast.parse(p.read_text(encoding="utf-8"), filename=rel)
+        except (OSError, SyntaxError, UnicodeDecodeError) as exc:
+            errors.append(f"{rel}: failed to parse Python source for UTF-8 I/O audit: {exc}")
+            continue
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            fn = node.func
+            kw = {k.arg: k.value for k in node.keywords if k.arg}
+            enc_node: ast.AST | None = None
+            call_label: str | None = None
+            if isinstance(fn, ast.Attribute) and fn.attr in {"read_text", "write_text"}:
+                call_label = fn.attr
+                pos_idx = 0 if fn.attr == "read_text" else 1
+                enc_node = kw.get("encoding") or (node.args[pos_idx] if len(node.args) > pos_idx else None)
+            elif isinstance(fn, ast.Name) and fn.id == "open":
+                call_label = "open"
+                mode_val = _const_str(kw.get("mode") or (node.args[1] if len(node.args) >= 2 else None))
+                if mode_val and "b" in mode_val:
+                    continue
+                enc_node = kw.get("encoding") or (node.args[3] if len(node.args) >= 4 else None)
+            elif isinstance(fn, ast.Attribute) and fn.attr == "open":
+                if isinstance(fn.value, ast.Name) and fn.value.id == "io":
+                    call_label = "io.open"
+                    mode_val = _const_str(kw.get("mode") or (node.args[1] if len(node.args) >= 2 else None))
+                    if mode_val and "b" in mode_val:
+                        continue
+                    enc_node = kw.get("encoding") or (node.args[3] if len(node.args) >= 4 else None)
+                elif isinstance(fn.value, ast.Name) and fn.value.id in _NON_TEXT_OPEN_RECEIVERS:
+                    continue
+                else:
+                    call_label = "Path.open"
+                    mode_val = _const_str(kw.get("mode") or (node.args[0] if len(node.args) >= 1 else None))
+                    if mode_val and "b" in mode_val:
+                        continue
+                    enc_node = kw.get("encoding") or (node.args[2] if len(node.args) >= 3 else None)
+            else:
+                continue
+            enc_val = _const_str(enc_node)
+            if enc_val is None or enc_val.lower() not in _UTF8_ENCODINGS:
+                errors.append(f"{rel}:{node.lineno}: {call_label}() missing explicit UTF-8 encoding")
+
+
 def main(argv: list[str] | None = None) -> int:
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
@@ -1022,6 +1121,8 @@ def main(argv: list[str] | None = None) -> int:
 
     audit_license_consistency(root, tracked_files, errors)
     audit_contributor_agent_docs(root, tracked_files, manifest, errors)
+    audit_scripts_stdlib_only(root, tracked_files, errors)
+    audit_python_utf8_io(root, tracked_files, errors)
 
     readme_text = (root / "README.md").read_text(encoding="utf-8") if (root / "README.md").is_file() else ""
     if "npx " in readme_text.lower():

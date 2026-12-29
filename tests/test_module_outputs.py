@@ -404,10 +404,10 @@ class TestModulePublication(unittest.TestCase):
             for _ in range(2):
                 checklist.publish_module_outputs(root, module_name="POO", study_plan=plan,
                                                  synthesis_products=products)
-                text = (root / "POO plan.md").read_text()
+                text = (root / "POO plan.md").read_text(encoding="utf-8")
                 self.assertNotIn("[x] T01", text)
                 self.assertNotIn("old note", text)
-                self.assertIn("old note", (base / "student-notes.md").read_text())
+                self.assertIn("old note", (base / "student-notes.md").read_text(encoding="utf-8"))
 
     def test_unowned_late_destination_blocks_entire_publication(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -416,19 +416,19 @@ class TestModulePublication(unittest.TestCase):
             plan = synthesis.build_study_plan(products, course_map=course)
             inventory.scan_inventory(root, write=True)
             target = root / "POO exam patterns.md"
-            target.write_text("student work")
+            target.write_text("student work", encoding="utf-8")
             review_for_publication(root, plan)
             with self.assertRaises(subject_state.LocatorCollisionError):
                 checklist.publish_module_outputs(root, module_name="POO", study_plan=plan,
                                                  synthesis_products=products)
-            self.assertEqual(target.read_text(), "student work")
+            self.assertEqual(target.read_text(encoding="utf-8"), "student work")
             self.assertFalse((root / "POO plan.md").exists())
             self.assertFalse((root / ".exam-prep/history").exists())
             self.assertNotIn(target.name, inventory.scan_inventory(root, write=True)["files"])
             with self.assertRaises(subject_state.LocatorCollisionError):
                 checklist.publish_module_outputs(root, module_name="POO", study_plan=plan,
                                                  synthesis_products=products)
-            self.assertEqual(target.read_text(), "student work")
+            self.assertEqual(target.read_text(encoding="utf-8"), "student work")
 
     def test_publish_three_outputs_recurrence_line_links_and_mobile_parity(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
