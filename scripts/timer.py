@@ -47,7 +47,7 @@ _MIN_IDLE_SECONDS = 60
 _MIN_HARD_GAP_SECONDS = 60
 _DEFAULT_STARTUP_SECONDS = 30.0
 _VALID_CLOSE_OUTCOMES = frozenset({"done", "stop", "cancelled", "timed_out"})
-_EXAM_WORKER_ROLES = frozenset({"exam_reader", "difficult_scan"})
+_EXAM_WORKER_ROLES = frozenset({"exam_reader"})
 _RETIRED_WORKER_ROLES = frozenset({"solution_specialist"})
 
 

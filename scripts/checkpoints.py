@@ -359,7 +359,7 @@ def validate_chunk(
         "course_reader": {"topics"},
         "td_tp_reader": {"exercises", "tps"},
         "exam_reader": {"questions", "records"},
-        "difficult_scan": {"questions", "records"},
+        "difficult_scan": {"questions", "records", "topics", "exercises", "tps"},
     }
     counts = dict.fromkeys(fields, 0)
     for field, groups in fields.items():
@@ -713,6 +713,96 @@ def reconcile_attempt_chunks(
         "idle_advanced": idle_advanced,
         "new_next_epoch": t_stat["next_epoch"] if t_stat else None,
         "hard_epoch": t_stat["hard_epoch"] if t_stat else None,
+    }
+
+
+_EXTRACTION_ID_KEYS: dict[str, tuple[str, ...]] = {
+    "questions": ("id", "question_id", "canonical_id", "local_id"),
+    "records": ("id", "question_id", "canonical_id", "local_id"),
+    "topics": ("topic_id",),
+    "exercises": ("exercise_id", "td_id"),
+    "tps": ("tp_id",),
+}
+
+
+def reconcile_lineage_slices(root: str | Path, lineage_id: str) -> dict[str, Any]:
+    """Merge accepted chunks across all attempts in a lineage without duplicating evidence or dropping pages."""
+    data = load_ledger(root)
+    attempts = [
+        att
+        for att in (data.get("attempts") or {}).values()
+        if isinstance(att, dict) and str(att.get("lineage_id") or "") == str(lineage_id)
+    ]
+    attempts.sort(key=lambda a: (float(a.get("created_at")) if a.get("created_at") is not None else 0.0, str(a.get("attempt_id") or "")))
+
+    root_assigned: list[dict[str, Any]] = copy.deepcopy(attempts[0].get("assigned_spans") or []) if attempts else []
+    span_dispositions: dict[str, dict[str, Any]] = {}
+    deduplicated_units: set[str] = set()
+    extracted: dict[str, list[dict[str, Any]]] = {k: [] for k in _EXTRACTION_ID_KEYS}
+    seen_item_ids: dict[str, set[str]] = {k: set() for k in _EXTRACTION_ID_KEYS}
+    attempt_ids: list[str] = []
+
+    for att in attempts:
+        aid = str(att.get("attempt_id") or "")
+        accepted_map = att.get("accepted_chunks") or {}
+        if not accepted_map:
+            continue
+        attempt_ids.append(aid)
+        cdir = chunk_dir(root, aid)
+        ordered_chunks = sorted(
+            accepted_map.items(),
+            key=lambda kv: (float(kv[1].get("accepted_at")) if kv[1].get("accepted_at") is not None else 0.0, str(kv[0])),
+        )
+        for cid, meta in ordered_chunks:
+            fpath = cdir / str(meta.get("file") or f"{cid}.json")
+            if not fpath.is_file():
+                continue
+            payload = json.loads(fpath.read_text(encoding="utf-8"))
+            if not isinstance(payload, dict):
+                continue
+            for sp in payload.get("spans") or []:
+                if not isinstance(sp, dict):
+                    continue
+                disp = str(sp.get("disposition") or "").strip().casefold()
+                reason = str(sp.get("reason") or "")
+                for ukey in _unit_keys_for_span(sp):
+                    if ukey in span_dispositions:
+                        deduplicated_units.add(ukey)
+                        continue
+                    span_dispositions[ukey] = {
+                        "disposition": disp,
+                        "reason": reason,
+                        "attempt_id": aid,
+                        "chunk_id": str(cid),
+                        "source": sp.get("source") or sp.get("source_id") or sp.get("locator"),
+                        "pages": copy.deepcopy(sp.get("pages")),
+                    }
+            for field, id_keys in _EXTRACTION_ID_KEYS.items():
+                for item in payload.get(field) or []:
+                    if not isinstance(item, dict):
+                        continue
+                    item_id: str | None = None
+                    for key in id_keys:
+                        raw = item.get(key)
+                        if isinstance(raw, str) and raw.strip():
+                            item_id = raw.strip()
+                            break
+                    if item_id is not None:
+                        if item_id in seen_item_ids[field]:
+                            continue
+                        seen_item_ids[field].add(item_id)
+                    extracted[field].append(copy.deepcopy(item))
+
+    missing_spans = _compute_uncovered_spans(root_assigned, span_dispositions)
+    return {
+        "lineage_id": lineage_id,
+        "attempt_ids": attempt_ids,
+        "covered_units": sorted(span_dispositions.keys()),
+        "deduplicated_units": sorted(deduplicated_units),
+        "span_dispositions": span_dispositions,
+        "missing_spans": missing_spans,
+        "complete": len(missing_spans) == 0,
+        **extracted,
     }
 
 

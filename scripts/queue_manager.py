@@ -32,7 +32,26 @@ WORKER_ROLES: tuple[str, ...] = (
 )
 MATERIAL_WORKER_ROLES: frozenset[str] = frozenset({"course_reader", "td_tp_reader"})
 EXAM_WORKER_ROLES: frozenset[str] = frozenset({"exam_reader", "difficult_scan"})
+EXAM_ONLY_WORKER_ROLES: frozenset[str] = frozenset({"exam_reader"})
 RETIRED_WORKER_ROLES: frozenset[str] = frozenset({"solution_specialist"})
+_EXAM_SOURCE_ROLES: frozenset[str] = frozenset({"exam", "correction"})
+_VISUAL_CLASSIFICATIONS: frozenset[str] = frozenset({
+    "scanned",
+    "scan",
+    "ordinary_scan",
+    "handwritten",
+    "dense_handwritten",
+    "scanned_handwritten",
+    "scanned_or_handwritten",
+    "diagram_heavy",
+    "diagram",
+    "diagrams",
+    "mixed",
+    "image",
+    "image_heavy",
+    "photo",
+})
+_LEGACY_NON_ESCALATED_CLASSES: frozenset[str] = frozenset({"ordinary_scan", "photo"})
 
 TEXT_UNIT_RATE = 1.0
 SCAN_UNIT_RATE = 2.0
@@ -93,13 +112,45 @@ def _normalize_worker_role_name(raw: Any) -> str:
     return str(raw or "").strip().casefold().replace("-", "_").replace(" ", "_")
 
 
+def _item_needs_visual_routing(item: dict[str, Any]) -> bool:
+    """Return True when a source item or slice requires visual routing via difficult_scan."""
+    if item.get("needs_visual_escalation") is True:
+        return True
+    if item.get("needs_visual_escalation") is False:
+        return False
+    if (
+        item.get("needs_vision") is True
+        or item.get("scanned") is True
+        or item.get("handwritten") is True
+        or item.get("diagram_heavy") is True
+        or _normalize_worker_role_name(item.get("visual_reader")) == "difficult_scan"
+    ):
+        return True
+    for field in ("classification", "doc_class"):
+        raw = item.get(field)
+        if isinstance(raw, str):
+            norm = raw.strip().casefold().replace("-", "_").replace(" ", "_").replace("/", "_")
+            if norm in _VISUAL_CLASSIFICATIONS:
+                return True
+    source_role = str(item.get("role") or "").strip().casefold()
+    for field in ("content_class", "material_type"):
+        raw = item.get(field)
+        if isinstance(raw, str):
+            norm = raw.strip().casefold().replace("-", "_").replace(" ", "_").replace("/", "_")
+            if norm in _VISUAL_CLASSIFICATIONS and (
+                norm not in _LEGACY_NON_ESCALATED_CLASSES or source_role not in _EXAM_SOURCE_ROLES
+            ):
+                return True
+    return str(item.get("file_type") or "").casefold() == "image"
+
+
 def _validate_worker_role(role: str, *, has_exams: bool | None = None, label: str = "batch") -> str:
     norm = _normalize_worker_role_name(role)
     if norm in RETIRED_WORKER_ROLES:
         raise QueueStateError(f"Retired worker role {norm!r} cannot be dispatched ({label})")
     if norm not in WORKER_ROLES:
         raise ValueError(f"Unsupported worker role {role!r} ({label})")
-    if has_exams is False and norm in EXAM_WORKER_ROLES:
+    if has_exams is False and norm in EXAM_ONLY_WORKER_ROLES:
         raise QueueStateError(
             f"Exam worker role {norm!r} cannot be scheduled or dispatched when past papers are absent ({label})"
         )
@@ -111,13 +162,13 @@ def resolve_worker_role(item: dict[str, Any]) -> str:
     explicit = item.get("worker_role")
     if explicit is not None and str(explicit).strip():
         return _validate_worker_role(str(explicit), label=str(item.get("id") or item.get("locator") or "item"))
+    if _item_needs_visual_routing(item):
+        return "difficult_scan"
     source_role = str(item.get("role") or "").strip().casefold()
     if source_role == "course":
         return "course_reader"
     if source_role in {"td", "tp"}:
         return "td_tp_reader"
-    if item.get("needs_visual_escalation") is True:
-        return "difficult_scan"
     return "exam_reader"
 
 
@@ -811,6 +862,209 @@ def _split_cluster_by_worker_role(members: list[dict[str, Any]]) -> list[list[di
     return ordered_groups
 
 
+def _item_content_hash(item: dict[str, Any]) -> str | None:
+    for field in ("sha256", "content_hash"):
+        raw = item.get(field)
+        if isinstance(raw, str):
+            norm = raw.strip().casefold()
+            if norm:
+                return norm
+    return None
+
+
+def _item_owner_key(item: dict[str, Any]) -> str:
+    return str(item.get("parent_item_id") or item.get("locator") or item.get("id") or "")
+
+
+def _deduplicate_items_by_hash(items: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Skip duplicate content hashes across files or repeated identical slices while keeping distinct slices of one file."""
+    kept: list[dict[str, Any]] = []
+    skipped: list[dict[str, Any]] = []
+    hash_owner: dict[str, str] = {}
+    seen_slices: set[tuple[str, str, tuple[int, ...] | None]] = set()
+    for it in items:
+        dup_of = it.get("duplicate_of")
+        digest = _item_content_hash(it)
+        owner = _item_owner_key(it)
+        if dup_of:
+            skipped.append({
+                "id": it.get("id"),
+                "locator": it.get("locator"),
+                "source_id": it.get("source_id"),
+                "role": it.get("role"),
+                "sha256": digest,
+                "duplicate_of": str(dup_of),
+            })
+            continue
+        if digest is not None:
+            canonical = hash_owner.get(digest)
+            if canonical is not None and canonical != owner:
+                skipped.append({
+                    "id": it.get("id"),
+                    "locator": it.get("locator"),
+                    "source_id": it.get("source_id"),
+                    "role": it.get("role"),
+                    "sha256": digest,
+                    "duplicate_of": canonical,
+                })
+                continue
+            hash_owner.setdefault(digest, owner)
+            raw_range = it.get("page_range")
+            range_key = tuple(int(p) for p in raw_range) if isinstance(raw_range, list) else None
+            if range_key is not None:
+                slice_sig = (digest, owner, range_key)
+                if slice_sig in seen_slices:
+                    skipped.append({
+                        "id": it.get("id"),
+                        "locator": it.get("locator"),
+                        "source_id": it.get("source_id"),
+                        "role": it.get("role"),
+                        "sha256": digest,
+                        "duplicate_of": str(it.get("id") or canonical),
+                    })
+                    continue
+                seen_slices.add(slice_sig)
+        kept.append(it)
+    return (kept, skipped)
+
+
+def _slice_page_breakdown(pages: list[dict[str, Any]], start_page: int, end_page: int) -> dict[str, int]:
+    """Count text, scan, and dense pages in [start_page, end_page] matching doc_prep unit weights."""
+    text_p = 0
+    scan_p = 0
+    dense_p = 0
+    for page in pages:
+        if not isinstance(page, dict):
+            continue
+        pnum = page.get("page")
+        if not isinstance(pnum, int) or isinstance(pnum, bool) or pnum < start_page or pnum > end_page:
+            continue
+        cls = str(page.get("classification") or "searchable")
+        if cls == "scanned":
+            scan_p += 1
+        elif cls in {"diagram_heavy", "mixed"}:
+            dense_p += 1
+        else:
+            text_p += 1
+    return {"text_pages": text_p, "ordinary_scan_pages": scan_p, "dense_pages": dense_p}
+
+
+def build_queue_plan_from_prep(
+    prep_manifest: dict[str, Any],
+    *,
+    groupings: list[Any] | None = None,
+    exceptions: dict[str, Any] | None = None,
+    has_exams: bool | None = None,
+) -> dict[str, Any]:
+    """Convert a doc_prep manifest into deduplicated, role-routed batches and skipped records."""
+    if not isinstance(prep_manifest, dict) or not isinstance(prep_manifest.get("files"), dict):
+        raise ValueError("prep_manifest must be a dict containing a 'files' mapping")
+    files = prep_manifest["files"]
+    items: list[dict[str, Any]] = []
+    skipped_duplicates: list[dict[str, Any]] = []
+    skipped_non_dispatchable: list[dict[str, Any]] = []
+    seen_hashes: dict[str, str] = {}
+
+    for locator in sorted(files.keys()):
+        entry = files[locator]
+        if not isinstance(entry, dict):
+            continue
+        eff_locator = str(entry.get("locator") or locator)
+        source_role = str(entry.get("role") or "").strip().casefold()
+        if has_exams is False and source_role in _EXAM_SOURCE_ROLES:
+            continue
+
+        raw_digest = entry.get("sha256")
+        digest = raw_digest.strip().casefold() if isinstance(raw_digest, str) and raw_digest.strip() else None
+        dup_of = entry.get("duplicate_of")
+        if dup_of:
+            skipped_duplicates.append({
+                "locator": eff_locator,
+                "source_id": entry.get("source_id"),
+                "role": entry.get("role"),
+                "sha256": digest,
+                "duplicate_of": str(dup_of),
+            })
+            continue
+        if digest is not None and digest in seen_hashes:
+            skipped_duplicates.append({
+                "locator": eff_locator,
+                "source_id": entry.get("source_id"),
+                "role": entry.get("role"),
+                "sha256": digest,
+                "duplicate_of": seen_hashes[digest],
+            })
+            continue
+
+        raw_slices = entry.get("slices")
+        if not isinstance(raw_slices, list) or not raw_slices:
+            skipped_non_dispatchable.append({
+                "locator": eff_locator,
+                "source_id": entry.get("source_id"),
+                "role": entry.get("role"),
+                "sha256": digest,
+                "status": entry.get("status"),
+                "disclosures": list(entry.get("disclosures") or []),
+            })
+            continue
+
+        if digest is not None:
+            seen_hashes[digest] = eff_locator
+
+        parent_id = str(entry.get("source_id") or eff_locator)
+        pages = entry.get("pages") if isinstance(entry.get("pages"), list) else []
+        for sl in raw_slices:
+            if not isinstance(sl, dict):
+                continue
+            start_p = int(sl["start_page"])
+            end_p = int(sl["end_page"])
+            slice_id = str(sl.get("slice_id") or f"p{start_p}-{end_p}")
+            slice_item: dict[str, Any] = {
+                "id": f"{parent_id}#{slice_id}",
+                "parent_item_id": parent_id,
+                "locator": eff_locator,
+                "role": entry.get("role"),
+                "sha256": digest,
+                "slice_id": slice_id,
+                "slice_index": sl.get("slice_index"),
+                "slice_total": sl.get("slice_total"),
+                "page_range": [start_p, end_p],
+                "pages": end_p - start_p + 1,
+                "classification": sl.get("classification") or entry.get("classification"),
+                "needs_vision": bool(sl.get("needs_vision")),
+                "reading_mode": sl.get("reading_mode") or entry.get("reading_mode"),
+                "page_text_files": list(sl.get("page_text_files") or []),
+                "rendered_pages": copy.deepcopy(sl.get("rendered_pages") or []),
+                "missing_renders": list(sl.get("missing_renders") or []),
+                "prep_status": entry.get("status"),
+                "cache_hit": bool(entry.get("cache_hit")),
+                "disclosures": list(entry.get("disclosures") or []),
+            }
+            if entry.get("source_id") is not None:
+                slice_item["source_id"] = entry["source_id"]
+            if entry.get("year") is not None:
+                slice_item["year"] = entry["year"]
+            if entry.get("relevant") is not None:
+                slice_item["relevant"] = entry["relevant"]
+            if entry.get("assessment_id") is not None:
+                slice_item["assessment_id"] = entry["assessment_id"]
+            breakdown = _slice_page_breakdown(pages, start_p, end_p)
+            if sum(breakdown.values()) > 0:
+                slice_item.update(breakdown)
+            elif sl.get("estimated_units") is not None:
+                slice_item["units"] = float(sl["estimated_units"])
+            slice_item["worker_role"] = resolve_worker_role(slice_item)
+            items.append(slice_item)
+
+    batches = plan_batches(items, groupings=groupings, exceptions=exceptions, has_exams=has_exams)
+    return {
+        "batches": batches,
+        "items": items,
+        "skipped_duplicates": skipped_duplicates,
+        "skipped_non_dispatchable": skipped_non_dispatchable,
+    }
+
+
 def plan_batches(
     items: list[dict[str, Any]],
     groupings: list[Any] | None = None,
@@ -822,11 +1076,14 @@ def plan_batches(
     filtered_items: list[dict[str, Any]] = []
     for it in items:
         role = resolve_worker_role(it)
-        if has_exams is False and role in EXAM_WORKER_ROLES:
+        source_role = str(it.get("role") or "").strip().casefold()
+        if has_exams is False and (role in EXAM_ONLY_WORKER_ROLES or source_role in _EXAM_SOURCE_ROLES):
             continue
         rec = copy.deepcopy(it)
         rec["worker_role"] = role
         filtered_items.append(rec)
+
+    filtered_items, _ = _deduplicate_items_by_hash(filtered_items)
 
     seen_context_ids: set[str] = set()
     raw_batches: list[dict[str, Any]] = []
@@ -974,6 +1231,7 @@ class DispatchQueue:
         resource_limit: int | None = None,
         delivery_mode: str = "event_driven",
         role_assignments: dict[str, dict[str, Any]] | None = None,
+        skipped_duplicates: list[dict[str, Any]] | None = None,
         has_exams: bool | None = None,
         owner_role: str = "parent",
         starvation_threshold: int = 3,
@@ -1006,6 +1264,9 @@ class DispatchQueue:
         self.idempotency_keys: set[str] = set()
         self.processed_event_keys: set[str] = set()
         self.reconciliation_queue: list[dict[str, Any]] = []
+        self.skipped_duplicates: list[dict[str, Any]] = copy.deepcopy(skipped_duplicates or [])
+        self.accepted_slices: dict[str, dict[str, dict[str, Any]]] = {}
+        self.slice_retries: int = 0
         self.idle_reasons: list[dict[str, Any]] = []
         self.blockers: dict[str, Any] = {
             "pending_approvals": [],
@@ -1074,6 +1335,10 @@ class DispatchQueue:
         self.idempotency_keys = set(data.get("idempotency_keys") or [])
         self.processed_event_keys = set(data.get("processed_event_keys") or [])
         self.reconciliation_queue = list(data.get("reconciliation_queue") or [])
+        self.skipped_duplicates = list(data.get("skipped_duplicates") or [])
+        loaded_accepted = data.get("accepted_slices")
+        self.accepted_slices = copy.deepcopy(loaded_accepted) if isinstance(loaded_accepted, dict) else {}
+        self.slice_retries = int(data.get("slice_retries", 0))
         self.idle_reasons = list(data.get("idle_reasons") or [])
         loaded_blockers = data.get("blockers")
         if isinstance(loaded_blockers, dict):
@@ -1121,6 +1386,9 @@ class DispatchQueue:
             "idempotency_keys": sorted(self.idempotency_keys),
             "processed_event_keys": sorted(self.processed_event_keys),
             "reconciliation_queue": copy.deepcopy(self.reconciliation_queue),
+            "skipped_duplicates": copy.deepcopy(self.skipped_duplicates),
+            "accepted_slices": copy.deepcopy(self.accepted_slices),
+            "slice_retries": self.slice_retries,
             "idle_reasons": copy.deepcopy(self.idle_reasons),
             "blockers": copy.deepcopy(self.blockers),
             "group_only_disclosed": self.group_only_disclosed,
@@ -1546,6 +1814,213 @@ class DispatchQueue:
         self.save()
         return dispatched
 
+    def _slice_item_id(self, item: dict[str, Any]) -> str:
+        raw_id = item.get("id")
+        if raw_id is not None and str(raw_id).strip():
+            return str(raw_id)
+        raw_slice = item.get("slice_id")
+        if raw_slice is not None and str(raw_slice).strip():
+            return str(raw_slice)
+        return _item_file_key(item)
+
+    def _match_batch_slice_ids(self, batch_items: list[dict[str, Any]], raw_ids: Any) -> set[str]:
+        if not raw_ids:
+            return set()
+        id_list = list(raw_ids.keys()) if isinstance(raw_ids, dict) else list(raw_ids)
+        by_exact = {self._slice_item_id(it): self._slice_item_id(it) for it in batch_items if isinstance(it, dict)}
+        slice_counts: dict[str, list[str]] = {}
+        for it in batch_items:
+            if isinstance(it, dict) and it.get("slice_id") is not None:
+                slice_counts.setdefault(str(it["slice_id"]), []).append(self._slice_item_id(it))
+        matched: set[str] = set()
+        for raw in id_list:
+            token = str(raw)
+            if token in by_exact:
+                matched.add(by_exact[token])
+            elif token in slice_counts and len(slice_counts[token]) == 1:
+                matched.add(slice_counts[token][0])
+        return matched
+
+    def _persist_accepted_slice(
+        self,
+        lineage_id: str,
+        item: dict[str, Any],
+        *,
+        batch_id: str,
+        attempt_id: str,
+        coverage: Any,
+        now: float | None,
+    ) -> str:
+        sid = self._slice_item_id(item)
+        bucket = self.accepted_slices.setdefault(lineage_id, {})
+        if sid not in bucket:
+            bucket[sid] = {
+                "slice_id": sid,
+                "batch_id": batch_id,
+                "attempt_id": attempt_id,
+                "locator": item.get("locator"),
+                "sha256": _item_content_hash(item),
+                "page_range": copy.deepcopy(item.get("page_range")),
+                "pages": item.get("pages"),
+                "coverage": copy.deepcopy(coverage),
+                "accepted_at": now,
+            }
+        return sid
+
+    def _next_retry_batch_id(self, lineage_id: str) -> str:
+        seq = 1
+        while f"{lineage_id}-r{seq}" in self.batches:
+            seq += 1
+        return f"{lineage_id}-r{seq}"
+
+    def _evaluate_partial_validation(
+        self,
+        batch: dict[str, Any],
+        val_res: dict[str, Any],
+    ) -> dict[str, Any]:
+        batch_items = [it for it in (batch.get("items") or []) if isinstance(it, dict)]
+        lineage_id = str(batch.get("lineage_id") or batch["batch_id"])
+        already = self.accepted_slices.get(lineage_id) or {}
+        accepted_ids = self._match_batch_slice_ids(batch_items, val_res.get("accepted_slices"))
+        raw_rejected = val_res.get("rejected_slices")
+        rejected_ids = self._match_batch_slice_ids(batch_items, raw_rejected)
+        rejected_reasons = (
+            {str(k): str(v) for k, v in raw_rejected.items()}
+            if isinstance(raw_rejected, dict)
+            else {}
+        )
+        missing_ids = self._match_batch_slice_ids(batch_items, val_res.get("missing_slices"))
+        accepted_cov = val_res.get("accepted_coverage") if isinstance(val_res.get("accepted_coverage"), dict) else {}
+
+        accepted_items = [it for it in batch_items if self._slice_item_id(it) in accepted_ids]
+        retry_items: list[dict[str, Any]] = []
+        derived_missing: list[str] = []
+        for it in batch_items:
+            sid = self._slice_item_id(it)
+            if sid in accepted_ids or sid in already:
+                continue
+            retry_items.append(copy.deepcopy(it))
+            if sid not in rejected_ids:
+                derived_missing.append(sid)
+        all_missing_ids = sorted(missing_ids | set(derived_missing))
+        return {
+            "ok": bool(val_res.get("ok", True)),
+            "lineage_id": lineage_id,
+            "accepted_items": accepted_items,
+            "retry_items": retry_items,
+            "rejected_ids": sorted(rejected_ids),
+            "rejected_reasons": rejected_reasons,
+            "missing_ids": all_missing_ids,
+            "accepted_coverage": accepted_cov,
+        }
+
+    def _schedule_slice_retry(
+        self,
+        batch: dict[str, Any],
+        attempt_id: str,
+        *,
+        partial_info: dict[str, Any],
+        now: float | None,
+    ) -> tuple[str, list[str], list[str]]:
+        batch_id = str(batch["batch_id"])
+        lineage_id = partial_info["lineage_id"]
+        accepted_ids: list[str] = []
+        for it in partial_info["accepted_items"]:
+            sid = self._slice_item_id(it)
+            cov = partial_info["accepted_coverage"].get(sid)
+            if cov is None and it.get("slice_id") is not None:
+                cov = partial_info["accepted_coverage"].get(str(it["slice_id"]))
+            self._persist_accepted_slice(
+                lineage_id,
+                it,
+                batch_id=batch_id,
+                attempt_id=attempt_id,
+                coverage=cov,
+                now=now,
+            )
+            accepted_ids.append(sid)
+
+        retry_items = partial_info["retry_items"]
+        retry_ids = [self._slice_item_id(it) for it in retry_items]
+        retry_bid = self._next_retry_batch_id(lineage_id)
+        retry_units = round(sum(float(it.get("units", 0.0)) for it in retry_items), 6)
+        retry_files: list[str] = []
+        for it in retry_items:
+            fk = _item_file_key(it)
+            if fk not in retry_files:
+                retry_files.append(fk)
+        retry_batch = {
+            "batch_id": retry_bid,
+            "lineage_id": lineage_id,
+            "replaces_batch_id": batch_id,
+            "role": batch["role"],
+            "status": "pending",
+            "is_retry": True,
+            "items": retry_items,
+            "files": retry_files,
+            "file_count": len(retry_files),
+            "units": retry_units,
+            "original_units": retry_units,
+            "shared_context_refs": list(batch.get("shared_context_refs") or []),
+            "indivisible_exception": None,
+            "is_uncertain_scan": bool(batch.get("is_uncertain_scan")),
+            "is_relevant": bool(batch.get("is_relevant", True)),
+            "year": batch.get("year"),
+            "enqueue_seq": len(self.batch_order),
+            "skipped_count": 0,
+            "attempt_count": 0,
+        }
+        batch["status"] = "exhausted"
+        batch["partial_accepted"] = True
+        batch["accepted_slice_ids"] = accepted_ids
+        batch["rejected_slice_ids"] = partial_info["rejected_ids"]
+        batch["rejected_reasons"] = partial_info["rejected_reasons"]
+        batch["missing_slice_ids"] = partial_info["missing_ids"]
+        sup = list(batch.get("superseded_by") or [])
+        if retry_bid not in sup:
+            sup.append(retry_bid)
+        batch["superseded_by"] = sup
+        batch["active_attempt_id"] = None
+        self.batches[retry_bid] = retry_batch
+        self.batch_order.append(retry_bid)
+        self.slice_retries += 1
+        return (retry_bid, accepted_ids, retry_ids)
+
+    def reconcile_lineage_slices(self, lineage_id: str) -> dict[str, Any]:
+        """Reconcile accepted slices across a lineage without duplicating evidence or dropping pages."""
+        root_batch = self.batches.get(lineage_id)
+        if root_batch is None:
+            for bid in self.batch_order:
+                if str(self.batches[bid].get("lineage_id") or "") == lineage_id:
+                    root_batch = self.batches[bid]
+                    break
+        expected_ids: list[str] = []
+        if root_batch is not None:
+            for it in root_batch.get("items") or []:
+                if isinstance(it, dict):
+                    expected_ids.append(self._slice_item_id(it))
+        bucket = self.accepted_slices.get(lineage_id) or {}
+        ordered_ids = [sid for sid in expected_ids if sid in bucket] + sorted(
+            sid for sid in bucket if sid not in expected_ids
+        )
+        slices = [copy.deepcopy(bucket[sid]) for sid in ordered_ids]
+        missing_ids = [sid for sid in expected_ids if sid not in bucket]
+        page_sets: dict[str, set[int]] = {}
+        for rec in slices:
+            loc = rec.get("locator")
+            pr = rec.get("page_range")
+            if isinstance(loc, str) and loc and isinstance(pr, list) and len(pr) == 2:
+                lo, hi = int(pr[0]), int(pr[1])
+                page_sets.setdefault(loc, set()).update(range(lo, hi + 1))
+        covered_pages = {loc: sorted(pages) for loc, pages in sorted(page_sets.items())}
+        return {
+            "ok": len(missing_ids) == 0,
+            "lineage_id": lineage_id,
+            "slices": slices,
+            "missing_slice_ids": missing_ids,
+            "covered_pages": covered_pages,
+        }
+
     def on_terminal_event(
         self,
         event_or_attempt_id: Any,
@@ -1556,7 +2031,7 @@ class DispatchQueue:
         event_id: str | int | None = None,
         now: float | None = None,
         spawn_fn: Callable[[dict[str, Any]], Any] | None = None,
-        validate_fn: Callable[[dict[str, Any]], bool] | None = None,
+        validate_fn: Callable[[dict[str, Any]], Any] | None = None,
         replayed: bool = False,
         requester_role: str = "parent",
     ) -> dict[str, Any]:
@@ -1583,26 +2058,107 @@ class DispatchQueue:
         if ev_outcome not in TERMINAL_OUTCOMES:
             raise ValueError(f"Unsupported terminal outcome: {ev_outcome!r}")
 
-        if validate_fn is not None and not validate_fn(ev):
-            ev_outcome = "failed"
-
         batch_id = attempt["batch_id"]
         batch = self.batches[batch_id]
+        partial_info: dict[str, Any] | None = None
+        if validate_fn is not None:
+            val_res = validate_fn(ev)
+            if isinstance(val_res, dict):
+                partial_info = self._evaluate_partial_validation(batch, val_res)
+                if partial_info["accepted_items"] and partial_info["retry_items"]:
+                    ev_outcome = "partial"
+                elif partial_info["ok"] and not partial_info["retry_items"]:
+                    ev_outcome = "completed"
+                else:
+                    ev_outcome = "failed"
+            elif not val_res:
+                ev_outcome = "failed"
+
         attempt["outcome"] = ev_outcome
-        attempt["status"] = ev_outcome
+        attempt["status"] = "completed" if ev_outcome == "partial" else ev_outcome
         attempt["finished_at"] = now
         if attempt.get("started_at") is not None and now is not None:
             attempt["measured_elapsed"] = round(float(now) - float(attempt["started_at"]), 6)
 
         self.processed_event_keys.add(dedup_key)
 
+        if ev_outcome == "partial" and partial_info is not None:
+            if attempt.get("user_abandoned"):
+                attempt["late_archived"] = True
+                batch["active_attempt_id"] = None
+                retry_bid = None
+                accepted_ids: list[str] = []
+                retry_ids: list[str] = []
+            else:
+                retry_bid, accepted_ids, retry_ids = self._schedule_slice_retry(
+                    batch,
+                    attempt_id,
+                    partial_info=partial_info,
+                    now=now,
+                )
+                self.reconciliation_queue.append({
+                    "attempt_id": attempt_id,
+                    "batch_id": batch_id,
+                    "status": "pending",
+                    "accepted_slice_ids": accepted_ids,
+                    "enqueued_at": now,
+                })
+            if self._active_group_id and not self._active_group_still_open():
+                self._active_group_id = None
+                self._active_group_attempts = []
+            self._refresh_idle_reasons()
+            self.save()
+            dispatched = (
+                self.dispatch_available(spawn_fn=spawn_fn, now=now, requester_role=requester_role)
+                if spawn_fn is not None
+                else []
+            )
+            return {
+                "status": "processed",
+                "attempt_id": attempt_id,
+                "batch_id": batch_id,
+                "outcome": "partial",
+                "partial": True,
+                "accepted_slice_ids": accepted_ids,
+                "rejected_slice_ids": partial_info["rejected_ids"],
+                "missing_slice_ids": partial_info["missing_ids"],
+                "retry_batch_id": retry_bid,
+                "retry_slice_ids": retry_ids,
+                "released": True,
+                "reconciliation_enqueued": bool(accepted_ids),
+                "dispatched": dispatched,
+                "active_count": self.active_count,
+                "idle_reasons": copy.deepcopy(self.idle_reasons),
+            }
+
         if ev_outcome == "completed":
             if attempt.get("user_abandoned"):
                 attempt["late_archived"] = True
             else:
                 batch["status"] = "accepted"
-                batch["coverage"] = ev["coverage"] if ev["coverage"] is not None else ev["result"]
+                cov_payload = ev["coverage"] if ev["coverage"] is not None else ev["result"]
+                batch["coverage"] = cov_payload
                 batch["measured_elapsed"] = attempt.get("measured_elapsed")
+                lineage_id = str(batch.get("lineage_id") or batch_id)
+                if batch.get("lineage_id") is not None or lineage_id in self.accepted_slices:
+                    accepted_cov = partial_info["accepted_coverage"] if partial_info else {}
+                    for it in batch.get("items") or []:
+                        if not isinstance(it, dict):
+                            continue
+                        sid = self._slice_item_id(it)
+                        item_cov = accepted_cov.get(sid)
+                        if item_cov is None and it.get("slice_id") is not None:
+                            item_cov = accepted_cov.get(str(it["slice_id"]))
+                        if item_cov is None:
+                            item_cov = cov_payload
+                        self._persist_accepted_slice(
+                            lineage_id,
+                            it,
+                            batch_id=batch_id,
+                            attempt_id=attempt_id,
+                            coverage=item_cov,
+                            now=now,
+                        )
                 self.reconciliation_queue.append({
                     "attempt_id": attempt_id,
                     "batch_id": batch_id,
@@ -1811,6 +2367,23 @@ class DispatchQueue:
             for bid in self.batch_order
         )
 
+    def _is_exam_dispatch(self, att: dict[str, Any]) -> bool:
+        role = str(att.get("role") or "")
+        if role in EXAM_ONLY_WORKER_ROLES:
+            return True
+        if role != "difficult_scan":
+            return False
+        if self.has_exams is False:
+            return False
+        batch = self.batches.get(str(att.get("batch_id") or "")) or {}
+        items = batch.get("items") or []
+        if items:
+            source_roles = {str(it.get("role") or "").strip().casefold() for it in items if isinstance(it, dict)}
+            non_empty = {r for r in source_roles if r}
+            if non_empty and non_empty.isdisjoint(_EXAM_SOURCE_ROLES):
+                return False
+        return True
+
     def report(self) -> dict[str, Any]:
         counts: dict[str, int] = {}
         for b in self.batches.values():
@@ -1825,7 +2398,7 @@ class DispatchQueue:
         ]
         roles_dispatched = sorted({str(att.get("role")) for att in launched_attempts if att.get("role")})
         exam_worker_dispatches = sum(
-            1 for att in launched_attempts if str(att.get("role")) in EXAM_WORKER_ROLES
+            1 for att in launched_attempts if self._is_exam_dispatch(att)
         )
         return {
             "run_id": self.run_id,
@@ -1840,6 +2413,9 @@ class DispatchQueue:
             "active_count": self.active_count,
             "roles_dispatched": roles_dispatched,
             "exam_worker_dispatches": exam_worker_dispatches,
+            "skipped_duplicates": copy.deepcopy(self.skipped_duplicates),
+            "duplicate_count": len(self.skipped_duplicates),
+            "slice_retries": self.slice_retries,
             "pending_reconciliation": len([r for r in self.reconciliation_queue if r.get("status") == "pending"]),
             "idle_reasons": copy.deepcopy(self.idle_reasons),
             "stop_reason": stop_reason,
@@ -2008,7 +2584,8 @@ def main(argv: list[str] | None = None) -> int:
 
     p_plan = sub.add_parser("plan", help="Plan bounded batches and persist .exam-prep/queue.json.")
     p_plan.add_argument("--root", default=None, help="Explicit subject root directory.")
-    p_plan.add_argument("--input", required=True, help="JSON file containing a list of source items.")
+    p_plan.add_argument("--input", default=None, help="JSON file containing a list of source items.")
+    p_plan.add_argument("--prep-manifest", default=None, help="Optional doc_prep manifest JSON file to build deduplicated slice batches.")
     p_plan.add_argument("--groupings", default=None, help="Optional JSON file with explicit groupings.")
     p_plan.add_argument("--exceptions", default=None, help="Optional JSON file with indivisible exceptions.")
     p_plan.add_argument("--student-limit", type=int, default=MAX_GLOBAL_SLOTS)
@@ -2016,7 +2593,7 @@ def main(argv: list[str] | None = None) -> int:
     p_plan.add_argument("--resource-limit", type=int, default=None)
     p_plan.add_argument("--delivery-mode", choices=["event_driven", "group_only"], default="event_driven")
     p_plan.add_argument("--role-assignments", default=None, help="Optional JSON file mapping worker role to assignment.")
-    p_plan.add_argument("--no-exams", action="store_true", help="Skip exam_reader and difficult_scan batches.")
+    p_plan.add_argument("--no-exams", action="store_true", help="Skip exam/correction sources and exam_reader batches (non-exam difficult_scan remains enabled).")
     p_plan.add_argument("--json", action="store_true", dest="as_json")
 
     p_status = sub.add_parser("status", help="Show persisted queue status.")
@@ -2051,14 +2628,40 @@ def main(argv: list[str] | None = None) -> int:
 
         root = subject_state.resolve_subject_root(args.root)
         if args.op == "plan":
-            items = _load_json_file(args.input)
-            if not isinstance(items, list):
-                raise ValueError("plan --input must be a JSON list of items")
+            if bool(args.input) == bool(args.prep_manifest):
+                raise ValueError("plan requires exactly one of --input or --prep-manifest")
             groupings = _load_json_file(args.groupings) if args.groupings else None
             exceptions = _load_json_file(args.exceptions) if args.exceptions else None
             role_assignments = _load_json_file(args.role_assignments) if args.role_assignments else None
             has_exams = False if args.no_exams else None
-            batches = plan_batches(items, groupings=groupings, exceptions=exceptions, has_exams=has_exams)
+            skipped_duplicates: list[dict[str, Any]] = []
+            skipped_non_dispatchable: list[dict[str, Any]] = []
+            if args.prep_manifest:
+                prep_manifest = _load_json_file(args.prep_manifest)
+                plan_res = build_queue_plan_from_prep(
+                    prep_manifest,
+                    groupings=groupings,
+                    exceptions=exceptions,
+                    has_exams=has_exams,
+                )
+                batches = plan_res["batches"]
+                skipped_duplicates = plan_res["skipped_duplicates"]
+                skipped_non_dispatchable = plan_res["skipped_non_dispatchable"]
+            else:
+                items = _load_json_file(args.input)
+                if not isinstance(items, list):
+                    raise ValueError("plan --input must be a JSON list of items")
+                filtered_for_dedup = [
+                    it for it in items
+                    if isinstance(it, dict) and not (
+                        has_exams is False and (
+                            resolve_worker_role(it) in EXAM_ONLY_WORKER_ROLES
+                            or str(it.get("role") or "").strip().casefold() in _EXAM_SOURCE_ROLES
+                        )
+                    )
+                ]
+                _, skipped_duplicates = _deduplicate_items_by_hash(filtered_for_dedup)
+                batches = plan_batches(items, groupings=groupings, exceptions=exceptions, has_exams=has_exams)
             queue = DispatchQueue(
                 root,
                 batches=batches,
@@ -2067,6 +2670,7 @@ def main(argv: list[str] | None = None) -> int:
                 resource_limit=args.resource_limit,
                 delivery_mode=args.delivery_mode,
                 role_assignments=role_assignments,
+                skipped_duplicates=skipped_duplicates,
                 has_exams=has_exams,
             )
             payload = {
@@ -2076,6 +2680,9 @@ def main(argv: list[str] | None = None) -> int:
                 "total_units": round(sum(float(b["units"]) for b in batches), 6),
                 "effective_cap": queue.effective_cap,
                 "execution_mode": queue.report()["execution_mode"],
+                "duplicate_count": len(skipped_duplicates),
+                "skipped_duplicates": skipped_duplicates,
+                "skipped_non_dispatchable": skipped_non_dispatchable,
                 "batches": batches,
             }
             _emit(payload, as_json=args.as_json)

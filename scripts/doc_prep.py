@@ -1021,7 +1021,7 @@ def _attach_page_renders(
             updated_pages.append(page)
             continue
 
-        page["visual_reader"] = "difficult_scan" if cls == "scanned" else None
+        page["visual_reader"] = "difficult_scan"
         if not render_pages:
             _set_render_state(page, status="skipped")
             updated_pages.append(page)
