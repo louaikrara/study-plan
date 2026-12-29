@@ -36,22 +36,20 @@ PDI = "\u2069"
 _BIDI_CONTROL_RE = re.compile(r"[\u200e\u200f\u2066-\u2069]")
 _LATIN_RE = re.compile(r"[A-Za-z]")
 _ARABIC_RE = re.compile(r"[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF]")
-_NON_PROSE_LANG_TOKENS = re.compile(
-    r"(?:technical\s+terms?|vocabulary|vocab|terms?|code|filenames?|file\s+names?|"
-    r"identifiers?|ids?|source\s+names?|sources?|links?|paths?|termes?\s+techniques?|"
-    r"vocabulaire|identifiants?|noms?\s+de\s+fichiers?|مصطلحات(?:\s+تقنية|\s+فرنسية|\s+إنجليزية)?)",
-    re.I,
-)
-_LANG_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("arabic", re.compile(r"\b(?:arabic|ar)\b|العربية|بالعربية|عربي(?:ة)?", re.I)),
-    ("french", re.compile(r"\b(?:french|français|francais|fr)\b|الفرنسية|بالفرنسية|فرنسي(?:ة)?", re.I)),
-    ("english", re.compile(r"\b(?:english|en)\b|الإنجليزية|بالإنجليزية|إنجليزي(?:ة)?", re.I)),
-)
 
 
 def strip_bidi_controls(text: str) -> str:
     """Remove Unicode directional marks and isolate controls (LRM, RLM, LRI, RLI, FSI, PDI)."""
     return _BIDI_CONTROL_RE.sub("", text)
+
+
+def find_bidi_control(text: str) -> tuple[int, str] | None:
+    """Return (1-based line number, character) for the first Unicode bidi control, or None."""
+    for lineno, line in enumerate(text.splitlines(), start=1):
+        match = _BIDI_CONTROL_RE.search(line)
+        if match:
+            return (lineno, match.group(0))
+    return None
 
 
 def has_latin_text(text: str) -> bool:
@@ -62,50 +60,6 @@ def has_latin_text(text: str) -> bool:
 def has_arabic_text(text: str) -> bool:
     """Return True if text contains Arabic script characters."""
     return bool(_ARABIC_RE.search(text))
-
-
-def bidi_isolate_ltr(text: str) -> str:
-    """Wrap text in a balanced Unicode LTR isolate (LRI ... PDI) when non-empty."""
-    if not text:
-        return text
-    if text.startswith(LRI) and text.endswith(PDI) and text.count(LRI) == 1 and text.count(PDI) == 1:
-        return text
-    return f"{LRI}{text}{PDI}"
-
-
-# Keep paired delimiters with their contents, and separators only between
-# LTR operands so punctuation belonging to Arabic prose stays outside.
-_LTR_WORD = r"[A-Za-z0-9À-ÖØ-öø-ÿ]+"
-_LTR_SEP = r"[ ._+/#–'’:,×÷^=−*-]+"
-_LTR_GROUP = rf"\({_LTR_WORD}(?:{_LTR_SEP}{_LTR_WORD})*(?:, ?(?:\.\.\.|…))?\)"
-_LTR_ATOM = rf"(?:{_LTR_WORD}|{_LTR_GROUP})"
-_LTR_EXPRESSION = re.compile(rf"{_LTR_ATOM}(?:{_LTR_SEP}{_LTR_ATOM})*[+#]*")
-
-
-def bidi_format_mixed(text: str, *, rtl: bool) -> str:
-    """Isolate Latin/numeric tokens cleanly inside RTL prose without altering pure Arabic prose."""
-    if not rtl or not text:
-        return text
-    stripped = strip_bidi_controls(text)
-    if has_arabic_text(stripped):
-        # Leave the surrounding Arabic and punctuation in the paragraph direction.
-        return _LTR_EXPRESSION.sub(lambda match: bidi_isolate_ltr(match.group()), stripped)
-    if has_latin_text(stripped) or re.search(r"\d", stripped):
-        return bidi_isolate_ltr(stripped)
-    return text
-
-
-def bidi_numbered_heading(number: str | int, label: str, *, rtl: bool) -> str:
-    if rtl and has_arabic_text(label):
-        return f"{bidi_isolate_ltr(f'{number}.')} {bidi_format_mixed(label, rtl=True)}"
-    return bidi_format_mixed(f"{number}. {label}", rtl=rtl)
-
-
-def bidi_rtl_line(text: str) -> str:
-    """Ensure a line starts with RLM so UAX #9 resolves its base direction as RTL."""
-    if not text:
-        return text
-    return text if text.startswith(RLM) else f"{RLM}{text}"
 
 
 def _normalize_single_lang(raw: str | None) -> str | None:
@@ -121,100 +75,19 @@ def _normalize_single_lang(raw: str | None) -> str | None:
     return None
 
 
-def _find_lang_in_text(text: str) -> str | None:
-    hits: list[tuple[int, str]] = []
-    for code, pat in _LANG_PATTERNS:
-        m = pat.search(text)
-        if m:
-            hits.append((m.start(), code))
-    if not hits:
-        return None
-    hits.sort(key=lambda pair: pair[0])
-    return hits[0][1]
-
-
-def _extract_role_lang(text: str, role_pattern: str) -> str | None:
-    lang_alt = r"(?P<lang>arabic|french|français|francais|english|ar|fr|en|العربية|بالعربية|الفرنسية|بالفرنسية|الإنجليزية|بالإنجليزية)"
-    for pat in (
-        re.compile(rf"{lang_alt}\s+(?:{role_pattern})\b", re.I),
-        re.compile(rf"\b(?:{role_pattern})\s+(?:in|en|using)?\s*{lang_alt}", re.I),
-    ):
-        m = pat.search(text)
-        if m:
-            token = m.group("lang")
-            for code, lpat in _LANG_PATTERNS:
-                if lpat.fullmatch(token) or lpat.search(token):
-                    return code
-    return None
-
-
 def resolve_language_config(
     output_language: str | None = None,
     language_mix_instructions: str | None = None,
 ) -> dict[str, Any]:
-    """Resolve output language and optional custom mixing instructions into rendering roles."""
-    raw_mode = " ".join(str(output_language or "").split()).strip()
-    mix_instr = " ".join(str(language_mix_instructions or "").split()).strip()
-
-    single = _normalize_single_lang(raw_mode)
-    if single is not None and raw_mode.casefold() not in {"custom", "mix", "mixed"}:
-        return {
-            "mode": single,
-            "base": single,
-            "headings": single,
-            "summaries": single,
-            "rtl": single == "arabic",
-            "mix_instructions": "",
-        }
-
-    if raw_mode.casefold() in {"d", "custom", "mix", "mixed"} or mix_instr:
-        source_text = mix_instr or raw_mode
-        base = _extract_role_lang(
-            source_text,
-            r"prose|body|explanations?|tasks?|checklist|text|instructions?|notes?|narrative|ui|labels?|explications?|texte|ملاحظات|شرح|نص",
-        )
-        headings = _extract_role_lang(
-            source_text,
-            r"headings?|titles?|sections?|titres?|en-têtes?|عناوين",
-        )
-        summaries = _extract_role_lang(
-            source_text,
-            r"summar(?:y|ies)|recurrence|stats?|résumés?|récurrence|ملخصات|تكرار",
-        )
-        if base is None:
-            # Strip trailing "with <lang> technical terms/code/filenames..." phrases before picking fallback prose language.
-            clauses = re.split(r"[,;+]|\bwith\b|\bavec\b|\bمع\b|\band\b|\bet\b", source_text, flags=re.I)
-            for clause in clauses:
-                c = clause.strip()
-                if not c or _NON_PROSE_LANG_TOKENS.search(c):
-                    continue
-                found = _find_lang_in_text(c)
-                if found is not None:
-                    base = found
-                    break
-        if base is None:
-            if has_arabic_text(source_text):
-                base = "arabic"
-            else:
-                base = "english"
-        eff_headings = headings or base
-        eff_summaries = summaries or base
-        return {
-            "mode": "custom",
-            "base": base,
-            "headings": eff_headings,
-            "summaries": eff_summaries,
-            "rtl": base == "arabic",
-            "mix_instructions": mix_instr,
-        }
-
-    # Unknown or empty language defaults safely to English.
+    """Resolve output language into one of the three standalone languages (arabic, english, french)."""
+    del language_mix_instructions  # Retired custom mix instructions are ignored.
+    single = _normalize_single_lang(output_language) or "english"
     return {
-        "mode": "english",
-        "base": "english",
-        "headings": "english",
-        "summaries": "english",
-        "rtl": False,
+        "mode": single,
+        "base": single,
+        "headings": single,
+        "summaries": single,
+        "rtl": single == "arabic",
         "mix_instructions": "",
     }
 
@@ -300,7 +173,7 @@ def format_page_range(pages: Any, *, lang: str = "english") -> tuple[int | None,
         return (None, "")
     eff_lang = _normalize_single_lang(lang) or "english"
     if eff_lang == "arabic":
-        num_span = bidi_isolate_ltr(f"{lo}" if lo == hi else f"{lo}–{hi}")
+        num_span = f"{lo}" if lo == hi else f"{lo}–{hi}"
         return (lo, f"ص. {num_span}")
     return (lo, f"p. {lo}" if lo == hi else f"pp. {lo}–{hi}")
 
@@ -313,13 +186,11 @@ def format_exercise_ref(
 ) -> str:
     """Format exercise and subpart identifiers into concise readable text."""
     eff_lang = _normalize_single_lang(lang) or "english"
-    rtl = eff_lang == "arabic"
     parts: list[str] = []
     for raw in (exercise, subpart):
         if isinstance(raw, str) and raw.strip():
-            cleaned = " ".join(raw.split())
-            parts.append(bidi_format_mixed(cleaned, rtl=rtl) if rtl else cleaned)
-    sep = "، " if rtl else ", "
+            parts.append(" ".join(raw.split()))
+    sep = "، " if eff_lang == "arabic" else ", "
     return sep.join(parts)
 
 
@@ -360,25 +231,19 @@ def format_source_ref_md(
 ) -> str:
     """Format a validated local Markdown reference with PDF page jump, or flag missing evidence."""
     eff_lang = _normalize_single_lang(lang) or "english"
-    rtl = eff_lang == "arabic"
     first_page, desc = _format_ref_descriptor(pages, exercise, subpart, lang=eff_lang)
     safe_loc = _is_safe_rel_locator(locator)
     is_valid = bool(safe_loc and (root is None or _is_valid_local_file(safe_loc, root=root)))
     if not is_valid:
         missing_word, unavail_word = _missing_ref_labels(eff_lang)
-        raw_lbl = format_md_display_label(label.strip()) if isinstance(label, str) and label.strip() else ""
-        lbl_fmt = bidi_format_mixed(raw_lbl, rtl=rtl) if raw_lbl else ""
-        details = [d for d in (lbl_fmt, desc) if d]
-        sep = "، " if rtl else ", "
+        raw_lbl = label.strip() if isinstance(label, str) and label.strip() else ""
+        details = [d for d in (raw_lbl, desc) if d]
+        sep = "، " if eff_lang == "arabic" else ", "
         return f"{missing_word} ({sep.join(details)})" if details else f"{missing_word} ({unavail_word})"
     assert safe_loc is not None
     display_label = label.strip() if isinstance(label, str) and label.strip() else Path(safe_loc).name
     page_target = first_page if safe_loc.lower().endswith(".pdf") else None
     link_md = format_md_link(safe_loc, label=display_label, page=page_target)
-    if rtl and has_latin_text(strip_bidi_controls(display_label)):
-        # Isolate Latin link spans as LTR while leaving pure Arabic link labels in RTL reading order.
-        # Link targets remain completely untouched (zero bidi controls inside URL syntax).
-        link_md = bidi_isolate_ltr(link_md)
     head = f"**{link_md}**" if bold else link_md
     return f"{head} — {desc}" if desc else head
 
@@ -395,21 +260,17 @@ def format_source_ref_plain(
 ) -> str:
     """Format an identifiable plain-text mobile reference (no Markdown links, intact brackets/Unicode)."""
     eff_lang = _normalize_single_lang(lang) or "english"
-    rtl = eff_lang == "arabic"
     _, desc = _format_ref_descriptor(pages, exercise, subpart, lang=eff_lang)
     safe_loc = _is_safe_rel_locator(locator)
     is_valid = bool(safe_loc and (root is None or _is_valid_local_file(safe_loc, root=root)))
     if not is_valid:
         missing_word, unavail_word = _missing_ref_labels(eff_lang)
         raw_lbl = label.strip() if isinstance(label, str) and label.strip() else ""
-        lbl_fmt = bidi_format_mixed(raw_lbl, rtl=rtl) if raw_lbl else ""
-        details = [d for d in (lbl_fmt, desc) if d]
-        sep = "، " if rtl else ", "
+        details = [d for d in (raw_lbl, desc) if d]
+        sep = "، " if eff_lang == "arabic" else ", "
         return f"{missing_word}: {sep.join(details)}" if details else f"{missing_word}: {unavail_word}"
     assert safe_loc is not None
     head = format_mobile_path(safe_loc)
-    if rtl:
-        head = bidi_isolate_ltr(head)
     return f"{head} — {desc}" if desc else head
 
 
@@ -698,6 +559,17 @@ def lint_markdown(
             continue
         idx += 1
 
+    for lineno, line in enumerate(lines, start=1):
+        bidi_match = _BIDI_CONTROL_RE.search(line)
+        if bidi_match:
+            violations.append(
+                _violation(
+                    "bidi_control_disallowed",
+                    f"Unicode bidi control U+{ord(bidi_match.group(0)):04X} is disallowed in generated Markdown; rely on native reader text direction.",
+                    line=lineno,
+                )
+            )
+
     for lineno, _, masked_line in processed:
         if "$" in masked_line:
             violations.append(
@@ -718,22 +590,6 @@ def lint_markdown(
         if _HTML_TAG_RE.search(masked_line):
             violations.append(
                 _violation("html_tag", "HTML or angle-bracket tag is disallowed outside code.", line=lineno)
-            )
-        bidi_depth = 0
-        for ch in masked_line:
-            if ch in (LRI, RLI, FSI):
-                bidi_depth += 1
-            elif ch == PDI:
-                bidi_depth -= 1
-                if bidi_depth < 0:
-                    break
-        if bidi_depth != 0:
-            violations.append(
-                _violation(
-                    "unbalanced_bidi_isolate",
-                    "Unbalanced Unicode bidi isolate control (LRI/RLI/FSI must match PDI on the same line).",
-                    line=lineno,
-                )
             )
 
         if check_links:

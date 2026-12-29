@@ -305,7 +305,8 @@ class TestIntakeForm(unittest.TestCase):
             self.assertIn("Arabic", rendered)
             self.assertIn("English", rendered)
             self.assertIn("French", rendered)
-            self.assertIn("Custom", rendered)
+            self.assertIn("A Arabic · B English · C French", rendered)
+            self.assertNotIn("Custom", rendered)
 
             # Persisted intake map
             saved = intake.load_intake_map(root)
@@ -442,12 +443,19 @@ class TestIntakeParsing(unittest.TestCase):
             root.mkdir()
             form = intake.build_intake_form({}, inv, caps, root=root)
 
+            lang_q = next(q for q in form["questions"] if q["key"] == "output_language")
+            self.assertEqual(
+                [(opt["code"], opt["value"]) for opt in lang_q["options"]],
+                [("A", "arabic"), ("B", "english"), ("C", "french")],
+            )
+            self.assertNotIn("mix", lang_q["prompt"].casefold())
+
             reply = (
                 "accept suggestions, "
                 "reviewer Beta Review high, "
                 "td/tp reader Alpha Core medium, "
                 "execution autonomous, "
-                "language custom: Arabic prose with French technical terms and English code, "
+                "language arabic, "
                 "professor messages: Exam focuses on polymorphism and tracing output, "
                 "scope: Chapters 1-5, "
                 "exclusions: Multithreading, "
@@ -461,11 +469,8 @@ class TestIntakeParsing(unittest.TestCase):
             self.assertEqual(ans["module_name"], "POO")
             self.assertNotIn("strategy", ans)
             self.assertEqual(ans["execution"], "autonomous")
-            self.assertEqual(ans["output_language"], "custom")
-            self.assertEqual(
-                ans["language_mix_instructions"],
-                "Arabic prose with French technical terms and English code",
-            )
+            self.assertEqual(ans["output_language"], "arabic")
+            self.assertNotIn("language_mix_instructions", ans)
             self.assertEqual(ans["professor_messages"], "Exam focuses on polymorphism and tracing output")
             self.assertEqual(ans["scope_topics"], "Chapters 1-5")
             self.assertEqual(ans["exclusions"], "Multithreading")
@@ -504,17 +509,22 @@ class TestIntakeParsing(unittest.TestCase):
                 self.assertNotIn("strategy", lp["answers"])
                 self.assertEqual(lp["answers"]["execution"], "interactive")
 
-    def test_partial_reply_custom_mix_without_instructions_conflicts_and_resume(self) -> None:
+    def test_partial_reply_rejects_custom_mix_conflicts_and_resume(self) -> None:
         caps = make_base_capabilities()
         inv = make_course_only_inventory()
         profile = {"module_name": "Algorithms"}
         form = intake.build_intake_form(profile, inv, caps)
 
-        # Missing required decisions + bare "custom" without mix instructions stay unresolved
-        partial = intake.parse_intake_reply(form, "accept suggestions, language custom", profile, caps)
-        unresolved = {item["key"] for item in partial["unresolved_required"]}
-        self.assertEqual(unresolved, {"execution", "language_mix_instructions"})
-        self.assertEqual(set(partial["follow_ups_needed"]), {"execution", "language_mix_instructions"})
+        # Missing required decisions + retired "custom" option keep output_language unresolved (never language_mix_instructions)
+        for bad_lang in (
+            "accept suggestions, language custom",
+            "accept suggestions, language custom: Arabic prose with French terms",
+        ):
+            partial = intake.parse_intake_reply(form, bad_lang, profile, caps)
+            unresolved = {item["key"] for item in partial["unresolved_required"]}
+            self.assertEqual(unresolved, {"execution", "output_language"})
+            self.assertEqual(set(partial["follow_ups_needed"]), {"execution", "output_language"})
+            self.assertNotIn("language_mix_instructions", partial["answers"])
 
         # Conflicting values are surfaced instead of silently overwritten
         enum = form["key_to_number"]["execution"]
@@ -637,6 +647,7 @@ class TestModelValidationAndConsent(unittest.TestCase):
         self.assertNotIn("answer_visibility", eff)
         self.assertNotIn("diagnostic", eff)
         self.assertNotIn("strategy", eff)
+        self.assertNotIn("language_mix_instructions", eff)
         self.assertEqual(eff["module_name"], "POO")
         self.assertEqual(eff["execution"], "autonomous")
         self.assertEqual(eff["output_language"], "arabic")
