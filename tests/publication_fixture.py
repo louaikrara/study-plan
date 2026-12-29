@@ -1,7 +1,7 @@
 """Record the review prerequisites for tests exercising publication behavior."""
 import json
 
-from scripts import review_flow
+from scripts import intake, review_flow
 
 
 READING_AUDIT = {
@@ -150,12 +150,10 @@ def review_for_publication(root, plan):
                 if not isinstance(state_doc, dict):
                     state_doc = {"schema_version": "1.2.0", "execution": "autonomous"}
                 state_doc["gate_revision"] = revision
-                if state_doc.get("execution") == "interactive":
-                    approvals = dict(state_doc.get("approvals") or {})
-                    for st_name in ("draft", "adjudicated_plan", "checklists"):
-                        approvals[st_name] = {"revision": revision, "status": "approved", "note": "fixture re-review"}
-                    state_doc["approvals"] = approvals
                 state.write_text(json.dumps(state_doc), encoding="utf-8")
+                if state_doc.get("execution") == "interactive":
+                    for stage in ("draft", "adjudicated_plan", "checklists"):
+                        intake.approve_gate(root, stage, revision=revision, note="fixture re-review")
     review_flow.record_adjudication(
         root, draft=plan, review_output={"findings": [], "audits": FIVE_AUDITS, "reading_minimality_audit": READING_AUDIT, "checked_evidence": [
             {"target": "Inheritance", "ref": "Course 03", "check": "Reading precedes practice"}

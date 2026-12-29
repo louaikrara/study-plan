@@ -17,9 +17,10 @@ from pathlib import Path
 from typing import Any
 
 try:
-    from scripts import curriculum, review_flow, subject_state
+    from scripts import curriculum, evidence, review_flow, subject_state
 except ImportError:
     import curriculum
+    import evidence
     import review_flow
     import subject_state
 
@@ -37,6 +38,7 @@ MATERIAL_CHANGE_KINDS: frozenset[str] = frozenset({
     "instructional_method", "core_task_duration", "deadline_reduction_dropping_core",
     "generate_solutions", "edit_solutions", "source_added", "source_changed",
     "source_removed", "first_past_paper", "exam_guidance", "mastered_topics",
+    "evidence_reaudit",
 })
 LIGHTWEIGHT_CHANGE_KINDS: frozenset[str] = frozenset({
     "checkbox_sync", "rename", "window_move", "layout_refresh", "disable_solutions",
@@ -59,6 +61,7 @@ _MATERIAL_REASONS: dict[str, str] = {
     "first_past_paper": "first past paper transitions evidence regime and priorities",
     "exam_guidance": "exam guidance change alters priorities or scope",
     "mastered_topics": "newly declared mastered topic rebuilds affected plan sections",
+    "evidence_reaudit": "evidence slice schema or verification state changed; dependent re-audit required",
 }
 _ESCALATION_EFFECTS: tuple[tuple[str, str], ...] = (
     ("coverage_changed", "lightweight change alters coverage; escalated to material"),
@@ -226,20 +229,63 @@ def _slice_is_verified(entry: dict[str, Any]) -> bool:
     return status in {"verified", "reused_verified", "accepted_verified", "passed"}
 
 
-def _slice_topic_ids(entry: dict[str, Any]) -> set[str]:
-    out = set(_str_id_list(entry.get("topic_ids"))) | set(_str_id_list(entry.get("topics")))
-    tid = str(entry.get("topic_id") or "").strip()
-    if tid:
-        out.add(tid)
-    return out
+def _collect_ids(entry: dict[str, Any], kind: str) -> set[str]:
+    return {
+        identifier
+        for key in (f"{kind}_ids", f"{kind}s", f"{kind}_id")
+        for identifier in _str_id_list(entry.get(key))
+    }
 
 
-def _slice_task_ids(entry: dict[str, Any]) -> set[str]:
-    out = set(_str_id_list(entry.get("task_ids"))) | set(_str_id_list(entry.get("tasks")))
-    tid = str(entry.get("task_id") or "").strip()
-    if tid:
-        out.add(tid)
-    return out
+def _schema_digest_text(value: str | None) -> str:
+    return value.strip() if isinstance(value, str) else ""
+
+
+def _slice_reuse_status(
+    prev: dict[str, Any] | None,
+    curr_hash: str,
+    curr_schema: str,
+) -> tuple[str, str]:
+    if prev is None:
+        return ("needs_extraction", "new_slice")
+    if not _slice_is_verified(prev):
+        return ("needs_extraction", "not_verified")
+    prev_hash = _slice_content_hash(prev)
+    if not curr_hash or not prev_hash:
+        return ("needs_extraction", "missing_content_hash")
+    if curr_hash != prev_hash:
+        return ("needs_extraction", "content_hash_changed")
+    prev_schema = str(prev.get("schema_digest") or "").strip()
+    if not curr_schema or not prev_schema:
+        return ("needs_extraction", "missing_schema_digest")
+    if curr_schema != prev_schema:
+        return ("needs_extraction", "schema_digest_changed")
+    return ("reused_verified", "matching_content_hash_and_schema_digest")
+
+
+def _finalize_reaudit_fields(
+    affected_topics: set[str],
+    affected_tasks: set[str],
+    affected_locators: set[str],
+    *,
+    force_reaudit: bool = False,
+    study_plan: dict[str, Any] | None = None,
+    prerequisite_graph: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    prop_topics, prop_tasks = _propagate_dependents(
+        affected_topics,
+        affected_tasks,
+        affected_locators,
+        study_plan=study_plan,
+        prerequisite_graph=prerequisite_graph,
+    )
+    reaudit_required = bool(force_reaudit or affected_locators or prop_topics or prop_tasks)
+    return {
+        "affected_topics": prop_topics,
+        "affected_tasks": prop_tasks,
+        "reaudit_required": reaudit_required,
+        "audits_to_reaudit": list(review_flow.REVIEW_AUDITS) if reaudit_required else [],
+    }
 
 
 def _collect_plan_tasks_for_deps(study_plan: dict[str, Any] | None) -> list[dict[str, Any]]:
@@ -259,7 +305,7 @@ def _collect_plan_tasks_for_deps(study_plan: dict[str, Any] | None) -> list[dict
     return tasks
 
 
-def _task_locators(task: dict[str, Any]) -> set[str]:
+def _source_locators(task: dict[str, Any]) -> set[str]:
     locs = set(_str_id_list(task.get("source_locators")))
     direct = _slice_locator(task)
     if direct:
@@ -291,45 +337,61 @@ def _propagate_dependents(
     tasks = set(affected_tasks)
     plan_tasks = _collect_plan_tasks_for_deps(study_plan)
     nodes = prerequisite_graph.get("nodes") if isinstance(prerequisite_graph, dict) else None
+    affected_node_ids: set[str] = (
+        set(topics)
+        | set(tasks)
+        | {f"topic:{t}" for t in topics}
+        | {f"task:{t}" for t in tasks}
+    )
 
     changed = True
     while changed:
         changed = False
         for task in plan_tasks:
             tid = str(task.get("id") or "").strip()
-            if not tid or tid in tasks:
+            if not tid:
                 continue
-            t_topics = _slice_topic_ids(task)
+            t_topics = _collect_ids(task, "topic")
+            if tid in tasks and t_topics <= topics:
+                continue
             if (
-                (_task_locators(task) & affected_locators)
+                tid in tasks
+                or (_source_locators(task) & affected_locators)
                 or (t_topics & topics)
                 or (_task_dependencies(task) & tasks)
             ):
                 tasks.add(tid)
                 topics.update(t_topics)
+                affected_node_ids.update({tid, f"task:{tid}", *t_topics, *(f"topic:{t}" for t in t_topics)})
                 changed = True
         if isinstance(nodes, dict):
-            affected_node_ids = (
-                topics
-                | tasks
-                | {f"topic:{t}" for t in topics}
-                | {f"task:{t}" for t in tasks}
-            )
             for node_id, node in nodes.items():
                 if not isinstance(node, dict):
                     continue
                 prereqs = set(_str_id_list(node.get("prerequisites")))
-                if prereqs & affected_node_ids:
-                    n_topics = _slice_topic_ids(node)
-                    n_tasks = _slice_task_ids(node)
-                    if not n_topics and str(node_id).startswith("topic:"):
-                        n_topics.add(str(node_id)[6:])
-                    if not n_tasks and str(node_id).startswith("task:"):
-                        n_tasks.add(str(node_id)[5:])
-                    if not (n_topics <= topics and n_tasks <= tasks):
-                        topics.update(n_topics)
-                        tasks.update(n_tasks)
-                        changed = True
+                if not (prereqs & affected_node_ids or node_id in affected_node_ids
+                        or _source_locators(node) & affected_locators):
+                    continue
+                nid = str(node_id)
+                n_topics = _collect_ids(node, "topic")
+                n_tasks = _collect_ids(node, "task")
+                if not n_topics and nid.startswith("topic:"):
+                    n_topics.add(nid[6:])
+                if not n_tasks and nid.startswith("task:"):
+                    n_tasks.add(nid[5:])
+                new_nodes = {nid}
+                raw_node_id = str(node.get("id") or "").strip()
+                if raw_node_id:
+                    new_nodes.add(raw_node_id)
+                new_nodes.update(n_topics)
+                new_nodes.update(f"topic:{t}" for t in n_topics)
+                new_nodes.update(n_tasks)
+                new_nodes.update(f"task:{t}" for t in n_tasks)
+                if not (new_nodes <= affected_node_ids and n_topics <= topics and n_tasks <= tasks):
+                    affected_node_ids.update(new_nodes)
+                    topics.update(n_topics)
+                    tasks.update(n_tasks)
+                    changed = True
     return (sorted(topics), sorted(tasks))
 
 
@@ -338,18 +400,12 @@ def plan_incremental_evidence_reuse(
     current_slices: list[dict[str, Any]] | tuple[dict[str, Any], ...] | None,
     *,
     current_schema_digest: str | None = None,
-    current_schema: Any = None,
     renamed_map: dict[str, str] | None = None,
     study_plan: dict[str, Any] | None = None,
     prerequisite_graph: dict[str, Any] | None = None,
-    required_audits: tuple[str, ...] | list[str] = review_flow.REVIEW_AUDITS,
 ) -> dict[str, Any]:
     """Mark unchanged verified slices as reused_verified and force re-audit of affected dependents."""
-    eff_schema_digest = (
-        str(current_schema_digest).strip()
-        if isinstance(current_schema_digest, str) and current_schema_digest.strip()
-        else (review_flow.semantic_sha256(current_schema) if current_schema is not None else "")
-    )
+    eff_schema_digest = _schema_digest_text(current_schema_digest)
     reverse_renames = {
         str(new).strip(): str(old).strip()
         for old, new in (renamed_map or {}).items()
@@ -391,21 +447,9 @@ def plan_incremental_evidence_reuse(
             matched_prev_indices.add(prev_idx)
 
         curr_hash = _slice_content_hash(curr)
-        curr_schema = str(curr.get("schema_digest") or "").strip() or eff_schema_digest
-        if prev is None:
-            status, reason = "needs_extraction", "new_slice"
-        elif not _slice_is_verified(prev):
-            status, reason = "needs_extraction", "not_verified"
-        elif not curr_hash or not _slice_content_hash(prev):
-            status, reason = "needs_extraction", "missing_content_hash"
-        elif curr_hash != _slice_content_hash(prev):
-            status, reason = "needs_extraction", "content_hash_changed"
-        elif not curr_schema or not str(prev.get("schema_digest") or "").strip():
-            status, reason = "needs_extraction", "missing_schema_digest"
-        elif curr_schema != str(prev.get("schema_digest") or "").strip():
-            status, reason = "needs_extraction", "schema_digest_changed"
-        else:
-            status, reason = "reused_verified", "matching_content_hash_and_schema_digest"
+        # Explicit current_schema_digest takes precedence so a stale schema_digest on curr cannot mask drift.
+        curr_schema = eff_schema_digest or str(curr.get("schema_digest") or "").strip()
+        status, reason = _slice_reuse_status(prev, curr_hash, curr_schema)
 
         record = copy.deepcopy(curr)
         record["slice_id"] = cid
@@ -420,12 +464,15 @@ def plan_incremental_evidence_reuse(
             record["reused_from_slice_id"] = _slice_id_for(prev)
             reused.append(record)
         else:
+            record["verified"] = False
+            record.pop("verification_status", None)
+            record.pop("reused_from_slice_id", None)
             to_extract.append(record)
-            affected_topics.update(_slice_topic_ids(curr))
-            affected_tasks.update(_slice_task_ids(curr))
+            affected_topics.update(_collect_ids(curr, "topic"))
+            affected_tasks.update(_collect_ids(curr, "task"))
             if prev is not None:
-                affected_topics.update(_slice_topic_ids(prev))
-                affected_tasks.update(_slice_task_ids(prev))
+                affected_topics.update(_collect_ids(prev, "topic"))
+                affected_tasks.update(_collect_ids(prev, "task"))
                 ploc = _slice_locator(prev)
                 if ploc:
                     affected_locators.add(ploc)
@@ -442,29 +489,25 @@ def plan_incremental_evidence_reuse(
         rec["status"] = "retired"
         rec["reason"] = "removed_slice"
         retired.append(rec)
-        affected_topics.update(_slice_topic_ids(prev))
-        affected_tasks.update(_slice_task_ids(prev))
+        affected_topics.update(_collect_ids(prev, "topic"))
+        affected_tasks.update(_collect_ids(prev, "task"))
         ploc = _slice_locator(prev)
         if ploc:
             affected_locators.add(ploc)
 
-    prop_topics, prop_tasks = _propagate_dependents(
-        affected_topics,
-        affected_tasks,
-        affected_locators,
-        study_plan=study_plan,
-        prerequisite_graph=prerequisite_graph,
-    )
-    reaudit_required = bool(to_extract or retired or prop_topics or prop_tasks)
     return {
         "evidence_slices": classified,
         "reused_verified_slices": reused,
         "slices_to_extract": to_extract,
         "retired_slices": retired,
-        "affected_topics": prop_topics,
-        "affected_tasks": prop_tasks,
-        "reaudit_required": reaudit_required,
-        "audits_to_reaudit": list(required_audits) if reaudit_required else [],
+        **_finalize_reaudit_fields(
+            affected_topics,
+            affected_tasks,
+            affected_locators,
+            force_reaudit=bool(to_extract or retired),
+            study_plan=study_plan,
+            prerequisite_graph=prerequisite_graph,
+        ),
     }
 
 
@@ -521,11 +564,7 @@ def build_update_plan(
 
     slice_reuse: dict[str, Any] | None = None
     if previous_slices is not None or current_slices is not None:
-        renamed_map = {
-            str(r.get("from")): str(r.get("to"))
-            for r in eff_delta["renamed"]
-            if r.get("from") and r.get("to")
-        }
+        renamed_map = review_flow.relink_mapping(eff_delta["renamed"])
         slice_reuse = plan_incremental_evidence_reuse(
             previous_slices,
             current_slices,
@@ -537,7 +576,11 @@ def build_update_plan(
         if slice_reuse["reaudit_required"] and not any(
             k in MATERIAL_CHANGE_KINDS for k in list(changes or []) + derived_kinds
         ):
-            derived_kinds.append("source_changed")
+            has_source_delta = bool(slice_reuse["retired_slices"]) or any(
+                s.get("reason") in {"content_hash_changed", "new_slice"}
+                for s in slice_reuse["slices_to_extract"]
+            )
+            derived_kinds.append("source_changed" if has_source_delta else "evidence_reaudit")
 
     classification = classify_update(list(changes or []) + derived_kinds, effects=effects)
     is_material = classification["classification"] == "material"
@@ -606,7 +649,7 @@ def _relink_tasks(root: Path, relinks: list[dict[str, Any]]) -> list[str]:
     doc = _read_json(tasks_path)
     if not isinstance(doc, dict) or not isinstance(doc.get("tasks"), list):
         return []
-    mapping = {str(r.get("from")): str(r.get("to")) for r in relinks if r.get("from") and r.get("to")}
+    mapping = review_flow.relink_mapping(relinks)
     relinked: list[str] = []
     for task in doc["tasks"]:
         if not isinstance(task, dict):
@@ -627,49 +670,18 @@ def _relink_tasks(root: Path, relinks: list[dict[str, Any]]) -> list[str]:
     return relinked
 
 
-_LOCATOR_STR_KEYS: frozenset[str] = frozenset({"file", "locator", "source_locator"})
-_LOCATOR_LIST_KEYS: frozenset[str] = frozenset({"statement_sources", "source_locators", "unreadable_sources"})
-
-
-def _replace_locators_in_obj(obj: Any, mapping: dict[str, str]) -> bool:
-    """In-place replace source locators in a JSON-like structure; return True if any changed."""
-    changed = False
-    if isinstance(obj, dict):
-        for key, val in list(obj.items()):
-            if key in _LOCATOR_STR_KEYS and isinstance(val, str) and val in mapping:
-                obj[key] = mapping[val]
-                changed = True
-            elif key in _LOCATOR_LIST_KEYS and isinstance(val, list):
-                new_list = []
-                for item in val:
-                    if isinstance(item, str) and item in mapping:
-                        new_list.append(mapping[item])
-                        changed = True
-                    else:
-                        if _replace_locators_in_obj(item, mapping):
-                            changed = True
-                        new_list.append(item)
-                obj[key] = new_list
-            else:
-                if _replace_locators_in_obj(val, mapping):
-                    changed = True
-    elif isinstance(obj, list):
-        for item in obj:
-            if _replace_locators_in_obj(item, mapping):
-                changed = True
-    return changed
-
-
 def _relink_module_state(root: Path, relinks: list[dict[str, Any]]) -> list[str]:
     """Repair renamed source locators across planning, course-map, and synthesis JSON files."""
     if not relinks:
         return []
-    mapping = {str(r.get("from")): str(r.get("to")) for r in relinks if r.get("from") and r.get("to")}
+    mapping = review_flow.relink_mapping(relinks)
     if not mapping:
         return []
     state_dir = root / subject_state.STATE_DIR_NAME
     candidates: list[Path] = [
         state_dir / "planning" / "study-plan.json",
+        state_dir / "planning" / "prerequisite-graph.json",
+        state_dir / "planning" / "selection-rationale.json",
         state_dir / "course-map.json",
     ]
     syn_dir = state_dir / "synthesis"
@@ -683,7 +695,7 @@ def _relink_module_state(root: Path, relinks: list[dict[str, Any]]) -> list[str]
         doc = _read_json(path)
         if not isinstance(doc, dict):
             continue
-        if _replace_locators_in_obj(doc, mapping):
+        if review_flow.replace_locators_in_obj(doc, mapping):
             subject_state.atomic_write_json(path, doc)
             relinked_files.append(path.relative_to(root).as_posix())
     return relinked_files
@@ -721,7 +733,7 @@ def refresh_affected_evidence(
                 dropped_assessments.add(aid)
             continue
         if renames:
-            _replace_locators_in_obj(assess, renames)
+            review_flow.replace_locators_in_obj(assess, renames)
         kept_assessments.append(assess)
     out["assessments"] = kept_assessments
 
@@ -737,7 +749,7 @@ def refresh_affected_evidence(
             if (qloc and qloc in stale) or (qaid and qaid in dropped_assessments):
                 continue
             if renames:
-                _replace_locators_in_obj(q, renames)
+                review_flow.replace_locators_in_obj(q, renames)
             kept_qs.append(q)
         out[q_key] = kept_qs
 
@@ -755,40 +767,38 @@ def refresh_affected_evidence(
         affected_topics: set[str] = set()
         affected_tasks: set[str] = set()
         affected_locs: set[str] = set()
-        schema_target = (
-            str(current_schema_digest).strip()
-            if isinstance(current_schema_digest, str) and current_schema_digest.strip()
-            else ""
-        )
+        schema_target = _schema_digest_text(current_schema_digest)
         for sl in out["evidence_slices"]:
             if not isinstance(sl, dict):
                 continue
             sl_loc = _slice_locator(sl)
-            sl_schema = str(sl.get("schema_digest") or "").strip()
-            schema_ok = (not schema_target) or (bool(sl_schema) and sl_schema == schema_target)
-            if sl_loc in stale or not _slice_is_verified(sl) or not _slice_content_hash(sl) or not schema_ok:
-                affected_topics.update(_slice_topic_ids(sl))
-                affected_tasks.update(_slice_task_ids(sl))
+            sl_schema = schema_target or str(sl.get("schema_digest") or "").strip()
+            status, _reason = (
+                ("needs_extraction", "stale_locator")
+                if sl_loc in stale
+                else _slice_reuse_status(sl, _slice_content_hash(sl), sl_schema)
+            )
+            if status != "reused_verified":
+                affected_topics.update(_collect_ids(sl, "topic"))
+                affected_tasks.update(_collect_ids(sl, "task"))
                 if sl_loc:
                     affected_locs.add(renames.get(sl_loc, sl_loc))
                 continue
             if renames and sl_loc in renames:
-                _replace_locators_in_obj(sl, renames)
+                review_flow.replace_locators_in_obj(sl, renames)
             sl["status"] = "reused_verified"
             sl["needs_reextraction"] = False
             kept_slices.append(sl)
         out["evidence_slices"] = kept_slices
-        prop_topics, prop_tasks = _propagate_dependents(
-            affected_topics,
-            affected_tasks,
-            affected_locs,
-            study_plan=study_plan,
-            prerequisite_graph=prerequisite_graph,
+        out.update(
+            _finalize_reaudit_fields(
+                affected_topics,
+                affected_tasks,
+                affected_locs,
+                study_plan=study_plan,
+                prerequisite_graph=prerequisite_graph,
+            )
         )
-        out["affected_topics"] = prop_topics
-        out["affected_tasks"] = prop_tasks
-        out["reaudit_required"] = bool(prop_topics or prop_tasks or affected_locs)
-        out["audits_to_reaudit"] = list(review_flow.REVIEW_AUDITS) if out["reaudit_required"] else []
 
     return out
 
@@ -834,14 +844,14 @@ def _apply_update(canonical: Path, plan: dict, final_check_policy: str, owner_ro
     result = copy.deepcopy(plan)
     relinks = plan.get("relinks") or []
     is_lightweight_relink = bool(write and relinks and plan.get("classification") == "lightweight")
-    pre_relink_digests: dict[str, Any] | None = None
-    if is_lightweight_relink and (state_dir / "planning" / "decisions.json").is_file():
-        pre_relink_digests = review_flow.compute_semantic_digests(canonical)
+    relink_context = review_flow.capture_relink_context(canonical) if is_lightweight_relink else None
     result["relinked_tasks"] = _relink_tasks(canonical, relinks) if write else []
     result["relinked_module_files"] = _relink_module_state(canonical, relinks) if write else []
-    if is_lightweight_relink and result["relinked_module_files"] and pre_relink_digests is not None:
-        # Guard: verify pre-relink artifacts matched the approved review before rebinding digests.
-        review_flow.refresh_digests_after_relink(canonical, pre_digests=pre_relink_digests, owner_role=owner_role)
+    if is_lightweight_relink and result["relinked_module_files"] and relink_context is not None:
+        # Guard: rebind digests only when live artifacts match exact locator relinks.
+        review_flow.refresh_digests_after_relink(
+            canonical, context=relink_context, relinks=relinks, owner_role=owner_role
+        )
     result["republished_module_files"] = []
     if write and result["relinked_module_files"] and plan.get("classification") == "lightweight":
         result["republished_module_files"] = _republish_relinked_module_outputs(canonical, owner_role=owner_role)
@@ -1673,7 +1683,62 @@ def build_run_report(
     return report
 
 
-def rescan_and_plan(root: str | Path, *, final_check_policy: str = "automatic") -> dict[str, Any]:
+def evidence_schema_digest() -> str:
+    """Fingerprint the versioned Stage 1 contract used by evidence extraction."""
+    return review_flow.semantic_sha256({
+        "version": evidence.EVIDENCE_SCHEMA_VERSION,
+        "records": evidence.STAGE1_RECORD_TYPES,
+        "dispositions": sorted(evidence.VALID_SPAN_DISPOSITIONS),
+        "scope": sorted(evidence.VALID_SCOPE_VALUES),
+        "exposure": sorted(evidence.VALID_EXPOSURE_STATES),
+        "confidence": sorted(evidence.VALID_CONFIDENCE_LABELS),
+        "audit": sorted(evidence.VALID_AUDIT_STATUSES),
+        "relationships": sorted(evidence.DOCUMENT_RELATIONSHIP_KINDS),
+        "similarity": sorted(evidence.QUESTION_SIMILARITY_KINDS),
+    })
+
+
+def _derive_current_slices(
+    prev_slices: list[dict[str, Any]],
+    previous: dict[str, Any],
+    current: dict[str, Any],
+    renames: dict[str, str],
+) -> list[dict[str, Any]]:
+    prev_files = _files_of(previous)
+    curr_files = _files_of(current)
+    covered_locs: set[str] = set()
+    curr_slices = []
+    for ps in prev_slices:
+        old_loc = _slice_locator(ps)
+        new_loc = renames.get(old_loc, old_loc)
+        if new_loc not in curr_files:
+            continue
+        covered_locs.add(new_loc)
+        cs = copy.deepcopy(ps)
+        cs["locator"] = new_loc
+        old_file_hash = str((prev_files.get(old_loc) or {}).get("sha256") or "").strip()
+        new_file_hash = str((curr_files.get(new_loc) or {}).get("sha256") or "").strip()
+        # Preserve slice-scoped content_hash when the underlying file's bytes are unchanged.
+        if not (old_file_hash and new_file_hash and old_file_hash == new_file_hash):
+            cs["content_hash"] = new_file_hash or None
+        curr_slices.append(cs)
+    for loc in sorted(curr_files.keys() - covered_locs):
+        entry = curr_files[loc]
+        curr_slices.append({
+            "slice_id": f"{entry.get('source_id') or loc}#full",
+            "locator": loc,
+            "content_hash": entry.get("sha256"),
+            "schema_digest": "",
+        })
+    return curr_slices
+
+
+def rescan_and_plan(
+    root: str | Path,
+    *,
+    final_check_policy: str = "automatic",
+    current_schema_digest: str | None = None,
+) -> dict[str, Any]:
     """Rescan sources, build the smallest-refresh plan against the prior inventory, and apply it."""
     try:
         from scripts import inventory as inventory_mod  # local to avoid cycle at import time
@@ -1696,32 +1761,8 @@ def rescan_and_plan(root: str | Path, *, final_check_policy: str = "automatic") 
     curr_slices: list[dict[str, Any]] | None = None
     if isinstance(reconciled_doc, dict) and isinstance(reconciled_doc.get("evidence_slices"), list):
         prev_slices = [s for s in reconciled_doc["evidence_slices"] if isinstance(s, dict)]
-        renames = {
-            str(r.get("from")): str(r.get("to"))
-            for r in ((current.get("delta") or {}).get("renamed") or ())
-            if isinstance(r, dict) and r.get("from") and r.get("to")
-        }
-        curr_files = _files_of(current)
-        covered_locs: set[str] = set()
-        curr_slices = []
-        for ps in prev_slices:
-            old_loc = _slice_locator(ps)
-            new_loc = renames.get(old_loc, old_loc)
-            if new_loc not in curr_files:
-                continue
-            covered_locs.add(new_loc)
-            cs = copy.deepcopy(ps)
-            cs["locator"] = new_loc
-            cs["content_hash"] = curr_files[new_loc].get("sha256")
-            curr_slices.append(cs)
-        for loc in sorted(curr_files.keys() - covered_locs):
-            entry = curr_files[loc]
-            curr_slices.append({
-                "slice_id": f"{entry.get('source_id') or loc}#full",
-                "locator": loc,
-                "content_hash": entry.get("sha256"),
-                "schema_digest": "",
-            })
+        renames = review_flow.relink_mapping((current.get("delta") or {}).get("renamed") or [])
+        curr_slices = _derive_current_slices(prev_slices, previous, current, renames)
     plan = build_update_plan(
         previous,
         current,
@@ -1729,11 +1770,23 @@ def rescan_and_plan(root: str | Path, *, final_check_policy: str = "automatic") 
         completed_task_ids=completed,
         previous_slices=prev_slices,
         current_slices=curr_slices,
+        current_schema_digest=current_schema_digest or evidence_schema_digest(),
         study_plan=plan_doc if isinstance(plan_doc, dict) and plan_doc else None,
         prerequisite_graph=prereq_doc if isinstance(prereq_doc, dict) else None,
     )
-    with subject_state.preserve_update(canonical) if (not current["unchanged"] or changes) else nullcontext():
+    with subject_state.preserve_update(canonical) if plan["classification"] != "no_change" else nullcontext():
         result = apply_update_plan(canonical, plan, final_check_policy=final_check_policy)
+        if prev_slices is not None and result.get("ok", True):
+            refreshed = refresh_affected_evidence(
+                {k: v for k, v in reconciled_doc.items() if k != "evidence_slices"},
+                removed_locators=plan["delta"]["removed"],
+                changed_locators=plan["delta"]["changed"],
+                renamed_map=renames,
+            )
+            # Retain pending slices with their new hashes so retries cannot reuse stale verification.
+            for key in ("evidence_slices", "affected_topics", "affected_tasks", "reaudit_required", "audits_to_reaudit"):
+                refreshed[key] = plan[key]
+            subject_state.atomic_write_json(canonical / evidence.RECONCILED_REL, refreshed)
         inventory_mod.save_inventory(canonical, current)
         return result
 

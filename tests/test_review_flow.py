@@ -2206,6 +2206,37 @@ class TestSemanticDigestInvalidation(unittest.TestCase):
         review_flow.record_final_check_outcome(root, route_decision=route, revision=1, outcome="passed")
         return plan, profile, draft, adj
 
+    def test_deleted_graph_invalidates_even_when_adjudication_validation_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _, _, draft, adj = self._approve_full_bundle(root)
+            (root / ".exam-prep/planning/prerequisite-graph.json").unlink()
+            with self.assertRaisesRegex(review_flow.ReviewerValidationError, "prerequisite-graph"):
+                review_flow.record_adjudication(
+                    root, draft=draft, decisions=[], budget_free=True, write=True,
+                    review_output={"findings": [], "checked_evidence": adj["checked_evidence"],
+                                   "audits": make_five_audits()},
+                )
+            self.assertEqual(subject_state.StateManifest(root).load()["gate_revision"], 2)
+
+    def test_missing_review_digests_cannot_be_replaced_by_adjudication(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _, _, draft, adj = self._approve_full_bundle(root)
+            planning = root / ".exam-prep" / "planning"
+            (planning / "decisions.json").unlink()
+            path = planning / "reviewer-bundle.json"
+            bundle = json.loads(path.read_text(encoding="utf-8"))
+            del bundle["reviewed_digests"]
+            subject_state.atomic_write_json(path, bundle)
+            result = review_flow.record_adjudication(
+                root, draft=draft, decisions=[], budget_free=True, write=True,
+                review_output={"findings": [], "checked_evidence": adj["checked_evidence"],
+                               "audits": make_five_audits()},
+            )
+            self.assertTrue(result["auto_invalidated"])
+            self.assertEqual(subject_state.StateManifest(root).load()["gate_revision"], 2)
+
     def test_silent_edit_before_adjudication_auto_invalidates_without_material_flag(self) -> None:
         cases = (
             ("study_plan_disk", "planning/study-plan.json", lambda d: d["core_topics"][0].update({"title": "Silently renamed topic"})),

@@ -2799,11 +2799,11 @@ def publish_module_outputs(
         review_flow.assert_gate_approved(canonical_root, stage="adjudicated_plan")
         review_flow.assert_gate_approved(canonical_root, stage="checklists")
     profile_doc = _read_optional("student-profile.json", base=base) or {}
-    review_flow.require_verified_publication(base, state_doc, profile_doc, study_plan)
     prof_legacy_lang = markdown_lint.rendering_language(
         profile_doc.get("output_language"),
         profile_doc.get("language_mix_instructions"),
     )
+    review_flow.require_verified_publication(base, state_doc, profile_doc, study_plan)
     plan_legacy_lang = markdown_lint.rendering_language(
         study_plan.get("output_language"),
         study_plan.get("language_mix_instructions") or profile_doc.get("language_mix_instructions"),

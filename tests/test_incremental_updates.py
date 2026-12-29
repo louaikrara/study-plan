@@ -1324,6 +1324,57 @@ class TestUpdatesCli(unittest.TestCase):
 
 
 class TestIncrementalVerifiedReuse(unittest.TestCase):
+    def test_rescan_compares_the_live_schema_and_persists_slice_status(self) -> None:
+        from scripts import inventory, subject_state, updates
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state = _write_subject(root)
+            _init_gated_state(root)
+            inventory.scan_inventory(root, write=True)
+            path = state / "evidence" / "reconciled.json"
+            path.parent.mkdir(exist_ok=True)
+            old = {"slice_id": "A", "locator": "course-lecture.md", "verified": True,
+                   "content_hash": "a" * 64, "schema_digest": "obsolete", "topic_id": "TOP01"}
+            subject_state.atomic_write_json(path, {"evidence_slices": [old]})
+            result = updates.rescan_and_plan(root)
+            self.assertEqual(result["classification"], "material")
+            pending, = result["slices_to_extract"]
+            self.assertEqual(pending["reason"], "schema_digest_changed")
+            self.assertEqual(result["affected_topics"], ["TOP01"])
+
+            verified = {**old, "schema_digest": pending["schema_digest"]}
+            subject_state.atomic_write_json(path, {"evidence_slices": [verified]})
+            result = updates.rescan_and_plan(root)
+            self.assertEqual(result["slices_to_extract"], [])
+            saved = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(saved["evidence_slices"][0]["status"], "reused_verified")
+
+    def test_retired_task_slice_reopens_its_topic_and_graph_dependents(self) -> None:
+        from scripts import updates
+
+        result = updates.plan_incremental_evidence_reuse(
+            [{"slice_id": "A", "task_id": "T1"}], [],
+            study_plan={"tasks": [{"id": "T1", "topic_id": "base"}]},
+            prerequisite_graph={"nodes": {
+                "topic:next": {"prerequisites": ["topic:base"]},
+                "task:T2": {"prerequisites": ["topic:next"]},
+            }},
+        )
+        self.assertEqual(result["affected_topics"], ["base", "next"])
+        self.assertEqual(result["affected_tasks"], ["T1", "T2"])
+
+    def test_changed_slice_stays_unverified_until_extracted_again(self) -> None:
+        from scripts import updates
+
+        old = {"slice_id": "A", "content_hash": "a" * 64, "schema_digest": "s",
+               "verified": True, "verification_status": "verified"}
+        changed = {**old, "content_hash": "b" * 64}
+        first = updates.plan_incremental_evidence_reuse([old], [changed])
+        retry = updates.plan_incremental_evidence_reuse(first["evidence_slices"], [changed])
+        self.assertEqual(retry["reused_verified_slices"], [])
+        self.assertFalse(first["slices_to_extract"][0]["verified"])
+
     def test_reuses_only_verified_matching_hash_and_schema_and_reaudits_dependents(self) -> None:
         from scripts import review_flow, updates
 
