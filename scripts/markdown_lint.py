@@ -182,7 +182,7 @@ def resolve_legacy_language(
             "language": None,
             "resolved": False,
             "migrated_from_custom": True,
-            "dropped_mix_instructions": has_mix,
+            "dropped_mix_instructions": False,
             "disclosure": (
                 "Legacy 'custom' language profile could not be resolved to Arabic, English, or French; "
                 "please choose a standalone output language."
@@ -195,6 +195,14 @@ def resolve_legacy_language(
         "dropped_mix_instructions": has_mix,
         "disclosure": None,
     }
+
+
+def rendering_language(output_language: str | None, instructions: str | None = None) -> dict[str, Any]:
+    """Resolve legacy prose before rendering. An ambiguous profile needs a student choice."""
+    legacy = resolve_legacy_language(output_language, instructions)
+    if legacy["migrated_from_custom"] and not legacy["resolved"]:
+        raise ValueError(legacy["disclosure"])
+    return {**legacy, **resolve_language_config(legacy["language"] or output_language)}
 
 
 def resolve_language_config(

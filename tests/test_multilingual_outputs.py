@@ -543,7 +543,7 @@ class TestMultilingualModulePublication(unittest.TestCase):
                         profile=profile,
                     )
                     done_id = plan_data["tasks"][0]["id"]
-                    review_for_publication(root)
+                    review_for_publication(root, plan_data)
                     res = checklist.publish_module_outputs(
                         root,
                         module_name="POO [S3]",
@@ -653,7 +653,7 @@ class TestMultilingualModulePublication(unittest.TestCase):
                 with_exams=False,
             )
             plan_data = synthesis.build_study_plan(products, strategy="80/20", course_map=course_map, profile=profile)
-            review_for_publication(root)
+            review_for_publication(root, plan_data)
             res = checklist.publish_module_outputs(
                 root,
                 module_name="البرمجة",
@@ -687,7 +687,7 @@ class TestMultilingualModulePublication(unittest.TestCase):
                 unusable_only=True,
             )
             plan_data = synthesis.build_study_plan(products, strategy="80/20", course_map=course_map, profile=profile)
-            review_for_publication(root)
+            review_for_publication(root, plan_data)
             res = checklist.publish_module_outputs(
                 root,
                 module_name="POO",
@@ -722,7 +722,7 @@ class TestMultilingualModulePublication(unittest.TestCase):
             for key, fname in synthesis.SYNTHESIS_FILENAMES.items():
                 (state_dir / "synthesis" / fname).write_text(json.dumps(products[key], ensure_ascii=False), encoding="utf-8")
 
-            review_for_publication(root)
+            review_for_publication(root, plan_data)
             proc = subprocess.run(
                 [sys.executable, "scripts/checklist.py", "publish-module", "--root", str(root)],
                 cwd=Path(__file__).resolve().parent.parent,
@@ -858,7 +858,7 @@ class TestMultilingualModulePublication(unittest.TestCase):
             self.assertTrue(progress.parse_essential_milestone_checked(legacy_md))
             self.assertEqual(parsed_legacy_txt["checked"], [t2])
 
-            review_for_publication(root)
+            review_for_publication(root, plan_data)
             checklist.publish_module_outputs(
                 root,
                 module_name="POO",
@@ -890,7 +890,7 @@ class TestMultilingualModulePublication(unittest.TestCase):
             self.assertEqual(parsed_txt["checked"], [t2])
 
             # Republish in French -> BOTH checked tasks from Arabic Markdown & mobile survive intact!
-            review_for_publication(root)
+            review_for_publication(root, plan_data)
             res_fr = checklist.publish_module_outputs(
                 root,
                 module_name="POO",

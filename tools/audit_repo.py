@@ -8,6 +8,7 @@ import re
 import subprocess
 import sys
 import zipfile
+from collections.abc import Iterator
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -82,24 +83,21 @@ PREVIEW_GATE_REQUIRED_TOKENS: tuple[str, ...] = ("zed_preview.py", "zed-preview.
 LOCAL_RETIRED_UNDO_RE = re.compile(r'checklist\.py"?\s+undo\b', re.I)
 
 
-def _iter_local_track2_files(root: Path, tracked_files: list[Path], *, include_examples: bool = True) -> list[tuple[str, Path]]:
-    selected: list[tuple[str, Path]] = []
-    for p in tracked_files:
-        rel = p.relative_to(root).as_posix()
-        if p.suffix not in TRACK2_TEXT_SUFFIXES:
+def _local_texts(root: Path, tracked_files: list[Path]) -> Iterator[tuple[str, str]]:
+    for path in tracked_files:
+        rel = path.relative_to(root).as_posix()
+        if path.suffix not in TRACK2_TEXT_SUFFIXES:
             continue
-        if rel in LOCAL_TRACK2_PATHS or (include_examples and rel.startswith(EXAMPLE_TRACK2_PREFIX)):
-            selected.append((rel, p))
-    return selected
+        if rel in LOCAL_TRACK2_PATHS or rel.startswith(EXAMPLE_TRACK2_PREFIX):
+            try:
+                yield rel, path.read_text(encoding="utf-8")
+            except UnicodeDecodeError:
+                continue  # The general file audit already reports invalid UTF-8.
 
 
 def audit_local_strategy_contract(root: Path, tracked_files: list[Path], errors: list[str]) -> None:
     """Reject stale selectable 80/20 vs Excellence strategy wording in tracked local assets and examples."""
-    for rel, path in _iter_local_track2_files(root, tracked_files, include_examples=True):
-        try:
-            text = path.read_text(encoding="utf-8")
-        except UnicodeDecodeError:
-            continue
+    for rel, text in _local_texts(root, tracked_files):
         for lineno, line in enumerate(text.splitlines(), start=1):
             for pat, label in LOCAL_STRATEGY_REGRESSION_PATTERNS:
                 if pat.search(line):
@@ -110,11 +108,7 @@ def audit_local_strategy_contract(root: Path, tracked_files: list[Path], errors:
 
 def audit_local_language_contract(root: Path, tracked_files: list[Path], errors: list[str]) -> None:
     """Reject retired custom mixed-language wording in tracked local assets and examples."""
-    for rel, path in _iter_local_track2_files(root, tracked_files, include_examples=True):
-        try:
-            text = path.read_text(encoding="utf-8")
-        except UnicodeDecodeError:
-            continue
+    for rel, text in _local_texts(root, tracked_files):
         for lineno, line in enumerate(text.splitlines(), start=1):
             for pat, label in LOCAL_LANGUAGE_REGRESSION_PATTERNS:
                 if pat.search(line):
@@ -125,11 +119,7 @@ def audit_local_language_contract(root: Path, tracked_files: list[Path], errors:
 
 def audit_local_bidi_contract(root: Path, tracked_files: list[Path], errors: list[str]) -> None:
     """Reject literal Unicode bidi controls and generated RTL-marker rules in tracked local assets and examples."""
-    for rel, path in _iter_local_track2_files(root, tracked_files, include_examples=True):
-        try:
-            text = path.read_text(encoding="utf-8")
-        except UnicodeDecodeError:
-            continue
+    for rel, text in _local_texts(root, tracked_files):
         for lineno, line in enumerate(text.splitlines(), start=1):
             ctrl = BIDI_CONTROL_CHAR_RE.search(line)
             if ctrl:
@@ -147,11 +137,7 @@ def audit_local_bidi_contract(root: Path, tracked_files: list[Path], errors: lis
 
 def audit_local_preview_and_manual_contract(root: Path, tracked_files: list[Path], errors: list[str]) -> None:
     """Require Zed preview gate references and reject retired checklist.py undo workflows in tracked local assets."""
-    for rel, path in _iter_local_track2_files(root, tracked_files, include_examples=True):
-        try:
-            text = path.read_text(encoding="utf-8")
-        except UnicodeDecodeError:
-            continue
+    for rel, text in _local_texts(root, tracked_files):
         if rel in PREVIEW_GATE_REQUIRED_DOCS:
             for token in PREVIEW_GATE_REQUIRED_TOKENS:
                 if token not in text:

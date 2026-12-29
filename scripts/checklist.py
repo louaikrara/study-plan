@@ -9,7 +9,7 @@ import sys
 import textwrap
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 from urllib.parse import unquote
 
 try:
@@ -1785,7 +1785,13 @@ def _format_module_task_row(
     head_raw = f"[{mark}] {tid} {verb} — {head_title}" if head_title else f"[{mark}] {tid} {verb}"
     txt_lines = _wrap_mobile_lines(head_raw, width=MOBILE_WRAP_WIDTH, initial_indent="", subsequent_indent="    ")
     if is_valid_path:
-        txt_lines.append(f"  {path_line}")
+        line = "  "
+        for part in re.findall(r"[^/]+/?", path_line):
+            if line.strip() and len(line + part) > MOBILE_WRAP_WIDTH:
+                txt_lines.append(line)
+                line = "    "
+            line += part
+        txt_lines.append(line)
     else:
         txt_lines.extend(_wrap_mobile_lines(path_line, width=MOBILE_WRAP_WIDTH, initial_indent="  ", subsequent_indent="    "))
     if desc_line:
@@ -1793,11 +1799,18 @@ def _format_module_task_row(
     return (f"- [{mark}] {tid} {verb} {md_ref}", "\n".join(txt_lines))
 
 
-def _extract_module_structure(
-    text: str,
-    *,
-    is_md: bool,
-) -> tuple[str, int | None, list[str], list[str], list[tuple[bool, str, bool]], list[tuple[bool, str]], list[str], list[tuple[str, str]]]:
+class ModuleStructure(NamedTuple):
+    title: str
+    revision: int | None
+    sections: list[str]
+    headings: list[str]
+    milestones: list[tuple[bool, str, bool]]
+    tasks: list[tuple[bool, str]]
+    orphans: list[str]
+    callouts: list[tuple[str, str]]
+
+
+def _extract_module_structure(text: str, *, is_md: bool) -> ModuleStructure:
     lines = text.splitlines()
     title = ""
     revision: int | None = None
@@ -1932,7 +1945,7 @@ def _extract_module_structure(
             milestones.append((mm.group(1).strip() != "", " ".join(ms_parts), framed))
             continue
         line_idx += 1
-    return title, revision, sections, headings, milestones, tasks, orphan_tasks, callouts
+    return ModuleStructure(title, revision, sections, headings, milestones, tasks, orphan_tasks, callouts)
 
 
 def _collect_private_justification_strings(study_plan: dict[str, Any]) -> list[str]:
@@ -2013,7 +2026,7 @@ def _validate_task_verbatim_parity(plan_md: str, mobile_txt: str) -> list[str]:
                     segments.append(clean_seg)
         desktop_expectations.append((tid, expected_path, segments))
 
-    mob_lines = mobile_txt.splitlines()
+    mob_lines = progress.join_mobile_paths(mobile_txt).splitlines()
     mobile_blocks: dict[str, str] = {}
     idx = 0
     while idx < len(mob_lines):
@@ -2071,14 +2084,14 @@ def validate_module_parity(
         if bidi_err:
             violations.append(f"{name} contains disallowed Unicode bidi control ({bidi_err})")
 
-    md_title, md_rev, md_sections, md_headings, md_milestones, md_tasks, md_orphans, md_callouts = _extract_module_structure(plan_md, is_md=True)
-    txt_title, txt_rev, _txt_sections, txt_headings, txt_milestones, txt_tasks, _txt_orphans, txt_callouts = _extract_module_structure(mobile_txt, is_md=False)
+    md = _extract_module_structure(plan_md, is_md=True)
+    txt = _extract_module_structure(mobile_txt, is_md=False)
 
-    if md_title != txt_title:
-        violations.append(f"title mismatch: plan={md_title!r} mobile={txt_title!r}")
-    if md_rev != txt_rev:
-        violations.append(f"revision mismatch: plan={md_rev!r} mobile={txt_rev!r}")
-    if md_sections:
+    if md.title != txt.title:
+        violations.append(f"title mismatch: plan={md.title!r} mobile={txt.title!r}")
+    if md.revision != txt.revision:
+        violations.append(f"revision mismatch: plan={md.revision!r} mobile={txt.revision!r}")
+    if md.sections:
         mobile_blocks: list[str] = []
         buf: list[str] = []
         for raw_ln in mobile_txt.splitlines():
@@ -2091,26 +2104,26 @@ def validate_module_parity(
         if buf:
             mobile_blocks.append(" ".join(buf))
         cursor = 0
-        for sec in md_sections:
+        for sec in md.sections:
             try:
                 cursor = mobile_blocks.index(sec, cursor) + 1
             except ValueError:
                 violations.append(f"section heading missing or out of order on mobile: {sec!r}")
                 break
-    if md_headings != txt_headings:
-        violations.append(f"topic headings mismatch: plan={md_headings!r} mobile={txt_headings!r}")
-    if md_orphans:
-        violations.append(f"ungrouped orphan tasks in plan: {md_orphans!r}")
-    for name, entries in (("plan", md_milestones), ("mobile", txt_milestones)):
+    if md.headings != txt.headings:
+        violations.append(f"topic headings mismatch: plan={md.headings!r} mobile={txt.headings!r}")
+    if md.orphans:
+        violations.append(f"ungrouped orphan tasks in plan: {md.orphans!r}")
+    for name, entries in (("plan", md.milestones), ("mobile", txt.milestones)):
         for _, _, framed in entries:
             if not framed:
                 violations.append(f"{name} essential milestone must be framed between --- horizontal rules")
-    if md_milestones != txt_milestones:
-        violations.append(f"essential milestone mismatch: plan={md_milestones!r} mobile={txt_milestones!r}")
-    if md_callouts != txt_callouts:
-        violations.append(f"missing-foundation callout mismatch: plan={md_callouts!r} mobile={txt_callouts!r}")
-    if md_tasks != txt_tasks:
-        violations.append(f"task order/status mismatch: plan={md_tasks!r} mobile={txt_tasks!r}")
+    if md.milestones != txt.milestones:
+        violations.append(f"essential milestone mismatch: plan={md.milestones!r} mobile={txt.milestones!r}")
+    if md.callouts != txt.callouts:
+        violations.append(f"missing-foundation callout mismatch: plan={md.callouts!r} mobile={txt.callouts!r}")
+    if md.tasks != txt.tasks:
+        violations.append(f"task order/status mismatch: plan={md.tasks!r} mobile={txt.tasks!r}")
     else:
         violations.extend(_validate_task_verbatim_parity(plan_md, mobile_txt))
 
@@ -2118,139 +2131,9 @@ def validate_module_parity(
         raise ValueError("Module checklist parity failed: " + "; ".join(violations))
     return {
         "ok": not violations,
-        "count": len(md_tasks),
-        "revision": md_rev,
+        "count": len(md.tasks),
+        "revision": md.revision,
         "violations": violations,
-    }
-
-
-def _collect_module_progress(
-    root: Path,
-    base: Path,
-    *,
-    module_names: dict[str, str],
-    study_plan: dict[str, Any] | None = None,
-    explicit_completed: set[str] | None = None,
-    confirm_conflicts: bool = False,
-) -> dict[str, Any]:
-    completed: set[str] = set(explicit_completed or ())
-    notes_by_id: dict[str, list[str]] = {}
-
-    def _merge_notes(tid: str, items: Any) -> None:
-        if not tid or not isinstance(items, list):
-            return
-        bucket = notes_by_id.setdefault(tid, [])
-        for raw in items:
-            cleaned = " ".join(markdown_lint.strip_bidi_controls(str(raw)).split()).strip()
-            if cleaned and cleaned not in bucket:
-                bucket.append(cleaned)
-
-    prog_doc = progress.load_progress(base)
-    previous = prog_doc.get("task_id_map") or {}
-    active = [task for key in ("tasks", "optional_tasks") for task in (study_plan or {}).get(key, [])]
-    labels = progress.legacy_task_labels(base)
-    matches = progress.match_legacy_tasks(labels, active)
-    ambiguous = {
-        task["id"] for task in active if task["id"] in labels
-        and matches.get(task.get("task_key")) != task["id"]
-        and (labels[task["id"]] or previous.get(task.get("task_key")) != task["id"])
-    }
-
-    def legacy_id(tid: str) -> str:
-        return f"legacy-{tid}" if tid in ambiguous else tid
-
-    read_counts_by_tid: dict[str, int] = {}
-    for task in active:
-        if str(task.get("kind") or "").strip().casefold() == "read" and task.get("topic_id"):
-            r_tid = str(task["topic_id"]).strip().casefold()
-            read_counts_by_tid[r_tid] = read_counts_by_tid.get(r_tid, 0) + 1
-
-    matched_ids = {
-        task["id"]
-        for task in active
-        if previous.get(task.get("task_key")) == task["id"]
-        or (
-            str(task.get("kind") or "").strip().casefold() == "read"
-            and read_counts_by_tid.get(str(task.get("topic_id") or "").strip().casefold()) == 1
-            and previous.get(f"read:{str(task.get('topic_id') or '').strip().casefold()}") == task["id"]
-        )
-    }
-
-    def saved_id(tid: str) -> str:
-        return tid if tid in matched_ids else legacy_id(tid)
-
-    profile = _read_optional("student-profile.json", base=base) or {}
-    for x in profile.get("completed") or ():
-        if isinstance(x, str) and x.strip():
-            completed.add(legacy_id(x.strip()))
-    for rec in profile.get("completed_records") or ():
-        if isinstance(rec, dict) and isinstance(rec.get("id"), str) and rec["id"].strip():
-            completed.add(legacy_id(rec["id"].strip()))
-    tasks_doc = _read_optional("tasks.json", base=base) or {}
-    for t in tasks_doc.get("tasks") or ():
-        if isinstance(t, dict) and isinstance(t.get("id"), str):
-            tid = legacy_id(t["id"].strip())
-            if t.get("checked") is True:
-                completed.add(tid)
-            _merge_notes(tid, t.get("notes"))
-    if isinstance(study_plan, dict):
-        for list_key in ("tasks", "optional_tasks"):
-            for t in study_plan.get(list_key) or ():
-                if isinstance(t, dict) and isinstance(t.get("id"), str):
-                    tid = t["id"].strip()
-                    if t.get("checked") is True:
-                        completed.add(tid)
-                    _merge_notes(tid, t.get("notes"))
-    completed.update(saved_id(tid) for tid in prog_doc["exported_checked"])
-    for tid, nlist in (prog_doc.get("notes") or {}).items():
-        _merge_notes(saved_id(tid), nlist)
-    undo_revs = {saved_id(tid): rev for tid, rev in prog_doc["undo_revisions"].items()}
-
-    candidate_files = [
-        root / "STUDY_CHECKLIST.md",
-        root / "STUDY_CHECKLIST_MOBILE.txt",
-        root / module_names["plan"],
-        root / module_names["mobile"],
-    ]
-    parsed_imports: list[dict[str, Any]] = []
-    milestone_states: list[bool] = []
-    on_disk_task_ids: set[str] = set()
-    on_disk_checked: set[str] = set()
-    for path in candidate_files:
-        if path.is_file():
-            try:
-                raw = path.read_text(encoding="utf-8-sig")
-            except OSError:
-                continue
-            ms_checked = progress.parse_essential_milestone_checked(raw)
-            if ms_checked is not None:
-                milestone_states.append(ms_checked)
-            parsed = progress.parse_checklist_progress(raw)
-            parsed["source"] = path.name
-            translate = legacy_id if path.name in {"STUDY_CHECKLIST.md", "STUDY_CHECKLIST_MOBILE.txt"} else saved_id
-            mapped_ids = [translate(tid) for tid in parsed["task_ids"]]
-            mapped_checked = [translate(tid) for tid in parsed["checked"]]
-            on_disk_task_ids.update(mapped_ids)
-            on_disk_checked.update(mapped_checked)
-            parsed["task_ids"] = mapped_ids
-            parsed["checked"] = mapped_checked
-            parsed_imports.append(parsed)
-            for tid, nlist in (parsed.get("notes") or {}).items():
-                _merge_notes(translate(tid), nlist)
-    del confirm_conflicts  # On-disk checklists are the direct source of truth on publish/upgrade.
-    conflicts: list[dict[str, Any]] = []
-    ignored_stale_undo: list[str] = []
-    if parsed_imports:
-        completed = (completed - on_disk_task_ids) | on_disk_checked
-    elif undo_revs:
-        completed -= set(undo_revs.keys())
-    return {
-        "checked": completed,
-        "notes": {k: v for k, v in notes_by_id.items() if v},
-        "conflicts": conflicts,
-        "ignored_stale_undo": ignored_stale_undo,
-        "essential_milestone_checked": any(milestone_states),
-        "on_disk_task_ids": sorted(on_disk_task_ids),
     }
 
 
@@ -2262,7 +2145,7 @@ def _collect_module_checked_ids(
     explicit_completed: set[str] | None = None,
 ) -> set[str]:
     return set(
-        _collect_module_progress(
+        progress.reconcile_module_progress(
             root,
             base,
             module_names=module_names,
@@ -2316,12 +2199,9 @@ def render_module_outputs(
     include_report = not is_no_exam
 
     eff_lang_raw = output_language if output_language is not None else study_plan.get("output_language")
-    legacy_lang = markdown_lint.resolve_legacy_language(
+    lang_cfg = markdown_lint.rendering_language(
         eff_lang_raw,
         language_mix_instructions or study_plan.get("language_mix_instructions"),
-    )
-    lang_cfg = markdown_lint.resolve_language_config(
-        legacy_lang["language"] if legacy_lang["resolved"] else eff_lang_raw,
     )
     base_lang = lang_cfg["base"]
     tx = _MODULE_TEXT[base_lang]
@@ -2621,16 +2501,16 @@ def publish_module_outputs(
         review_flow.assert_gate_approved(canonical_root, stage="checklists")
     profile_doc = _read_optional("student-profile.json", base=base) or {}
     review_flow.require_verified_publication(base, state_doc, profile_doc, study_plan)
-    prof_legacy_lang = markdown_lint.resolve_legacy_language(
+    prof_legacy_lang = markdown_lint.rendering_language(
         profile_doc.get("output_language"),
         profile_doc.get("language_mix_instructions"),
     )
-    plan_legacy_lang = markdown_lint.resolve_legacy_language(
+    plan_legacy_lang = markdown_lint.rendering_language(
         study_plan.get("output_language"),
         study_plan.get("language_mix_instructions") or profile_doc.get("language_mix_instructions"),
     )
     if output_language is not None:
-        arg_legacy_lang = markdown_lint.resolve_legacy_language(
+        arg_legacy_lang = markdown_lint.rendering_language(
             output_language,
             language_mix_instructions or profile_doc.get("language_mix_instructions"),
         )
@@ -2663,7 +2543,7 @@ def publish_module_outputs(
         ]
         eff_rev = (max(rev_candidates) + 1) if rev_candidates else 1
 
-    collected = _collect_module_progress(
+    collected = progress.reconcile_module_progress(
         canonical_root,
         base,
         module_names=all_names,
@@ -2743,6 +2623,7 @@ def publish_module_outputs(
             k: v for k, v in prog_doc["undo_revisions"].items() if k not in governed
         }
     prog_doc["exported_revision"] = eff_rev
+    prog_doc["exported_sources"] = progress.source_locators(study_plan)
     prog_doc["exported_checked"] = sorted(preserved_checked)
     prog_doc["essential_milestone_checked"] = milestone_checked
     prog_doc["notes"] = preserved_notes
@@ -2812,7 +2693,7 @@ def load_module_inputs(base: Path, module_name: str | None) -> dict[str, Any]:
         obj = _read_optional(f"synthesis/{fname}", base=base)
         if obj is not None:
             products[key] = obj
-    legacy_lang = markdown_lint.resolve_legacy_language(
+    legacy_lang = markdown_lint.rendering_language(
         profile.get("output_language"),
         profile.get("language_mix_instructions"),
     )

@@ -162,16 +162,55 @@ def parse_essential_milestone_checked(text: str) -> bool | None:
     return None
 
 
+def join_mobile_paths(text: str) -> str:
+    """Undo directory-boundary wraps without adding spaces to the locator."""
+    lines: list[str] = []
+    for line in text.splitlines():
+        if (lines and line.startswith("    ") and lines[-1].endswith("/")
+                and re.match(r"^  (?!Note — |Remarque — |ملاحظة — |Notes?:)\S", lines[-1])):
+            lines[-1] += line[4:]
+        else:
+            lines.append(line)
+    return "\n".join(lines)
+
+
+def _mobile_reference(lines: list[str], start: int, expected: str | None) -> str | None:
+    """Prefer the actual source, then a directory path over a filename-like note."""
+    candidates = []
+    for idx in range(start, len(lines)):
+        line = lines[idx]
+        if not line.startswith("  "):
+            break
+        if line.startswith("    "):
+            continue
+        body = line.strip()
+        if body == expected:
+            return body
+        if _is_ref_line(body, allow_spaced_path=True) and not body.startswith(
+            ("Note — ", "Remarque — ", "ملاحظة — ", "Note:", "Notes:")
+        ):
+            candidates.append(body)
+    return max(candidates, key=lambda body: "/" in body or body.startswith(MISSING_REFERENCE_PREFIXES), default=None)
+
+
+def source_locators(plan: dict[str, Any] | None) -> dict[str, str]:
+    return {task["id"]: task["source_locator"] for task in _iter_study_plan_tasks(plan or {})
+            if task.get("id") and task.get("source_locator")}
+
+
 def parse_checklist_progress(
     text: str,
     *,
     labels: dict[str, str] | None = None,
     fmt: str = "auto",
+    expected_sources: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Parse revision, checked IDs in order, and inline student notes from a desktop or mobile checklist."""
     eff_labels = {**_DEFAULT_LABELS, **(labels or {})}
     gen_prefixes = _generated_prefixes(eff_labels)
     cleaned = _clean_text(text)
+    if fmt != "md" and any(_MODULE_TXT_TASK_RE.match(line) for line in cleaned.splitlines()):
+        cleaned = join_mobile_paths(cleaned)
     lines = cleaned.splitlines()
     revision = _parse_revision(lines)
 
@@ -274,7 +313,7 @@ def parse_checklist_progress(
         in_locator = False
         seen_ref = False
         seen_locator = False
-        for line in lines:
+        for idx, line in enumerate(lines):
             if _BIDI_RE.sub("", line).strip() in footer_headings:
                 current = None
                 in_note = False
@@ -287,6 +326,7 @@ def parse_checklist_progress(
             tm = txt_task_pat.match(_BIDI_RE.sub("", line))
             if tm:
                 current = tm.group(2)
+                reference = _mobile_reference(clean_lines, idx + 1, (expected_sources or {}).get(current)) if use_module_re else None
                 titles[current] = tm.group(3 if use_module_re else 4)
                 task_ids.append(current)
                 if tm.group(1).strip():
@@ -335,7 +375,7 @@ def parse_checklist_progress(
                     in_ref = False
                     in_locator = False
                 elif use_module_re:
-                    if not seen_ref and _is_ref_line(body, allow_spaced_path=True):
+                    if not seen_ref and note.strip() == reference:
                         seen_ref = True
                         in_ref = True
                         in_locator = False
@@ -607,6 +647,126 @@ def _discover_checklist_paths(
     return paths
 
 
+def saved_completed_ids(profile: dict[str, Any], plan: dict[str, Any] | None) -> set[str]:
+    """Collect saved completions when no current checklist is available."""
+    return _canonical_completed(profile, {"tasks": _iter_study_plan_tasks(plan)})
+
+
+def reconcile_module_progress(
+    root: Path,
+    base: Path,
+    *,
+    module_names: dict[str, str] | None = None,
+    profile_override: dict[str, Any] | None = None,
+    study_plan: dict[str, Any] | None = None,
+    explicit_completed: set[str] | None = None,
+    confirm_conflicts: bool = False,
+) -> dict[str, Any]:
+    completed: set[str] = set(explicit_completed or ())
+    notes_by_id: dict[str, list[str]] = {}
+
+    def _merge_notes(tid: str, items: Any) -> None:
+        if not tid or not isinstance(items, list):
+            return
+        bucket = notes_by_id.setdefault(tid, [])
+        for raw in items:
+            cleaned = " ".join(_BIDI_RE.sub("", str(raw)).split()).strip()
+            if cleaned and cleaned not in bucket:
+                bucket.append(cleaned)
+
+    prog_doc = load_progress(base)
+    previous = prog_doc.get("task_id_map") or {}
+    active_by_id = {task["id"]: task for task in _iter_study_plan_tasks(study_plan) if task.get("id")}
+    active = list(active_by_id.values())
+    labels = legacy_task_labels(base)
+    matches = match_legacy_tasks(labels, active)
+    ambiguous = {
+        task["id"] for task in active if task["id"] in labels
+        and matches.get(task.get("task_key")) != task["id"]
+        and (labels[task["id"]] or previous.get(task.get("task_key")) != task["id"])
+    }
+
+    def legacy_id(tid: str) -> str:
+        return f"legacy-{tid}" if tid in ambiguous else tid
+
+    read_counts_by_tid: dict[str, int] = {}
+    for task in active:
+        if str(task.get("kind") or "").strip().casefold() == "read" and task.get("topic_id"):
+            r_tid = str(task["topic_id"]).strip().casefold()
+            read_counts_by_tid[r_tid] = read_counts_by_tid.get(r_tid, 0) + 1
+
+    matched_ids = {
+        task["id"]
+        for task in active
+        if previous.get(task.get("task_key")) == task["id"]
+        or (
+            str(task.get("kind") or "").strip().casefold() == "read"
+            and read_counts_by_tid.get(str(task.get("topic_id") or "").strip().casefold()) == 1
+            and previous.get(f"read:{str(task.get('topic_id') or '').strip().casefold()}") == task["id"]
+        )
+    }
+
+    def saved_id(tid: str) -> str:
+        return tid if tid in matched_ids else legacy_id(tid)
+
+    profile = _load_optional_json(base / "student-profile.json") or {}
+    profile.update(profile_override or {})
+    tasks_doc = _load_optional_json(base / "tasks.json") or {}
+    completed.update(map(legacy_id, _canonical_completed(profile, tasks_doc)))
+    completed.update(saved_completed_ids({}, study_plan))
+    for task in tasks_doc.get("tasks") or ():
+        if isinstance(task, dict) and isinstance(task.get("id"), str):
+            _merge_notes(legacy_id(task["id"].strip()), task.get("notes"))
+    for task in active:
+        _merge_notes(task["id"], task.get("notes"))
+    completed.update(saved_id(tid) for tid in prog_doc["exported_checked"])
+    for tid, nlist in (prog_doc.get("notes") or {}).items():
+        _merge_notes(saved_id(tid), nlist)
+    undo_revs = {saved_id(tid): rev for tid, rev in prog_doc["undo_revisions"].items()}
+
+    candidate_files = _discover_checklist_paths(root, base, profile) if not module_names else [
+        root / "STUDY_CHECKLIST.md",
+        root / "STUDY_CHECKLIST_MOBILE.txt",
+        root / module_names["plan"],
+        root / module_names["mobile"],
+    ]
+    sources = source_locators(study_plan)
+    sources.update(prog_doc.get("exported_sources") or {})
+    milestone_states: list[bool] = []
+    on_disk_task_ids: set[str] = set()
+    on_disk_checked: set[str] = set()
+    for path in candidate_files:
+        if path.is_file():
+            try:
+                raw = path.read_text(encoding="utf-8-sig")
+            except OSError:
+                continue
+            ms_checked = parse_essential_milestone_checked(raw)
+            if ms_checked is not None:
+                milestone_states.append(ms_checked)
+            parsed = parse_checklist_progress(raw, expected_sources=sources)
+            translate = legacy_id if path.name in {"STUDY_CHECKLIST.md", "STUDY_CHECKLIST_MOBILE.txt"} else saved_id
+            on_disk_task_ids.update(map(translate, parsed["task_ids"]))
+            on_disk_checked.update(map(translate, parsed["checked"]))
+            for tid, nlist in (parsed.get("notes") or {}).items():
+                _merge_notes(translate(tid), nlist)
+    del confirm_conflicts  # On-disk checklists are the direct source of truth on publish/upgrade.
+    conflicts: list[dict[str, Any]] = []
+    ignored_stale_undo: list[str] = []
+    if on_disk_task_ids:
+        completed = (completed - on_disk_task_ids) | on_disk_checked
+    elif undo_revs:
+        completed -= set(undo_revs.keys())
+    return {
+        "checked": completed,
+        "notes": {k: v for k, v in notes_by_id.items() if v},
+        "conflicts": conflicts,
+        "ignored_stale_undo": ignored_stale_undo,
+        "essential_milestone_checked": any(milestone_states),
+        "on_disk_task_ids": sorted(on_disk_task_ids),
+    }
+
+
 def _task_topics(task: dict[str, Any]) -> list[str]:
     raw = task.get("topics") or task.get("topic_ids") or []
     if isinstance(raw, list) and raw:
@@ -872,13 +1032,15 @@ def apply_import(
         resolved, base, profile, md_path=md_path, txt_path=txt_path
     )
 
+    sources = source_locators(plan_doc)
+    sources.update(progress_doc.get("exported_sources") or {})
     parsed_imports: list[dict[str, Any]] = []
     imported_notes: dict[str, list[str]] = {}
     for path in import_paths:
         if not path.is_file():
             raise FileNotFoundError(f"Checklist to import not found: {path}")
         parsed = parse_checklist_progress(
-            path.read_text(encoding="utf-8-sig"), labels=labels
+            path.read_text(encoding="utf-8-sig"), labels=labels, expected_sources=sources
         )
         parsed["source"] = path.name
         parsed_imports.append(parsed)

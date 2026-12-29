@@ -4,6 +4,11 @@ All notable changes to `study-plan` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+- Follow Essential and Road to Excellence in one progressive plan with targeted readings, manual progress, wrapped mobile checklists and Zed preview checks. Choose Arabic, English or French with original source titles.
+
 ## [2.0.0] - 2026-12-28
 
 ### Changed

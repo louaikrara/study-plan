@@ -55,34 +55,12 @@ class TestValidationAndRelease(unittest.TestCase):
         self.assertIn("AUDIT OK", res.stdout)
 
     def test_audit_repo_handles_non_ascii_tracked_paths(self) -> None:
-        raw = subprocess.run(
-            ["git", "ls-files", "-z", "--cached"],
-            cwd=ROOT,
-            capture_output=True,
-            check=True,
-        ).stdout
-        tracked = [p.decode("utf-8") for p in raw.split(b"\0") if p]
-        non_ascii = [p for p in tracked if not p.isascii()]
-        self.assertTrue(non_ascii, "Expected at least one non-ASCII tracked fixture path")
-
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp) / "repo"
-            for rel in tracked:
-                target = repo / rel
-                target.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(ROOT / rel, target)
-            subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
-            subprocess.run(["git", "add", "."], cwd=repo, check=True)
-
-            # Baseline check must count every tracked file including non-ASCII paths.
-            ok = subprocess.run(
-                [sys.executable, str(ROOT / "tools" / "audit_repo.py"), "--root", str(repo)],
-                cwd=repo,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-            )
+            tracked = self._copy_tracked_repo(repo)
+            non_ascii = [p for p in tracked if not p.isascii()]
+            self.assertTrue(non_ascii)
+            ok = self._run_repo_audit(repo)
             self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
             self.assertIn(f"checked {len(tracked)} files", ok.stdout)
 
@@ -93,73 +71,40 @@ class TestValidationAndRelease(unittest.TestCase):
                 sample_path.read_text(encoding="utf-8") + "\n" + "/".join(["", "home", "alice", "secret.txt"]) + "\n",
                 encoding="utf-8",
             )
-            bad = subprocess.run(
-                [sys.executable, str(ROOT / "tools" / "audit_repo.py"), "--root", str(repo)],
-                cwd=repo,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-            )
+            bad = self._run_repo_audit(repo)
             self.assertNotEqual(bad.returncode, 0, f"Forbidden pattern in {sample} must fail audit")
             self.assertIn(sample, bad.stderr)
 
     def test_audit_allows_untracked_local_metadata_but_flags_undeclared_tracked_and_helpers(self) -> None:
-        raw = subprocess.run(
-            ["git", "ls-files", "-z", "--cached"],
-            cwd=ROOT,
-            capture_output=True,
-            check=True,
-        ).stdout
-        tracked = [p.decode("utf-8") for p in raw.split(b"\0") if p]
-
-        def copy_tracked(dest: Path) -> None:
-            for rel in tracked:
-                target = dest / rel
-                target.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(ROOT / rel, target)
-            subprocess.run(["git", "init", "-q"], cwd=dest, check=True)
-            subprocess.run(["git", "add", "."], cwd=dest, check=True)
-
-        def run_audit(repo_dir: Path) -> subprocess.CompletedProcess[str]:
-            return subprocess.run(
-                [sys.executable, str(ROOT / "tools" / "audit_repo.py"), "--root", str(repo_dir)],
-                cwd=repo_dir,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-            )
-
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
 
             # Untracked local metadata outside packaged dirs must pass audit.
             r_meta = base / "untracked-meta"
-            copy_tracked(r_meta)
+            self._copy_tracked_repo(r_meta)
             (r_meta / ".scratch" / "v1.2.0").mkdir(parents=True)
             (r_meta / ".scratch" / "v1.2.0" / "notes.md").write_text("local scratch note\n", encoding="utf-8")
             (r_meta / "AGENTS.md").write_text("local agent instructions\n", encoding="utf-8")
             (r_meta / "docs" / "agents").mkdir(parents=True, exist_ok=True)
             (r_meta / "docs" / "agents" / "local.md").write_text("local doc note\n", encoding="utf-8")
-            ok = run_audit(r_meta)
+            ok = self._run_repo_audit(r_meta)
             self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
             self.assertIn("AUDIT OK", ok.stdout)
 
             # Untracked new runtime helper in scripts/ must still fail audit.
             r_helper = base / "untracked-helper"
-            copy_tracked(r_helper)
+            self._copy_tracked_repo(r_helper)
             (r_helper / "scripts" / "untracked_helper.py").write_text('"""Undeclared."""\n', encoding="utf-8")
-            bad_helper = run_audit(r_helper)
+            bad_helper = self._run_repo_audit(r_helper)
             self.assertNotEqual(bad_helper.returncode, 0, "Untracked runtime helper must fail audit")
             self.assertIn("untracked_helper.py", bad_helper.stderr)
 
             # Tracked undeclared file outside packaged dirs must fail audit.
             r_tracked = base / "tracked-undeclared"
-            copy_tracked(r_tracked)
+            self._copy_tracked_repo(r_tracked)
             (r_tracked / "NEW_TRACKED.md").write_text("undeclared tracked file\n", encoding="utf-8")
             subprocess.run(["git", "add", "NEW_TRACKED.md"], cwd=r_tracked, check=True)
-            bad_tracked = run_audit(r_tracked)
+            bad_tracked = self._run_repo_audit(r_tracked)
             self.assertNotEqual(bad_tracked.returncode, 0, "Tracked undeclared file must fail audit")
             self.assertIn("NEW_TRACKED.md", bad_tracked.stderr)
 
@@ -221,63 +166,39 @@ class TestValidationAndRelease(unittest.TestCase):
         self.assertNotIn('checklist.py" build', outputs)
 
     def test_release_audit_mutation_guards_e17(self) -> None:
-        raw_tracked = subprocess.run(
-            ["git", "ls-files", "-z", "--cached"],
-            cwd=ROOT,
-            capture_output=True,
-            check=True,
-        ).stdout
-        tracked_rel = [p.decode("utf-8") for p in raw_tracked.split(b"\0") if p]
-
-        def copy_repo(dest: Path) -> None:
-            for rel in tracked_rel:
-                src = ROOT / rel
-                if src.is_file():
-                    target = dest / rel
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(src, target)
-            subprocess.run(["git", "init", "-q"], cwd=dest, check=True)
-            subprocess.run(["git", "add", "."], cwd=dest, check=True)
-
-        def run_audit(repo_dir: Path, dist_dir: Path | None = None) -> subprocess.CompletedProcess[str]:
-            cmd = [sys.executable, str(ROOT / "tools" / "audit_repo.py"), "--root", str(repo_dir)]
-            if dist_dir is not None:
-                cmd.extend(["--dist-dir", str(dist_dir)])
-            return subprocess.run(cmd, cwd=repo_dir, capture_output=True, text=True, encoding="utf-8")
-
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
 
             # Baseline temp copy passes audit with built dist dir
             baseline = base / "baseline"
-            copy_repo(baseline)
+            tracked_rel = self._copy_tracked_repo(baseline)
             base_dist = base / "base-dist"
             build_release.build_release(base_dist)
-            r_ok = run_audit(baseline, base_dist)
+            r_ok = self._run_repo_audit(baseline, base_dist)
             self.assertEqual(r_ok.returncode, 0, r_ok.stdout + r_ok.stderr)
             self.assertIn(f"({len(tracked_rel)} tracked)", r_ok.stdout)
 
             # 1. Omit a helper from install.sh
             m1 = base / "m1-sh"
-            copy_repo(m1)
+            self._copy_tracked_repo(m1)
             sh_path = m1 / "install.sh"
             sh_text = sh_path.read_text(encoding="utf-8")
             self.assertIn('"scripts/updates.py"', sh_text)
             sh_path.write_text(sh_text.replace('  "scripts/updates.py"\n', ""), encoding="utf-8")
-            r1 = run_audit(m1)
+            r1 = self._run_repo_audit(m1)
             self.assertNotEqual(r1.returncode, 0, "Omitting helper from install.sh must fail audit")
             self.assertIn("install.sh", r1.stderr)
             self.assertIn("scripts/updates.py", r1.stderr)
 
             # 2. Omit a helper from install.ps1
             m2 = base / "m2-ps1"
-            copy_repo(m2)
+            self._copy_tracked_repo(m2)
             ps_path = m2 / "install.ps1"
             ps_text = ps_path.read_text(encoding="utf-8")
             mutated_ps = re.sub(r'[ \t]*"scripts/updates\.py",?\n', "", ps_text, count=1)
             self.assertNotEqual(mutated_ps, ps_text, "Mutation must actually remove scripts/updates.py from install.ps1")
             ps_path.write_text(mutated_ps, encoding="utf-8")
-            r2 = run_audit(m2)
+            r2 = self._run_repo_audit(m2)
             self.assertNotEqual(r2.returncode, 0, "Omitting helper from install.ps1 must fail audit")
             self.assertIn("install.ps1", r2.stderr)
             self.assertIn("scripts/updates.py", r2.stderr)
@@ -304,54 +225,54 @@ class TestValidationAndRelease(unittest.TestCase):
                 else:
                     updated_sums.append(line)
             sums_path.write_text("\n".join(updated_sums) + "\n", encoding="utf-8")
-            r3 = run_audit(baseline, bad_dist)
+            r3 = self._run_repo_audit(baseline, bad_dist)
             self.assertNotEqual(r3.returncode, 0, "Omitting runtime file from archive must fail audit")
             self.assertIn("scripts/updates.py", r3.stderr)
 
             # 4. Outdated pinned download URL in current setup doc fails audit
             m4 = base / "m4-url"
-            copy_repo(m4)
+            self._copy_tracked_repo(m4)
             guide = m4 / "docs" / "gemini-web-guide.md"
             guide.write_text(
                 guide.read_text(encoding="utf-8")
                 + "\nOld link: https://github.com/louaikrara/study-plan/releases/download/v1.1.0/STUDY_PLAN_GEMINI.md\n",
                 encoding="utf-8",
             )
-            r4 = run_audit(m4)
+            r4 = self._run_repo_audit(m4)
             self.assertNotEqual(r4.returncode, 0, "Outdated pinned URL in guide must fail audit")
             self.assertIn("v1.1.0", r4.stderr)
 
             # 5. Historical changelog entry with older release URL remains exempt
             m5 = base / "m5-changelog-exempt"
-            copy_repo(m5)
+            self._copy_tracked_repo(m5)
             cl = m5 / "CHANGELOG.md"
             cl.write_text(
                 cl.read_text(encoding="utf-8")
                 + "\nHistorical ref: https://github.com/louaikrara/study-plan/releases/download/v1.0.0/study-plan-v1.0.0.zip\n",
                 encoding="utf-8",
             )
-            r5 = run_audit(m5)
+            r5 = self._run_repo_audit(m5)
             self.assertEqual(r5.returncode, 0, r5.stdout + r5.stderr)
 
             # 6. Undeclared runtime helper in scripts/ fails audit
             m6 = base / "m6-undeclared"
-            copy_repo(m6)
+            self._copy_tracked_repo(m6)
             extra_script = m6 / "scripts" / "undeclared_helper.py"
             extra_script.write_text('"""Undeclared helper."""\n', encoding="utf-8")
             subprocess.run(["git", "add", "scripts/undeclared_helper.py"], cwd=m6, check=True)
-            r6 = run_audit(m6)
+            r6 = self._run_repo_audit(m6)
             self.assertNotEqual(r6.returncode, 0, "Undeclared runtime helper must fail audit")
             self.assertIn("undeclared_helper.py", r6.stderr)
 
             # 7. Local script placed in web membership fails audit
             m7 = base / "m7-web-leak"
-            copy_repo(m7)
+            self._copy_tracked_repo(m7)
             mp = m7 / "distribution-manifest.json"
             mdata = json.loads(mp.read_text(encoding="utf-8"))
             mdata["files"]["scripts/inventory.py"]["web"] = True
             mdata["files"]["scripts/inventory.py"]["web_archive_path"] = "study-plan/inventory.py"
             mp.write_text(json.dumps(mdata, indent=2) + "\n", encoding="utf-8")
-            r7 = run_audit(m7)
+            r7 = self._run_repo_audit(m7)
             self.assertNotEqual(r7.returncode, 0, "Local script in web membership must fail audit")
             self.assertIn("scripts/inventory.py", r7.stderr)
 
@@ -362,7 +283,7 @@ class TestValidationAndRelease(unittest.TestCase):
             csums.write_text(csums.read_text(encoding="utf-8").replace(
                 csums.read_text(encoding="utf-8")[:4], "0000", 1
             ), encoding="utf-8")
-            r8 = run_audit(baseline, corrupt_dist)
+            r8 = self._run_repo_audit(baseline, corrupt_dist)
             self.assertNotEqual(r8.returncode, 0, "Corrupted SHA256SUMS.txt must fail audit")
             self.assertIn("checksum", r8.stderr.lower())
 
@@ -647,24 +568,76 @@ class TestValidationAndRelease(unittest.TestCase):
         subprocess.run(["git", "add", "."], cwd=dest, check=True)
         return tracked_rel
 
-    def _run_repo_audit(self, repo_dir: Path) -> subprocess.CompletedProcess[str]:
-        return subprocess.run(
-            [sys.executable, str(ROOT / "tools" / "audit_repo.py"), "--root", str(repo_dir)],
-            cwd=repo_dir,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
+    def _run_repo_audit(self, repo_dir: Path, dist_dir: Path | None = None) -> subprocess.CompletedProcess[str]:
+        cmd = [sys.executable, str(ROOT / "tools" / "audit_repo.py"), "--root", str(repo_dir)]
+        if dist_dir is not None:
+            cmd.extend(["--dist-dir", str(dist_dir)])
+        return subprocess.run(cmd, cwd=repo_dir, capture_output=True, text=True, encoding="utf-8", errors="replace")
+
+    def test_web_asset_mutations_and_exemptions(self) -> None:
+        assets = ("assets/web-skill/SKILL.md", "assets/STUDY_PLAN_GEMINI.md", "assets/STUDY_PLAN_BASIC_CHAT.md")
+        probes = (
+            ("Choose 80/20", "stale selectable 80/20"),
+            ("Excellence strategy", "stale selectable strategy terminology"),
+            ("80/20 strategy", "stale selectable strategy terminology"),
+            ("custom mix", "stale custom mixed-language"),
+            ("How to handle technical vocabulary", "stale mixed-language technical vocabulary"),
+            ("Insert RLM", "stale generated Unicode bidi"),
+            ("explicit undo", "stale explicit undo"),
+            ("\u200f", "literal Unicode bidi control"),
         )
+        markers = ("essential", "road to excellence", "milestone", "zero prior knowledge",
+                   "missing foundation", "disjoint", "reading minimality", "verbatim",
+                   "arabic, english, or french", "bidi", "44", "unicode math", "zed", "unverified")
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            self._copy_tracked_repo(repo)
+
+            def rejected(rel, message):
+                result = self._run_repo_audit(repo)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertTrue(any(rel in line and message in line for line in result.stderr.splitlines()),
+                                result.stderr)
+
+            for rel in assets:
+                target = repo / rel
+                original = target.read_text(encoding="utf-8")
+                for probe, message in probes:
+                    with self.subTest(rel=rel, probe=probe):
+                        target.write_text(original + "\n" + probe, encoding="utf-8")
+                        rejected(rel, message)
+                for marker in markers:
+                    with self.subTest(rel=rel, marker=marker):
+                        target.write_text(re.sub(re.escape(marker), "removed", original, flags=re.I), encoding="utf-8")
+                        rejected(rel, f"expected {marker!r}")
+                target.write_bytes(b"\xff")
+                rejected(rel, "non-UTF-8 web/chat asset")
+                target.unlink()
+                rejected(rel, "Missing tracked web/chat asset")
+                target.write_text(original, encoding="utf-8")
+                subprocess.run(["git", "rm", "--cached", "-q", rel], cwd=repo, check=True)
+                rejected(rel, "Missing tracked web/chat asset")
+                subprocess.run(["git", "add", rel], cwd=repo, check=True)
+
+            # The same historical wording outside packaged assets is exempt.
+            scratch = repo / ".scratch" / "web.md"
+            scratch.parent.mkdir(exist_ok=True)
+            for path in (scratch, repo / "CHANGELOG.md"):
+                with path.open("a", encoding="utf-8") as stream:
+                    stream.write("\n" + "\n".join(probe for probe, _ in probes))
+            restored = self._run_repo_audit(repo)
+            self.assertEqual(restored.returncode, 0, restored.stderr)
 
     def test_local_strategy_audit_guard_mutations(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
 
             failing_cases = [
+                ("SKILL.md", "\n80/20 mode\n", "retired 80/20 or Excellence mode/strategy"),
                 ("agents/openai.yaml", "\n# Regression: prepare an 80/20 or Excellence study plan\n", "agents/openai.yaml"),
-                ("SKILL.md", "\nCapture **strategy** (`A 80/20` / `B Excellence`).\n", "SKILL.md"),
-                ("references/intake.md", "\nCapture study strategy (`A 80/20` / `B Excellence`).\n", "references/intake.md"),
+                ("SKILL.md", "\nCapture **strategy**.\n", "strategy capture requirement"),
+                ("SKILL.md", "\nA 80/20 / B Excellence\n", "selectable A/B strategy option"),
+                ("references/intake.md", "\nStudy strategy\n", "study strategy intake prompt"),
                 ("references/planning.md", "\nCheck strategy fit (80/20 vs. Excellence).\n", "references/planning.md"),
                 ("references/outputs.md", "\nPut extra work under `## Optional work`.\n", "references/outputs.md"),
                 (
@@ -688,7 +661,7 @@ class TestValidationAndRelease(unittest.TestCase):
             self._copy_tracked_repo(exempt_repo)
             scratch = exempt_repo / ".scratch" / "design.md"
             scratch.parent.mkdir(parents=True)
-            scratch.write_text("Old note: A 80/20 / B Excellence strategy fit under Optional work.\n", encoding="utf-8")
+            scratch.write_text("".join(snippet for _, snippet, _ in failing_cases), encoding="utf-8")
             adr = exempt_repo / "docs" / "adr" / "0001-progressive-two-section-plan.md"
             adr.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(ROOT / "docs" / "adr" / "0001-progressive-two-section-plan.md", adr)
@@ -817,25 +790,16 @@ class TestValidationAndRelease(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
 
-            # 1. Removing zed_preview.py reference from SKILL.md fails audit
-            r1 = base / "prev-skill"
-            self._copy_tracked_repo(r1)
-            skill = r1 / "SKILL.md"
-            skill.write_text(skill.read_text(encoding="utf-8").replace("zed_preview.py", "removed"), encoding="utf-8")
-            res1 = self._run_repo_audit(r1)
-            self.assertNotEqual(res1.returncode, 0)
-            self.assertIn("SKILL.md", res1.stderr)
-            self.assertIn("local preview", res1.stderr.lower())
-
-            # 2. Removing zed-preview.json reference from references/outputs.md fails audit
-            r2 = base / "prev-outputs"
-            self._copy_tracked_repo(r2)
-            outputs = r2 / "references" / "outputs.md"
-            outputs.write_text(outputs.read_text(encoding="utf-8").replace("zed-preview.json", "removed.json"), encoding="utf-8")
-            res2 = self._run_repo_audit(r2)
-            self.assertNotEqual(res2.returncode, 0)
-            self.assertIn("references/outputs.md", res2.stderr)
-            self.assertIn("local preview", res2.stderr.lower())
+            for rel in ("SKILL.md", "references/outputs.md"):
+                for marker in ("zed_preview.py", "zed-preview.json"):
+                    with self.subTest(rel=rel, marker=marker):
+                        repo = base / (Path(rel).stem + marker)
+                        self._copy_tracked_repo(repo)
+                        target = repo / rel
+                        target.write_text(target.read_text(encoding="utf-8").replace(marker, "removed"), encoding="utf-8")
+                        result = self._run_repo_audit(repo)
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertIn(f"{rel}: local preview gate contract violation (missing required reference {marker!r})", result.stderr)
 
             # 3. Reintroducing checklist.py undo workflow in references/outputs.md fails audit
             r3 = base / "prev-undo"

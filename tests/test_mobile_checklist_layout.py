@@ -139,9 +139,10 @@ class TestMobileWrappedTaskLayout(unittest.TestCase):
             )
             self.assertIn(expected_t01, mobile_txt)
 
-            # Long task header wraps cleanly while path stays intact verbatim (keeping [ / ]).
-            long_path = "Courses/Semester 2/Algorithms and Data Structures/Course 02 [Trees].pdf"
-            self.assertIn(f"  {long_path}\n  pp. 3–4", mobile_txt)
+            self.assertIn("  Courses/Semester 2/\n    Algorithms and Data Structures/\n"
+                          "    Course 02 [Trees].pdf\n  pp. 3–4", mobile_txt)
+            self.assertFalse(progress.parse_checklist_progress(mobile_txt)["notes"])
+            self.assertTrue(checklist.validate_module_parity(outputs["Architecture plan.md"], mobile_txt)["ok"])
             self.assertIn(
                 "[ ] T02 Read — Worked Example 2.4: Two's\n"
                 "    complement\n"
@@ -169,12 +170,27 @@ class TestMobileWrappedTaskLayout(unittest.TestCase):
                 mobile_txt,
             )
 
-            # All task header and locator lines stay within 44 characters (only intact file path may exceed).
+            # All task header and locator lines stay within 44 characters (only an indivisible filename may exceed).
             for line in mobile_txt.splitlines():
-                if line.strip() == long_path:
-                    continue
                 if line.startswith(("[ ] T", "[x] T", "    ", "  pp.", "  p.", "  ص.")):
                     self.assertLessEqual(len(line), _WRAP_LIMIT, f"Line exceeds {_WRAP_LIMIT} chars ({len(line)}): {line!r}")
+
+    def test_overwidth_basename_is_literal_and_path_round_trips(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            course_map, products, profile = _make_course_fixture(root)
+            name = "Course [01] " + "A" * 46 + ".pdf"
+            (root / "Courses" / name).write_bytes(b"%PDF-1.4")
+            course_map["topics"][0]["passages"][0]["locator"] = "Courses/" + name
+            plan = synthesis.build_study_plan(products, course_map=course_map, profile=profile)
+            outputs, _ = checklist.render_module_outputs(module_name="Architecture", study_plan=plan,
+                                                         synthesis_products=products, root=root)
+            mobile = outputs["Architecture plan mobile.txt"]
+            self.assertIn("  Courses/\n    " + name + "\n", mobile)
+            self.assertFalse(progress.parse_checklist_progress(mobile)["notes"])
+            self.assertTrue(checklist.validate_module_parity(outputs["Architecture plan.md"], mobile)["ok"])
+            self.assertFalse(checklist.validate_module_parity(outputs["Architecture plan.md"],
+                                                             mobile.replace(name, "Other.pdf"))["ok"])
 
     def test_mobile_wraps_prose_headings_recurrence_callouts_milestone_and_gaps_in_en_fr_ar(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -554,7 +570,7 @@ class TestMobileWrappedTaskLayout(unittest.TestCase):
                 }
             ]
             plan = synthesis.build_study_plan(products, course_map=course_map, profile=profile, root=root, write=True)
-            review_for_publication(root)
+            review_for_publication(root, plan)
             pub = checklist.publish_module_outputs(
                 root,
                 module_name="Architecture",
@@ -572,13 +588,14 @@ class TestMobileWrappedTaskLayout(unittest.TestCase):
                 "  pp. 9–12\n  Note — Redo binary conversion table\n    without peeking\n",
                 1,
             )
+            mob_edited = mob_edited.replace("  Courses/Course 01", "  Review/Other.pdf\n  Courses/Course 01", 1)
             mob_path.write_text(mob_edited, encoding="utf-8")
 
             imp = progress.apply_import(root)
             self.assertEqual(set(imp["merged_checked"]), {"T01", "T04"})
-            self.assertEqual(imp["notes"], {"T01": ["Redo binary conversion table without peeking"]})
+            self.assertEqual(imp["notes"], {"T01": ["Review/Other.pdf", "Redo binary conversion table without peeking"]})
 
-            review_for_publication(root)
+            review_for_publication(root, plan)
             pub2 = checklist.publish_module_outputs(
                 root,
                 module_name="Architecture",
@@ -591,13 +608,19 @@ class TestMobileWrappedTaskLayout(unittest.TestCase):
             self.assertIn("- [x] T01 ", plan_md2)
             self.assertIn("- [x] T04 ", plan_md2)
             self.assertIn("Redo binary conversion table without peeking", plan_md2)
+            self.assertIn("Review/Other.pdf", plan_md2)
             self.assertIs(progress.parse_essential_milestone_checked(plan_md2), True)
             self.assertIs(progress.parse_essential_milestone_checked(mob_txt2), True)
             self.assertTrue(checklist.validate_module_parity(plan_md2, mob_txt2)["ok"])
             for ln in mob_txt2.splitlines():
-                if "Courses/Semester 2/" in ln:
-                    continue
                 self.assertLessEqual(len(ln), _WRAP_LIMIT, f"Line exceeds {_WRAP_LIMIT}: {ln!r}")
+
+    def test_filename_note_on_either_side_of_generated_reference(self) -> None:
+        for lines in (["Check Course 01.pdf", "Courses/Actual.pdf"],
+                      ["Courses/Actual.pdf", "Check Course 01.pdf"]):
+            text = "[x] T01 Read — Examples\n  " + "\n  ".join(lines) + "\n  p. 2"
+            self.assertEqual(progress.parse_checklist_progress(text)["notes"],
+                             {"T01": ["Check Course 01.pdf"]})
 
     def test_unprefixed_student_notes_mentioning_filenames_or_exercises_are_preserved_without_importing_generated_lines(self) -> None:
         wrapped_mobile = (

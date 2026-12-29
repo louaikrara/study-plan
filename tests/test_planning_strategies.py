@@ -7,6 +7,7 @@ import unittest
 from pathlib import Path
 
 from scripts import curriculum, evidence, intake, review_flow, subject_state, synthesis
+from tests.publication_fixture import READING_AUDIT
 from tests.sim_host import FakeClock, SimulatedHost
 
 
@@ -997,6 +998,7 @@ class TestBudgetFreePlanningAndReviewFlow(unittest.TestCase):
 
             # 4. Budget-free review findings (no time_cut required!) & parent adjudication (no time_tradeoff or daily_totals!)
             review_out = {
+                "reading_minimality_audit": READING_AUDIT,
                 "findings": [
                     {
                         "id": "R1",
@@ -1110,6 +1112,7 @@ class TestBudgetFreePlanningAndReviewFlow(unittest.TestCase):
             # Major rewrite adjudication routes back to fresh matching planner
             intake.init_approval_gates(root, execution="autonomous", revision=1)
             review_out = {
+                "reading_minimality_audit": READING_AUDIT,
                 "findings": [
                     {
                         "id": "R-MAJ",

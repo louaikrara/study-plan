@@ -360,7 +360,7 @@ class TestModulePublication(unittest.TestCase):
             plan = synthesis.build_study_plan(products, course_map=course)
             base = subject_state.ensure_state_dir(root)
             subject_state.StateManifest(root).init(subject_name="POO")
-            review_for_publication(root)
+            review_for_publication(root, plan)
 
             def publish():
                 return checklist.publish_module_outputs(root, module_name="POO", study_plan=plan,
@@ -379,10 +379,15 @@ class TestModulePublication(unittest.TestCase):
                 route = review_flow.decide_final_check_route(policy, risk_signals=profile["risk_signals"])
                 review_flow.record_final_check_outcome(root, route_decision=route, outcome="passed")
                 self.assertTrue(publish()["ok"])
+            record = json.loads((base / "planning/decisions.json").read_text())
+            del record["reading_minimality_audit"]["shorten_passage"]
+            subject_state.atomic_write_json(base / "planning/decisions.json", record)
+            with self.assertRaisesRegex(ValueError, "shorten_passage"):
+                publish()
             (base / "planning/decisions.json").unlink()
             with self.assertRaisesRegex(ValueError, "draft review"):
                 publish()
-            review_for_publication(root)
+            review_for_publication(root, plan)
             subject_state.StateManifest(root).update(gate_revision=2)
             with self.assertRaisesRegex(ValueError, "revision"):
                 publish()
@@ -395,7 +400,7 @@ class TestModulePublication(unittest.TestCase):
             base = subject_state.ensure_state_dir(root)
             subject_state.atomic_write_json(base / "tasks.json", {"tasks": [
                 {"id": "T01", "checked": True, "title": "Vectors", "notes": ["old note"]}]})
-            review_for_publication(root)
+            review_for_publication(root, plan)
             for _ in range(2):
                 checklist.publish_module_outputs(root, module_name="POO", study_plan=plan,
                                                  synthesis_products=products)
@@ -412,7 +417,7 @@ class TestModulePublication(unittest.TestCase):
             inventory.scan_inventory(root, write=True)
             target = root / "POO exam patterns.md"
             target.write_text("student work")
-            review_for_publication(root)
+            review_for_publication(root, plan)
             with self.assertRaises(subject_state.LocatorCollisionError):
                 checklist.publish_module_outputs(root, module_name="POO", study_plan=plan,
                                                  synthesis_products=products)
@@ -443,7 +448,7 @@ class TestModulePublication(unittest.TestCase):
             course_path = root / "Courses/Course 03 [OOP] — محاضرة.pdf"
             orig_bytes = course_path.read_bytes()
 
-            review_for_publication(root)
+            review_for_publication(root, plan_data)
             result = checklist.publish_module_outputs(
                 root,
                 module_name="POO",
@@ -534,7 +539,7 @@ class TestModulePublication(unittest.TestCase):
             plan_data = synthesis.build_study_plan(
                 products, strategy="80/20", course_map=course_map, profile=profile
             )
-            review_for_publication(root)
+            review_for_publication(root, plan_data)
             res = checklist.publish_module_outputs(
                 root,
                 module_name="Algèbre",
@@ -558,7 +563,7 @@ class TestModulePublication(unittest.TestCase):
             plan_data = synthesis.build_study_plan(
                 products, strategy="80/20", course_map=course_map, profile=profile
             )
-            review_for_publication(root)
+            review_for_publication(root, plan_data)
             res = checklist.publish_module_outputs(
                 root,
                 module_name="POO",
@@ -615,7 +620,7 @@ class TestModulePublication(unittest.TestCase):
             unowned_plan = root / "STUDY_PLAN.md"
             unowned_plan.write_text("# My own unrelated notes\n", encoding="utf-8")
 
-            review_for_publication(root)
+            review_for_publication(root, plan_data)
             res = checklist.publish_module_outputs(
                 root,
                 module_name="POO",
@@ -663,7 +668,7 @@ class TestModulePublication(unittest.TestCase):
                 "locator": "Courses/DoesNotExist.pdf",
                 "pages": [3, 5],
                 "prerequisites": [],
-                "td_links": [],
+                "td_links": [{"td_id": "practice", "locator": "Courses/DoesNotExist.pdf", "exercise": "Trace a stream"}],
             })
             plan_data = synthesis.build_study_plan(
                 products,
@@ -680,7 +685,7 @@ class TestModulePublication(unittest.TestCase):
             for key, fname in synthesis.SYNTHESIS_FILENAMES.items():
                 (state_dir / "synthesis" / fname).write_text(json.dumps(products[key]), encoding="utf-8")
 
-            review_for_publication(root)
+            review_for_publication(root, plan_data)
             proc = subprocess.run(
                 [sys.executable, "scripts/checklist.py", "publish-module", "--root", str(root)],
                 cwd=Path(__file__).resolve().parent.parent,
@@ -715,7 +720,7 @@ class TestModulePublication(unittest.TestCase):
                 profile=profile,
             )
             # First publish with exams -> 3 files
-            review_for_publication(root)
+            review_for_publication(root, plan_data)
             res1 = checklist.publish_module_outputs(
                 root,
                 module_name="البرمجة [S2]",
@@ -761,7 +766,7 @@ class TestModulePublication(unittest.TestCase):
             no_exam_plan = synthesis.build_study_plan(
                 no_exam_products, strategy="80/20", course_map=course_map, profile=profile
             )
-            review_for_publication(root)
+            review_for_publication(root, no_exam_plan)
             res2 = checklist.publish_module_outputs(
                 root,
                 module_name="البرمجة [S2]",
@@ -874,7 +879,7 @@ class TestModulePublication(unittest.TestCase):
             subject_state.atomic_write_json(state_dir / "planning" / "study-plan.json", small_plan)
             for key, fname in synthesis.SYNTHESIS_FILENAMES.items():
                 subject_state.atomic_write_json(state_dir / "synthesis" / fname, small_syn[key])
-            review_for_publication(root)
+            review_for_publication(root, small_plan)
             all_s1_ids = [t["id"] for t in small_plan["tasks"]]
             checklist.publish_module_outputs(
                 root,
@@ -896,7 +901,7 @@ class TestModulePublication(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
-            review_for_publication(root)
+            review_for_publication(root, small_plan)
             pub_checked = checklist.publish_module_outputs(
                 root,
                 module_name="POO",
@@ -921,7 +926,7 @@ class TestModulePublication(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
-            review_for_publication(root)
+            review_for_publication(root, small_plan)
             checklist.publish_module_outputs(
                 root,
                 module_name="POO",

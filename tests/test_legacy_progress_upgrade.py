@@ -124,7 +124,7 @@ class TestLegacyBidiStrippingOnUpgrade(unittest.TestCase):
             parsed_txt = progress.parse_checklist_progress((root / "Algos plan mobile.txt").read_text(encoding="utf-8"))
             _assert_zero_bidi(self, json.dumps(parsed_txt["notes"], ensure_ascii=False), "parsed_txt")
 
-            review_for_publication(root)
+            review_for_publication(root, plan)
             pub = checklist.publish_module_outputs(
                 root, module_name="Algos", study_plan=plan, synthesis_products=syn
             )
@@ -203,7 +203,7 @@ class TestOnDiskProgressAuthority(unittest.TestCase):
             _cm, syn, profile, plan = self._build_poo_subject(root)
             t1, t2, t3 = [t["id"] for t in plan["tasks"]]
 
-            review_for_publication(root)
+            review_for_publication(root, plan)
             pub1 = checklist.publish_module_outputs(
                 root,
                 module_name="POO",
@@ -242,7 +242,7 @@ class TestOnDiskProgressAuthority(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            review_for_publication(root)
+            review_for_publication(root, plan)
             pub2 = checklist.publish_module_outputs(
                 root, module_name="POO", study_plan=plan, synthesis_products=syn
             )
@@ -272,7 +272,7 @@ class TestOnDiskProgressAuthority(unittest.TestCase):
             bridge_id = next(t["id"] for t in plan1["tasks"] if t["kind"] == "bridging")
             td_id = next(t["id"] for t in plan1["tasks"] if t["kind"] == "td_tp")
 
-            review_for_publication(root)
+            review_for_publication(root, plan1)
             checklist.publish_module_outputs(
                 root,
                 module_name="POO",
@@ -369,7 +369,7 @@ class TestLegacyCustomLanguageMigration(unittest.TestCase):
                 if raw_lang == "custom":
                     self.assertTrue(res["disclosure"])
                 if mix:
-                    self.assertTrue(res["dropped_mix_instructions"])
+                    self.assertIs(res["dropped_mix_instructions"], exp_resolved)
 
     def test_intake_silently_resolves_legacy_custom_language_and_prompts_only_when_unresolvable(self) -> None:
         inv = {"files": {}}
@@ -428,7 +428,7 @@ class TestLegacyCustomLanguageMigration(unittest.TestCase):
                         "pages": [1, 3],
                         "prerequisites": [],
                         "emphasized": True,
-                        "td_links": [],
+                        "td_links": [{"td_id": "practice", "locator": course_rel, "exercise": "Trace a recursive call"}],
                     }
                 ],
             }
@@ -462,7 +462,19 @@ class TestLegacyCustomLanguageMigration(unittest.TestCase):
             loaded_inputs = checklist.load_module_inputs(state_dir, "Algos")
             self.assertEqual(loaded_inputs["output_language"], "arabic")
 
-            review_for_publication(root)
+            review_for_publication(root, stale_plan)
+            unresolved = {**legacy_profile, "language_mix_instructions": "as discussed in class"}
+            subject_state.atomic_write_json(state_dir / "student-profile.json", unresolved)
+            with self.assertRaisesRegex(ValueError, "choose a standalone"):
+                synthesis.build_study_plan(syn, course_map=cm, profile=unresolved, root=root, write=True)
+            with self.assertRaisesRegex(ValueError, "choose a standalone"):
+                synthesis.build_study_plan(syn, course_map=cm, root=root, write=True)
+            with self.assertRaisesRegex(ValueError, "choose a standalone"):
+                checklist.publish_module_outputs(root, module_name="Algos", study_plan=stale_plan, synthesis_products=syn)
+            self.assertFalse((root / "Algos plan.md").exists())
+            self.assertEqual(json.loads((state_dir / "student-profile.json").read_text()), unresolved)
+            self.assertEqual(json.loads((state_dir / "planning/study-plan.json").read_text()), stale_plan)
+            subject_state.atomic_write_json(state_dir / "student-profile.json", legacy_profile)
             pub = checklist.publish_module_outputs(
                 root, module_name="Algos", study_plan=stale_plan, synthesis_products=syn
             )
@@ -513,7 +525,7 @@ def _linear_algebra_course_and_evidence(root: Path) -> tuple[dict, dict]:
                 "pages": None,
                 "prerequisites": ["vectors"],
                 "emphasized": False,
-                "td_links": [],
+                "td_links": [{"td_id": "practice", "locator": "notes/ch 2 — matrices.md", "exercise": "Multiply two matrices"}],
             },
         ],
     }
@@ -609,7 +621,7 @@ class TestLegacyFixtureUpgrades(unittest.TestCase):
             cm, syn = _linear_algebra_course_and_evidence(root)
             profile = json.loads((state_dir / "student-profile.json").read_text(encoding="utf-8"))
             plan = synthesis.build_study_plan(syn, course_map=cm, profile=profile, root=root, write=True)
-            review_for_publication(root)
+            review_for_publication(root, plan)
             pub = checklist.publish_module_outputs(
                 root, module_name="Linear algebra", study_plan=plan, synthesis_products=syn
             )
@@ -709,7 +721,7 @@ class TestLegacyFixtureUpgrades(unittest.TestCase):
 
             cm, syn = _linear_algebra_course_and_evidence(root)
             plan = synthesis.build_study_plan(syn, course_map=cm, profile=profile, root=root, write=True)
-            review_for_publication(root)
+            review_for_publication(root, plan)
             pub = checklist.publish_module_outputs(
                 root, module_name="Linear algebra", study_plan=plan, synthesis_products=syn
             )
@@ -958,7 +970,7 @@ class TestLegacyFixtureUpgrades(unittest.TestCase):
             self.assertEqual(rebuilt["optional_topics"][0]["order"], 2)
             self.assertEqual(rebuilt["optional_topics"][0]["prerequisites"], [])
 
-            review_for_publication(root)
+            review_for_publication(root, rebuilt)
             pub = checklist.publish_module_outputs(
                 root, module_name="POO", study_plan=rebuilt, synthesis_products=syn
             )

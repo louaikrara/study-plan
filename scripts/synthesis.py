@@ -3294,12 +3294,9 @@ def render_module_exam_patterns_md(
         raise ValueError("Cannot render exam patterns report when no past papers are available.")
 
     raw_lang = output_language if output_language is not None else tp.get("output_language")
-    legacy_lang = markdown_lint.resolve_legacy_language(
+    lang_cfg = markdown_lint.rendering_language(
         raw_lang,
         language_mix_instructions or tp.get("language_mix_instructions"),
-    )
-    lang_cfg = markdown_lint.resolve_language_config(
-        legacy_lang["language"] if legacy_lang["resolved"] else raw_lang,
     )
     base_lang = lang_cfg["base"]
     tx = _REPORT_TEXT[base_lang]
@@ -3711,6 +3708,22 @@ def _extract_passage_label(item: dict[str, Any], fallback: str = "") -> str:
     return " ".join(fallback.split()).strip() if fallback else ""
 
 
+def reading_evidence_complete(task_id: str, entry: dict[str, Any], live_ids: set[str]) -> bool:
+    """Reject missing dependencies and boilerplate from earlier draft generators."""
+    needed = entry.get("needed_by_task_ids")
+    raw = entry.get("without_it")
+    if not isinstance(raw, str):
+        return False
+    reason = " ".join(raw.split()).casefold().rstrip(".!")
+    return bool(
+        isinstance(needed, list) and needed
+        and all(isinstance(dep, str) and dep != task_id and dep in live_ids for dep in needed)
+        and len(reason) >= 8 and reason not in {"placeholder", "required", "necessary", "to be determined", "looks good", "all checked", "no issues"}
+        and not reason.startswith(("no dependent task identified", "reviewer should verify"))
+        and "to teach the steps in" not in reason
+    )
+
+
 def _extract_raw_justification(item: dict[str, Any]) -> dict[str, Any]:
     """Read optional private reading justification fields from a passage or topic dict."""
     raw = item.get("justification") if isinstance(item.get("justification"), dict) else {}
@@ -3728,7 +3741,7 @@ def _extract_raw_justification(item: dict[str, Any]) -> dict[str, Any]:
         raw_without = item.get("without_it")
     without_it = " ".join(str(raw_without).split()).strip() if isinstance(raw_without, str) else ""
     out: dict[str, Any] = {}
-    if needed:
+    if raw_needed is not None:
         out["needed_by_task_ids"] = needed
     if without_it:
         out["without_it"] = without_it
@@ -3904,57 +3917,13 @@ def _collect_completed_task_ids(
     completed: set[str] = {
         str(x).strip() for x in (explicit_completed or ()) if isinstance(x, str) and str(x).strip()
     }
-    prof = profile if isinstance(profile, dict) else {}
-    for x in prof.get("completed") or ():
-        if isinstance(x, str) and x.strip():
-            completed.add(x.strip())
-    for rec in prof.get("completed_records") or ():
-        if isinstance(rec, dict) and isinstance(rec.get("id"), str) and rec["id"].strip():
-            completed.add(rec["id"].strip())
-    if isinstance(prev_plan, dict):
-        for list_key in ("tasks", "optional_tasks"):
-            for pt in prev_plan.get(list_key) or ():
-                if isinstance(pt, dict) and pt.get("checked") is True and isinstance(pt.get("id"), str):
-                    completed.add(pt["id"].strip())
-        for blk_key in ("core_topics", "optional_topics"):
-            for blk in prev_plan.get(blk_key) or ():
-                if isinstance(blk, dict):
-                    for pt in blk.get("tasks") or ():
-                        if isinstance(pt, dict) and pt.get("checked") is True and isinstance(pt.get("id"), str):
-                            completed.add(pt["id"].strip())
-    if root is not None:
-        try:
-            canonical = subject_state.resolve_subject_root(root)
-            state_dir = canonical / subject_state.STATE_DIR_NAME
-            disk_prof: dict[str, Any] = {}
-            disk_prof_path = state_dir / "student-profile.json"
-            if disk_prof_path.is_file():
-                loaded_prof = json.loads(disk_prof_path.read_text(encoding="utf-8"))
-                if isinstance(loaded_prof, dict):
-                    disk_prof = loaded_prof
-            merged_prof = {**disk_prof, **prof}
-            existing_disk = [
-                p for p in progress._discover_checklist_paths(canonical, state_dir, merged_prof) if p.is_file()
-            ]
-            if existing_disk:
-                on_disk_task_ids: set[str] = set()
-                on_disk_checked: set[str] = set()
-                for p in existing_disk:
-                    parsed = progress.parse_checklist_progress(p.read_text(encoding="utf-8-sig"))
-                    on_disk_task_ids.update(str(tid).strip() for tid in parsed.get("task_ids") or () if str(tid).strip())
-                    on_disk_checked.update(str(tid).strip() for tid in parsed.get("checked") or () if str(tid).strip())
-                completed = (completed - on_disk_task_ids) | on_disk_checked
-            else:
-                prog_path = state_dir / "progress.json"
-                if prog_path.is_file():
-                    loaded_prog = json.loads(prog_path.read_text(encoding="utf-8"))
-                    if isinstance(loaded_prog, dict):
-                        for tid in loaded_prog.get("exported_checked") or ():
-                            if isinstance(tid, str) and tid.strip():
-                                completed.add(tid.strip())
-        except (OSError, ValueError, json.JSONDecodeError):
-            pass
-    return completed
+    if root is None:
+        return completed | progress.saved_completed_ids(profile or {}, prev_plan)
+    canonical = subject_state.resolve_subject_root(root)
+    return progress.reconcile_module_progress(
+        canonical, canonical / subject_state.STATE_DIR_NAME,
+        profile_override=profile, study_plan=prev_plan, explicit_completed=completed,
+    )["checked"]
 
 
 def build_study_plan(
@@ -4796,29 +4765,19 @@ def build_study_plan(
         t_id = str(t_obj.get("id") or "").strip()
         t_tid = str(t_obj.get("topic_id") or "").strip()
         existing_just = _extract_raw_justification(t_obj)
-        needed = [
-            dep_id
-            for dep_id in (existing_just.get("needed_by_task_ids") or ())
-            if dep_id in live_task_ids and dep_id != t_id
-        ]
-        if not needed:
+        needed = existing_just.get("needed_by_task_ids")
+        if needed is not None:
+            needed = [dep for dep in needed if dep in live_task_ids and dep != t_id]
+        else:
             needed = list(non_read_ids_by_tid.get(t_tid) or ())
-        if not needed:
-            for dep_tid in dependents_by_tid.get(t_tid, ()):
-                for dep_id in all_ids_by_tid.get(dep_tid, ()):
-                    if dep_id != t_id and dep_id not in needed:
-                        needed.append(dep_id)
-        without_it = existing_just.get("without_it") or ""
-        if not without_it:
-            lbl = str(t_obj.get("passage_label") or t_obj.get("title") or t_tid).strip()
-            if needed:
-                without_it = f"Required by {', '.join(needed)} to teach the steps in {lbl} before attempting dependent tasks."
-            else:
-                without_it = f"No dependent task identified for {lbl}; reviewer should verify whether this reading can be removed."
-        just_entry: dict[str, Any] = {
-            "needed_by_task_ids": needed,
-            "without_it": without_it,
-        }
+            if not needed:
+                for dep_tid in dependents_by_tid.get(t_tid, ()):
+                    for dep_id in all_ids_by_tid.get(dep_tid, ()):
+                        if dep_id != t_id and dep_id not in needed:
+                            needed.append(dep_id)
+        just_entry = {"needed_by_task_ids": needed, "without_it": existing_just.get("without_it", "")}
+        if not reading_evidence_complete(t_id, just_entry, live_task_ids):
+            just_entry["requires_resolution"] = True
         t_obj["justification"] = just_entry
         if t_id:
             reading_justifications[t_id] = copy.deepcopy(just_entry)
@@ -4832,12 +4791,13 @@ def build_study_plan(
                 str(cg.get("detail") or cg.get("kind") or "coverage gap"), count=cg.get("count"),
             )
 
-    legacy_lang = markdown_lint.resolve_legacy_language(
-        (profile or {}).get("output_language"),
-        (profile or {}).get("language_mix_instructions"),
-    )
-    lang_cfg = markdown_lint.resolve_language_config(
-        legacy_lang["language"] if legacy_lang["resolved"] else (profile or {}).get("output_language"),
+    language_profile = profile or {}
+    if root is not None and not language_profile.get("output_language"):
+        saved_profile = subject_state.resolve_subject_root(root) / subject_state.STATE_DIR_NAME / "student-profile.json"
+        if saved_profile.is_file():
+            language_profile = json.loads(saved_profile.read_text(encoding="utf-8-sig"))
+    lang_cfg = markdown_lint.rendering_language(
+        language_profile.get("output_language"), language_profile.get("language_mix_instructions"),
     )
     for gap in gaps:
         localized = gap_detail(gap, lang_cfg["base"])
@@ -4885,8 +4845,8 @@ def build_study_plan(
         plan["mastered_topics"] = mastered_raw
     if skipped_mastered_topics:
         plan["skipped_mastered_topics"] = skipped_mastered_topics
-    if legacy_lang["disclosure"]:
-        plan["language_migration_disclosure"] = legacy_lang["disclosure"]
+    if lang_cfg["disclosure"]:
+        plan["language_migration_disclosure"] = lang_cfg["disclosure"]
 
     if write and root is not None:
         canonical_root = subject_state.resolve_subject_root(root)

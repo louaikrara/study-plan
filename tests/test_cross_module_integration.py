@@ -124,6 +124,8 @@ class TestStudyPlanWorkflow(unittest.TestCase):
         self.assertEqual(host.peak_concurrency, 2)
         self.assertEqual(len(returns), int(mixed))
         course = curriculum.reconcile_material_findings(root, inventory=inv, write=True)
+        course["topics"][0]["without_it"] = "Without row reduction the student cannot count pivots to compute rank in TD 1."
+        subject_state.atomic_write_json(state / "course-map.json", course)
         approve("course_map")
         reconciled = evidence.reconcile_stage2(returns, inventory=inv, course_map=course, root=root, write=True)
         products = synthesis.synthesize_evidence(reconciled, course_map=course, profile=profile, root=root, write=True)
@@ -175,7 +177,9 @@ class TestStudyPlanWorkflow(unittest.TestCase):
         bundle = review_flow.prepare_reviewer_bundle(
             root, draft=draft, student_requirements=profile, course_map=course, evidence_products=products,
             raw_subparts=reconciled["question_bank"], planner_context_id=dispatch["context_id"], write=True)
+        from tests.publication_fixture import READING_AUDIT
         review = receive("reviewer", settings["resolved_roles"]["reviewer"]["resolved"], bundle, {
+            "reading_minimality_audit": READING_AUDIT,
             "findings": [], "checked_evidence": [{"target": "rank", "ref": "TD 1 p. 1",
                                                  "check": "Rank exercise follows reading"}],
         })
@@ -398,7 +402,7 @@ class TestStudyPlanWorkflow(unittest.TestCase):
             products = synthesis.synthesize_evidence(reconciled, course_map=course_map, profile=profile, root=root, write=True)
             freq_before = json.loads(json.dumps(products["frequency_matrix"]))
             plan1 = synthesis.build_study_plan(products, course_map=course_map, profile=profile, root=root, write=True)
-            review_for_publication(root)
+            review_for_publication(root, plan1)
             pub1 = checklist.publish_module_outputs(root, module_name="Trees", study_plan=plan1, synthesis_products=products)
             self.assertTrue(pub1["ok"])
 
@@ -434,7 +438,7 @@ class TestStudyPlanWorkflow(unittest.TestCase):
                 products, course_map=course_map, profile=profile2, previous_plan=plan1, root=root, write=True
             )
             self.assertEqual(products["frequency_matrix"], freq_before)
-            review_for_publication(root)
+            review_for_publication(root, plan2)
             pub2 = checklist.publish_module_outputs(root, module_name="Trees", study_plan=plan2, synthesis_products=products)
             plan_md2 = (root / "Trees plan.md").read_text(encoding="utf-8")
             self.assertIn(t_read_id, pub2["preserved_checked"])
@@ -658,7 +662,7 @@ class TestStudyPlanWorkflow(unittest.TestCase):
                 json.dumps(next(b["recurrence"] for b in plan1["core_topics"] if b["topic_id"] == "binary_rep"))
             )
 
-            review_for_publication(root)
+            review_for_publication(root, plan1)
             pub1 = checklist.publish_module_outputs(
                 root, module_name="Architecture", study_plan=plan1, synthesis_products=products
             )
@@ -788,7 +792,7 @@ class TestStudyPlanWorkflow(unittest.TestCase):
             self.assertEqual(rec_after, rec_before)
 
             # Republish and verify desktop/mobile outputs, parity, inline gap, and zero leakage.
-            review_for_publication(root)
+            review_for_publication(root, plan2)
             pub2 = checklist.publish_module_outputs(
                 root, module_name="Architecture", study_plan=plan2, synthesis_products=products
             )
@@ -972,7 +976,7 @@ class TestStudyPlanWorkflow(unittest.TestCase):
                 any(g.get("kind") == "missing_reading_evidence" for g in rebuilt["gaps"])
             )
 
-            review_for_publication(root)
+            review_for_publication(root, rebuilt)
             pub = checklist.publish_module_outputs(
                 root, module_name="Architecture", study_plan=rebuilt, synthesis_products=products
             )
