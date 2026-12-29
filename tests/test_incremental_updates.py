@@ -1323,5 +1323,296 @@ class TestUpdatesCli(unittest.TestCase):
             self.assertIn("Attempt T02.", (root / ".exam-prep" / "HANDOFF.md").read_text(encoding="utf-8"))
 
 
+class TestIncrementalVerifiedReuse(unittest.TestCase):
+    def test_reuses_only_verified_matching_hash_and_schema_and_reaudits_dependents(self) -> None:
+        from scripts import review_flow, updates
+
+        schema_v1 = {"version": "1.2.0", "fields": ["question_type", "topic_id", "source_locator"]}
+        schema_d1 = review_flow.semantic_sha256(schema_v1)
+        schema_d2 = review_flow.semantic_sha256({**schema_v1, "fields": [*schema_v1["fields"], "difficulty"]})
+
+        previous_slices = [
+            {
+                "slice_id": "s-unchanged",
+                "locator": "Courses/ch1.pdf",
+                "page_range": [1, 10],
+                "content_hash": "a" * 64,
+                "schema_digest": schema_d1,
+                "verified": True,
+                "topic_ids": ["TOP01"],
+                "task_ids": ["T01"],
+            },
+            {
+                "slice_id": "s-renamed",
+                "locator": "Courses/old-ch2.pdf",
+                "page_range": [1, 5],
+                "content_hash": "b" * 64,
+                "schema_digest": schema_d1,
+                "verification_status": "verified",
+                "topic_ids": ["TOP02"],
+                "task_ids": ["T02"],
+            },
+            {
+                "slice_id": "s-changed",
+                "locator": "Exams/2024.pdf",
+                "page_range": [1, 4],
+                "content_hash": "c" * 64,
+                "schema_digest": schema_d1,
+                "verified": True,
+                "topic_ids": ["TOP03"],
+                "task_ids": ["T03"],
+            },
+            {
+                "slice_id": "s-schema-drift",
+                "locator": "TD/td1.pdf",
+                "page_range": [1, 3],
+                "content_hash": "d" * 64,
+                "schema_digest": schema_d1,
+                "verified": True,
+                "topic_ids": ["TOP04"],
+                "task_ids": ["T04"],
+            },
+            {
+                "slice_id": "s-unverified",
+                "locator": "TD/td2.pdf",
+                "page_range": [1, 2],
+                "content_hash": "e" * 64,
+                "schema_digest": schema_d1,
+                "verified": False,
+                "topic_ids": ["TOP05"],
+                "task_ids": ["T05"],
+            },
+            {
+                "slice_id": "s-removed",
+                "locator": "Exams/2020.pdf",
+                "page_range": [1, 4],
+                "content_hash": "f" * 64,
+                "schema_digest": schema_d1,
+                "verified": True,
+                "topic_ids": ["TOP06"],
+                "task_ids": ["T06"],
+            },
+            {
+                "slice_id": "s-missing-hash",
+                "locator": "TD/td3.pdf",
+                "page_range": [1, 2],
+                "content_hash": "",
+                "schema_digest": schema_d1,
+                "verified": True,
+                "topic_ids": ["TOP07"],
+                "task_ids": ["T07"],
+            },
+        ]
+        current_slices = [
+            {
+                "slice_id": "s-unchanged",
+                "locator": "Courses/ch1.pdf",
+                "page_range": [1, 10],
+                "content_hash": "a" * 64,
+                "schema_digest": schema_d1,
+                "topic_ids": ["TOP01"],
+                "task_ids": ["T01"],
+            },
+            {
+                "slice_id": "s-renamed",
+                "locator": "Courses/new-ch2.pdf",
+                "page_range": [1, 5],
+                "content_hash": "b" * 64,
+                "schema_digest": schema_d1,
+                "topic_ids": ["TOP02"],
+                "task_ids": ["T02"],
+            },
+            {
+                "slice_id": "s-changed",
+                "locator": "Exams/2024.pdf",
+                "page_range": [1, 4],
+                "content_hash": "9" * 64,
+                "schema_digest": schema_d1,
+                "topic_ids": ["TOP03"],
+                "task_ids": ["T03"],
+            },
+            {
+                "slice_id": "s-schema-drift",
+                "locator": "TD/td1.pdf",
+                "page_range": [1, 3],
+                "content_hash": "d" * 64,
+                "schema_digest": schema_d2,
+                "topic_ids": ["TOP04"],
+                "task_ids": ["T04"],
+            },
+            {
+                "slice_id": "s-unverified",
+                "locator": "TD/td2.pdf",
+                "page_range": [1, 2],
+                "content_hash": "e" * 64,
+                "schema_digest": schema_d1,
+                "topic_ids": ["TOP05"],
+                "task_ids": ["T05"],
+            },
+            {
+                "slice_id": "s-missing-hash",
+                "locator": "TD/td3.pdf",
+                "page_range": [1, 2],
+                "content_hash": "",
+                "schema_digest": schema_d1,
+                "topic_ids": ["TOP07"],
+                "task_ids": ["T07"],
+            },
+        ]
+        study_plan = {
+            "tasks": [
+                {"id": "T01", "topic_id": "TOP01", "source_locator": "Courses/ch1.pdf", "needs": []},
+                {"id": "T02", "topic_id": "TOP02", "source_locator": "Courses/new-ch2.pdf", "needs": []},
+                {"id": "T03", "topic_id": "TOP03", "source_locator": "Exams/2024.pdf", "needs": []},
+                {"id": "T08", "topic_id": "TOP08", "source_locator": "Courses/ch8.pdf", "needs": ["T03"]},
+            ]
+        }
+        prereq_graph = {
+            "nodes": {
+                "topic:TOP01": {"id": "topic:TOP01", "kind": "topic", "topic_id": "TOP01", "prerequisites": []},
+                "topic:TOP04": {"id": "topic:TOP04", "kind": "topic", "topic_id": "TOP04", "prerequisites": []},
+                "topic:TOP09": {"id": "topic:TOP09", "kind": "topic", "topic_id": "TOP09", "prerequisites": ["topic:TOP04"]},
+            }
+        }
+
+        res = updates.plan_incremental_evidence_reuse(
+            previous_slices,
+            current_slices,
+            renamed_map={"Courses/old-ch2.pdf": "Courses/new-ch2.pdf"},
+            study_plan=study_plan,
+            prerequisite_graph=prereq_graph,
+        )
+        by_id = {s["slice_id"]: s for s in res["evidence_slices"]}
+        self.assertEqual(by_id["s-unchanged"]["status"], "reused_verified")
+        self.assertFalse(by_id["s-unchanged"]["needs_reextraction"])
+        self.assertEqual(by_id["s-renamed"]["status"], "reused_verified")
+        self.assertEqual(by_id["s-changed"]["reason"], "content_hash_changed")
+        self.assertEqual(by_id["s-schema-drift"]["reason"], "schema_digest_changed")
+        self.assertEqual(by_id["s-unverified"]["reason"], "not_verified")
+        self.assertEqual(by_id["s-missing-hash"]["reason"], "missing_content_hash")
+        self.assertEqual({s["slice_id"] for s in res["reused_verified_slices"]}, {"s-unchanged", "s-renamed"})
+        self.assertEqual({s["slice_id"] for s in res["retired_slices"]}, {"s-removed"})
+        self.assertTrue(res["reaudit_required"])
+        self.assertEqual(res["audits_to_reaudit"], list(review_flow.REVIEW_AUDITS))
+
+        # Direct affected + transitive dependents included; unaffected TOP01/T01 and TOP02/T02 excluded.
+        self.assertTrue(
+            {"TOP03", "TOP04", "TOP05", "TOP06", "TOP07", "TOP08", "TOP09"}.issubset(set(res["affected_topics"]))
+        )
+        self.assertTrue(
+            {"T03", "T04", "T05", "T06", "T07", "T08"}.issubset(set(res["affected_tasks"]))
+        )
+        self.assertNotIn("TOP01", res["affected_topics"])
+        self.assertNotIn("T01", res["affected_tasks"])
+        self.assertNotIn("TOP02", res["affected_topics"])
+        self.assertNotIn("T02", res["affected_tasks"])
+
+        # All unchanged verified slices -> no re-audit required.
+        clean = updates.plan_incremental_evidence_reuse(
+            previous_slices[:1],
+            current_slices[:1],
+            study_plan=study_plan,
+            prerequisite_graph=prereq_graph,
+        )
+        self.assertFalse(clean["reaudit_required"])
+        self.assertEqual(clean["audits_to_reaudit"], [])
+        self.assertEqual(clean["affected_topics"], [])
+        self.assertEqual(clean["affected_tasks"], [])
+
+    def test_build_apply_and_refresh_integrate_reused_verified_and_schema_drift_escalation(self) -> None:
+        from scripts import review_flow, subject_state, updates
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "subj"
+            root.mkdir()
+            _write_subject(root)
+            _init_gated_state(root)
+
+            schema_d1 = review_flow.semantic_sha256({"schema": "v1"})
+            schema_d2 = review_flow.semantic_sha256({"schema": "v2"})
+            inv = {
+                "files": {
+                    "course-lecture.md": {"source_id": "S001", "sha256": "a" * 64, "role": "course", "status": "indexed"},
+                }
+            }
+            prev_slices = [
+                {
+                    "slice_id": "S001#p1-2",
+                    "locator": "course-lecture.md",
+                    "content_hash": "a" * 64,
+                    "schema_digest": schema_d1,
+                    "verified": True,
+                    "topic_ids": ["TOP01"],
+                    "task_ids": ["T01"],
+                },
+                {
+                    "slice_id": "S002#p1-3",
+                    "locator": "td1.pdf",
+                    "content_hash": "b" * 64,
+                    "schema_digest": schema_d1,
+                    "verified": True,
+                    "topic_ids": ["TOP02"],
+                    "task_ids": ["T02"],
+                },
+            ]
+            curr_slices = [
+                {
+                    "slice_id": "S001#p1-2",
+                    "locator": "course-lecture.md",
+                    "content_hash": "a" * 64,
+                    "schema_digest": schema_d1,
+                    "topic_ids": ["TOP01"],
+                    "task_ids": ["T01"],
+                },
+                {
+                    "slice_id": "S002#p1-3",
+                    "locator": "td1.pdf",
+                    "content_hash": "b" * 64,
+                    "schema_digest": schema_d2,
+                    "topic_ids": ["TOP02"],
+                    "task_ids": ["T02"],
+                },
+            ]
+
+            plan = updates.build_update_plan(
+                inv,
+                inv,
+                previous_slices=prev_slices,
+                current_slices=curr_slices,
+            )
+            self.assertEqual(plan["classification"], "material")
+            self.assertTrue(plan["reaudit_required"])
+            self.assertEqual({s["slice_id"] for s in plan["reused_verified_slices"]}, {"S001#p1-2"})
+            self.assertEqual({s["slice_id"] for s in plan["slices_to_extract"]}, {"S002#p1-3"})
+            self.assertIn("TOP02", plan["affected_topics"])
+            self.assertIn("T02", plan["affected_tasks"])
+            self.assertEqual(plan["audits_to_reaudit"], list(review_flow.REVIEW_AUDITS))
+
+            applied = updates.apply_update_plan(root, plan)
+            self.assertEqual(applied["approvals_reopened"], ["adjudicated_plan", "checklists"])
+            self.assertEqual({s["slice_id"] for s in applied["reused_verified_slices"]}, {"S001#p1-2"})
+            state = subject_state.StateManifest(root).load()
+            self.assertEqual(state["approvals"]["adjudicated_plan"]["status"], "pending")
+            self.assertEqual(state["approvals"]["checklists"]["status"], "invalidated")
+
+            reconciled = {
+                "assessments": [],
+                "question_bank": [],
+                "unreadable_sources": [],
+                "evidence_slices": prev_slices,
+            }
+            refreshed = updates.refresh_affected_evidence(
+                reconciled,
+                changed_locators=["td1.pdf"],
+                current_schema_digest=schema_d1,
+            )
+            self.assertEqual(len(refreshed["evidence_slices"]), 1)
+            self.assertEqual(refreshed["evidence_slices"][0]["slice_id"], "S001#p1-2")
+            self.assertEqual(refreshed["evidence_slices"][0]["status"], "reused_verified")
+            self.assertEqual(refreshed["affected_topics"], ["TOP02"])
+            self.assertEqual(refreshed["affected_tasks"], ["T02"])
+            self.assertEqual(refreshed["audits_to_reaudit"], list(review_flow.REVIEW_AUDITS))
+
+
 if __name__ == "__main__":
     unittest.main()

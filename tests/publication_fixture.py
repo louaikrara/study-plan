@@ -137,6 +137,25 @@ def review_for_publication(root, plan):
                 if tid and isinstance(plan_justs.get(tid), dict) and not r_entry.get("without_it"):
                     r_entry["without_it"] = plan_justs[tid].get("without_it", "")
             sel_path.write_text(json.dumps(sel_doc), encoding="utf-8")
+    state_doc = json.loads(state.read_text(encoding="utf-8")) if state.exists() else None
+    decisions_path = base / "planning/decisions.json"
+    if decisions_path.is_file():
+        prior_dec = json.loads(decisions_path.read_text(encoding="utf-8"))
+        if isinstance(prior_dec, dict) and prior_dec.get("revision") == revision and "reviewed_digests" in prior_dec:
+            profile_path = base / "student-profile.json"
+            prof_doc = json.loads(profile_path.read_text(encoding="utf-8")) if profile_path.is_file() else None
+            cur_digests = review_flow.compute_semantic_digests(root, study_plan=plan, profile=prof_doc)
+            if review_flow.diff_semantic_digests(prior_dec["reviewed_digests"], cur_digests):
+                revision += 1
+                if not isinstance(state_doc, dict):
+                    state_doc = {"schema_version": "1.2.0", "execution": "autonomous"}
+                state_doc["gate_revision"] = revision
+                if state_doc.get("execution") == "interactive":
+                    approvals = dict(state_doc.get("approvals") or {})
+                    for st_name in ("draft", "adjudicated_plan", "checklists"):
+                        approvals[st_name] = {"revision": revision, "status": "approved", "note": "fixture re-review"}
+                    state_doc["approvals"] = approvals
+                state.write_text(json.dumps(state_doc), encoding="utf-8")
     review_flow.record_adjudication(
         root, draft=plan, review_output={"findings": [], "audits": FIVE_AUDITS, "reading_minimality_audit": READING_AUDIT, "checked_evidence": [
             {"target": "Inheritance", "ref": "Course 03", "check": "Reading precedes practice"}

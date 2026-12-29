@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import hashlib
 import json
 import re
 import sys
@@ -20,6 +21,62 @@ except ImportError:
     import synthesis
 
 REVIEW_FLOW_SCHEMA_VERSION = "1.2.0"
+SEMANTIC_DIGEST_SCHEMA_VERSION = "1.0.0"
+PLANNING_PROFILE_FIELDS: tuple[str, ...] = (
+    "exam_guidance",
+    "excluded",
+    "exclusions",
+    "mastered_topics",
+    "output_language",
+)
+NON_SEMANTIC_KEYS: frozenset[str] = frozenset({
+    "recorded_at",
+    "created_at",
+    "updated_at",
+    "modified_at",
+    "generated_at",
+    "built_at",
+    "applied_at",
+    "validated_at",
+    "reviewed_at",
+    "verified_at",
+    "cleaned_at",
+    "started_at",
+    "finished_at",
+    "completed_at",
+    "last_checked_at",
+    "timestamp",
+    "timestamps",
+    "run_id",
+    "attempt_id",
+    "context_id",
+    "planner_context_id",
+    "reviewer_context_id",
+    "lineage_id",
+    "worker_id",
+    "elapsed_s",
+    "elapsed_seconds",
+    "duration_s",
+    "duration_seconds",
+    "wall_time_s",
+    "measured_elapsed",
+    "run_metadata",
+    "bookkeeping",
+    "host_metadata",
+    "provider_usage",
+    "recorded_by",
+    "generated_by",
+    "owner_role",
+    "revision_note",
+})
+TASK_PROGRESS_KEYS: frozenset[str] = frozenset({"checked", "notes"})
+SEMANTIC_ARTIFACT_KEYS: tuple[str, ...] = (
+    "study_plan",
+    "prerequisite_graph",
+    "selection_rationale",
+    "synthesis",
+    "profile",
+)
 PLANNING_DIR_REL = ".exam-prep/planning"
 PLANNER_DISPATCH_REL = f"{PLANNING_DIR_REL}/planner-dispatch.json"
 REVIEWER_BUNDLE_REL = f"{PLANNING_DIR_REL}/reviewer-bundle.json"
@@ -274,6 +331,422 @@ def _load_json_dict(path: Path) -> dict[str, Any] | None:
     except (OSError, ValueError, json.JSONDecodeError):
         return None
     return loaded if isinstance(loaded, dict) else None
+
+
+def _load_json_strict(path: Path, rel_label: str) -> Any:
+    if not path.is_file():
+        return None
+    try:
+        loaded = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        raise ValueError(f"Invalid JSON in {rel_label}: {exc}") from exc
+    if not isinstance(loaded, (dict, list)):
+        raise ValueError(f"Semantic artifact {rel_label} must be a JSON object or array.")
+    return loaded
+
+
+def _normalize_semantic_value(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {
+            str(k): _normalize_semantic_value(v)
+            for k, v in sorted(value.items(), key=lambda kv: str(kv[0]))
+            if str(k).strip().casefold() not in NON_SEMANTIC_KEYS
+        }
+    if isinstance(value, list):
+        return [_normalize_semantic_value(item) for item in value]
+    if isinstance(value, tuple):
+        return [_normalize_semantic_value(item) for item in value]
+    return value
+
+
+def canonical_semantic_json(payload: Any) -> str:
+    """Serialize payload canonically with timestamps and run-bookkeeping metadata removed."""
+    return json.dumps(
+        _normalize_semantic_value(payload),
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    )
+
+
+def semantic_sha256(payload: Any) -> str:
+    """Return canonical SHA-256 hex digest of payload after non-semantic normalization."""
+    return hashlib.sha256(canonical_semantic_json(payload).encode("utf-8")).hexdigest()
+
+
+def _extract_planning_profile(profile: dict[str, Any] | None) -> dict[str, Any]:
+    if not isinstance(profile, dict):
+        return {}
+    return {
+        key: profile[key]
+        for key in PLANNING_PROFILE_FIELDS
+        if key in profile and profile[key] is not None
+    }
+
+
+def _strip_study_plan_progress(value: Any) -> Any:
+    """Remove student-progress fields (checked, notes) from study-plan task objects only."""
+    if not isinstance(value, dict):
+        return value
+    cleaned = dict(value)
+    for list_key in ("tasks", "optional_tasks"):
+        if isinstance(cleaned.get(list_key), list):
+            cleaned[list_key] = [
+                {k: v for k, v in item.items() if k not in TASK_PROGRESS_KEYS}
+                if isinstance(item, dict)
+                else item
+                for item in cleaned[list_key]
+            ]
+    for group_key in ("core_topics", "optional_topics"):
+        if isinstance(cleaned.get(group_key), list):
+            cleaned[group_key] = [
+                _strip_study_plan_progress(group) if isinstance(group, dict) else group
+                for group in cleaned[group_key]
+            ]
+    return cleaned
+
+
+def _unwrap_study_plan_payload(study_plan: dict[str, Any]) -> dict[str, Any]:
+    nested = study_plan.get("study_plan")
+    return nested if isinstance(nested, dict) else study_plan
+
+
+def _combined_digest(artifacts: dict[str, str | None], synthesis_files: dict[str, str]) -> str:
+    return semantic_sha256({
+        "artifacts": artifacts,
+        "synthesis_files": synthesis_files,
+    })
+
+
+def compute_semantic_digests(
+    root: str | Path,
+    *,
+    study_plan: dict[str, Any] | None = None,
+    profile: dict[str, Any] | None = None,
+    prerequisite_graph: dict[str, Any] | None = None,
+    selection_rationale: dict[str, Any] | None = None,
+    synthesis_artifacts: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Compute canonical SHA-256 semantic digests over all planning-relevant artifacts (ADR-0005)."""
+    canonical_root = subject_state.resolve_subject_root(root)
+    state_dir = canonical_root / subject_state.STATE_DIR_NAME
+    sources: dict[str, str] = {}
+
+    disk_plan_path = state_dir / "planning" / "study-plan.json"
+    disk_plan = _load_json_strict(disk_plan_path, ".exam-prep/planning/study-plan.json")
+    if study_plan is not None:
+        if not isinstance(study_plan, dict):
+            raise ValueError("study_plan must be a dict.")
+        plan_obj = _strip_study_plan_progress(_unwrap_study_plan_payload(study_plan))
+        plan_digest: str | None = semantic_sha256(plan_obj)
+        sources["study_plan"] = (
+            "disk"
+            if isinstance(disk_plan, dict)
+            and semantic_sha256(_strip_study_plan_progress(disk_plan)) == plan_digest
+            else "inline"
+        )
+    elif disk_plan is not None:
+        plan_digest = semantic_sha256(_strip_study_plan_progress(disk_plan))
+        sources["study_plan"] = "disk"
+    else:
+        plan_digest = None
+        sources["study_plan"] = "absent"
+
+    prereq_path = canonical_root / synthesis.PREREQUISITE_GRAPH_REL
+    if prerequisite_graph is not None:
+        prereq_digest: str | None = semantic_sha256(prerequisite_graph)
+        disk_prereq = _load_json_strict(prereq_path, synthesis.PREREQUISITE_GRAPH_REL)
+        sources["prerequisite_graph"] = (
+            "disk" if disk_prereq is not None and semantic_sha256(disk_prereq) == prereq_digest else "inline"
+        )
+    else:
+        disk_prereq = _load_json_strict(prereq_path, synthesis.PREREQUISITE_GRAPH_REL)
+        prereq_digest = semantic_sha256(disk_prereq) if disk_prereq is not None else None
+        sources["prerequisite_graph"] = "disk" if disk_prereq is not None else "absent"
+
+    sel_path = canonical_root / synthesis.SELECTION_RATIONALE_REL
+    if selection_rationale is not None:
+        sel_digest: str | None = semantic_sha256(selection_rationale)
+        disk_sel = _load_json_strict(sel_path, synthesis.SELECTION_RATIONALE_REL)
+        sources["selection_rationale"] = (
+            "disk" if disk_sel is not None and semantic_sha256(disk_sel) == sel_digest else "inline"
+        )
+    else:
+        disk_sel = _load_json_strict(sel_path, synthesis.SELECTION_RATIONALE_REL)
+        sel_digest = semantic_sha256(disk_sel) if disk_sel is not None else None
+        sources["selection_rationale"] = "disk" if disk_sel is not None else "absent"
+
+    synthesis_files: dict[str, str] = {}
+    if synthesis_artifacts is not None:
+        for rel_key, payload in sorted(synthesis_artifacts.items()):
+            synthesis_files[str(rel_key)] = semantic_sha256(payload)
+        sources["synthesis"] = "inline"
+    else:
+        syn_dir = state_dir / "synthesis"
+        if syn_dir.is_dir():
+            for path in sorted(syn_dir.glob("*.json"), key=lambda p: p.name):
+                rel = f"{subject_state.STATE_DIR_NAME}/synthesis/{path.name}"
+                synthesis_files[rel] = semantic_sha256(_load_json_strict(path, rel))
+        sources["synthesis"] = "disk" if synthesis_files else "absent"
+
+    profile_path = state_dir / "student-profile.json"
+    disk_profile = _load_json_strict(profile_path, ".exam-prep/student-profile.json")
+    if profile is not None:
+        if not isinstance(profile, dict):
+            raise ValueError("profile must be a dict.")
+        profile_digest = semantic_sha256(_extract_planning_profile(profile))
+        sources["profile"] = (
+            "disk"
+            if isinstance(disk_profile, dict)
+            and semantic_sha256(_extract_planning_profile(disk_profile)) == profile_digest
+            else "inline"
+        )
+    else:
+        profile_digest = semantic_sha256(_extract_planning_profile(disk_profile if isinstance(disk_profile, dict) else {}))
+        sources["profile"] = "disk" if isinstance(disk_profile, dict) else "absent"
+
+    artifacts: dict[str, str | None] = {
+        "study_plan": plan_digest,
+        "prerequisite_graph": prereq_digest,
+        "selection_rationale": sel_digest,
+        "synthesis": semantic_sha256(synthesis_files),
+        "profile": profile_digest,
+    }
+    return {
+        "schema_version": SEMANTIC_DIGEST_SCHEMA_VERSION,
+        "algorithm": "sha256",
+        "artifacts": artifacts,
+        "synthesis_files": synthesis_files,
+        "profile_fields": list(PLANNING_PROFILE_FIELDS),
+        "sources": sources,
+        "combined_sha256": _combined_digest(artifacts, synthesis_files),
+    }
+
+
+def _dedup_drift(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    seen: set[str] = set()
+    out: list[dict[str, Any]] = []
+    for entry in entries:
+        key = str(entry.get("artifact") or "")
+        if key not in seen:
+            seen.add(key)
+            out.append(entry)
+    return out
+
+
+def _check_disk_artifact_drift(
+    expected: dict[str, Any],
+    *,
+    disk_digests: dict[str, Any],
+    keys: tuple[str, ...] = ("study_plan", "profile"),
+) -> list[dict[str, Any]]:
+    structural = _validate_digest_bundle(expected)
+    if structural:
+        return structural
+    exp_artifacts = expected["artifacts"]
+    exp_sources = expected.get("sources") if isinstance(expected.get("sources"), dict) else {}
+    disk_artifacts = disk_digests["artifacts"]
+    disk_sources = disk_digests.get("sources") if isinstance(disk_digests.get("sources"), dict) else {}
+    drift: list[dict[str, Any]] = []
+    for key in keys:
+        if exp_sources.get(key) == "disk" or disk_sources.get(key) == "disk":
+            if exp_artifacts.get(key) != disk_artifacts.get(key):
+                drift.append({
+                    "artifact": key,
+                    "expected": exp_artifacts.get(key),
+                    "actual": disk_artifacts.get(key),
+                })
+    return drift
+
+
+def _baseline_reviewed_digests(
+    canonical_root: Path,
+    *,
+    revision: int | None,
+    stage: str,
+) -> dict[str, Any] | None:
+    plan_dir = canonical_root / subject_state.STATE_DIR_NAME / "planning"
+    decisions = _load_json_dict(plan_dir / "decisions.json")
+    bundle = _load_json_dict(plan_dir / "reviewer-bundle.json")
+    dec_matches = (
+        decisions is not None
+        and "reviewed_digests" in decisions
+        and (revision is None or decisions.get("revision") == revision)
+    )
+    bundle_matches = (
+        bundle is not None
+        and "reviewed_digests" in bundle
+        and (revision is None or bundle.get("revision") == revision)
+    )
+    if stage == "adjudication":
+        if bundle_matches:
+            return bundle["reviewed_digests"]
+        if dec_matches and decisions.get("requires_rereview") is not True:
+            return decisions["reviewed_digests"]
+        return None
+    if stage == "checklists":
+        if dec_matches:
+            return decisions["reviewed_digests"]
+        if bundle_matches:
+            return bundle["reviewed_digests"]
+        return None
+    # adjudicated_plan
+    if dec_matches and decisions.get("requires_rereview") is not True:
+        return decisions["reviewed_digests"]
+    if bundle_matches:
+        return bundle["reviewed_digests"]
+    return None
+
+
+def refresh_digests_after_relink(
+    root: str | Path,
+    *,
+    pre_digests: dict[str, Any],
+    owner_role: str = "parent",
+) -> bool:
+    """Rebind persisted reviewed semantic digests after a verified lightweight locator relink."""
+    checkpoints.require_parent_writer(owner_role, "reviewed semantic digests")
+    canonical_root = subject_state.resolve_subject_root(root)
+    plan_dir = canonical_root / subject_state.STATE_DIR_NAME / "planning"
+    state = _load_json_dict(canonical_root / subject_state.STATE_DIR_NAME / "state.json") or {}
+    revision = state.get("gate_revision", 1)
+    decisions_path = plan_dir / "decisions.json"
+    bundle_path = plan_dir / "reviewer-bundle.json"
+    decisions = _load_json_dict(decisions_path)
+    bundle = _load_json_dict(bundle_path)
+    dec_matches = (
+        decisions is not None
+        and "reviewed_digests" in decisions
+        and decisions.get("revision") == revision
+    )
+    bundle_matches = (
+        bundle is not None
+        and "reviewed_digests" in bundle
+        and bundle.get("revision") == revision
+    )
+    if not dec_matches and not bundle_matches:
+        return False
+    if dec_matches and diff_semantic_digests(decisions["reviewed_digests"], pre_digests):
+        return False
+    if bundle_matches and diff_semantic_digests(bundle["reviewed_digests"], pre_digests):
+        return False
+    new_digests = compute_semantic_digests(canonical_root)
+    if dec_matches and decisions is not None:
+        decisions["reviewed_digests"] = copy.deepcopy(new_digests)
+        subject_state.atomic_write_json(decisions_path, decisions)
+    if bundle_matches and bundle is not None:
+        bundle["reviewed_digests"] = copy.deepcopy(new_digests)
+        subject_state.atomic_write_json(bundle_path, bundle)
+    return True
+
+
+def _invalidate_for_digest_drift(
+    canonical_root: Path,
+    *,
+    current_revision: int | None,
+    drift: list[dict[str, Any]],
+    owner_role: str = "parent",
+) -> str:
+    artifacts = ", ".join(dict.fromkeys(str(d.get("artifact") or "unknown") for d in drift))
+    reason = f"semantic digest drift detected in {artifacts}"
+    manifest = subject_state.StateManifest(canonical_root, owner_role=owner_role)
+    if manifest.exists():
+        state = manifest.load()
+        active_rev = state.get("gate_revision")
+        base_rev = max(
+            v for v in (current_revision, active_rev, 1)
+            if isinstance(v, int) and not isinstance(v, bool)
+        )
+        invalidate_approvals_for_revision(
+            canonical_root,
+            new_revision=base_rev + 1,
+            invalidate_from="adjudicated_plan",
+            reason=f"Automatic semantic-digest invalidation: {reason}",
+            owner_role=owner_role,
+        )
+    return reason
+
+
+def _is_valid_sha256(value: Any) -> bool:
+    return isinstance(value, str) and len(value) == 64 and all(ch in "0123456789abcdef" for ch in value)
+
+
+def _validate_digest_bundle(expected: Any) -> list[dict[str, Any]]:
+    if not isinstance(expected, dict):
+        return [{"artifact": "reviewed_digests", "reason": "missing_or_invalid_bundle"}]
+    artifacts = expected.get("artifacts")
+    syn_files = expected.get("synthesis_files")
+    combined = expected.get("combined_sha256")
+    if (
+        expected.get("algorithm") != "sha256"
+        or not isinstance(artifacts, dict)
+        or not isinstance(syn_files, dict)
+        or not _is_valid_sha256(combined)
+    ):
+        return [{"artifact": "reviewed_digests", "reason": "malformed_bundle"}]
+    for key in SEMANTIC_ARTIFACT_KEYS:
+        if key not in artifacts:
+            return [{"artifact": key, "reason": "missing_artifact_digest"}]
+        val = artifacts[key]
+        if key in {"synthesis", "profile"}:
+            if not _is_valid_sha256(val):
+                return [{"artifact": key, "reason": "invalid_artifact_digest"}]
+        elif val is not None and not _is_valid_sha256(val):
+            return [{"artifact": key, "reason": "invalid_artifact_digest"}]
+    if any(not _is_valid_sha256(v) for v in syn_files.values()):
+        return [{"artifact": "synthesis", "reason": "invalid_synthesis_file_digest"}]
+    if _combined_digest(artifacts, syn_files) != combined:
+        return [{"artifact": "reviewed_digests", "reason": "combined_sha256_mismatch"}]
+    if semantic_sha256(syn_files) != artifacts["synthesis"]:
+        return [{"artifact": "synthesis", "reason": "synthesis_digest_mismatch"}]
+    return []
+
+
+def diff_semantic_digests(
+    expected: Any,
+    current: dict[str, Any],
+    *,
+    skip_inline_keys: frozenset[str] = frozenset(),
+) -> list[dict[str, Any]]:
+    """Compare persisted reviewed semantic digests against current digests and return drift records."""
+    structural = _validate_digest_bundle(expected)
+    if structural:
+        return structural
+    exp_artifacts = expected["artifacts"]
+    cur_artifacts = current["artifacts"]
+    exp_syn = expected["synthesis_files"]
+    cur_syn = current["synthesis_files"]
+    exp_sources = expected.get("sources") if isinstance(expected.get("sources"), dict) else {}
+    cur_sources = current.get("sources") if isinstance(current.get("sources"), dict) else {}
+
+    drift: list[dict[str, Any]] = []
+    for key in SEMANTIC_ARTIFACT_KEYS:
+        if key in skip_inline_keys and exp_sources.get(key) == "inline" and cur_sources.get(key) == "absent":
+            continue
+        if key == "synthesis":
+            for rel in sorted(set(exp_syn) | set(cur_syn)):
+                if exp_syn.get(rel) != cur_syn.get(rel):
+                    drift.append({
+                        "artifact": f"synthesis:{rel}",
+                        "expected": exp_syn.get(rel),
+                        "actual": cur_syn.get(rel),
+                    })
+            if exp_artifacts.get("synthesis") != cur_artifacts.get("synthesis") and not any(
+                d["artifact"].startswith("synthesis:") for d in drift
+            ):
+                drift.append({
+                    "artifact": "synthesis",
+                    "expected": exp_artifacts.get("synthesis"),
+                    "actual": cur_artifacts.get("synthesis"),
+                })
+            continue
+        if exp_artifacts.get(key) != cur_artifacts.get(key):
+            drift.append({
+                "artifact": key,
+                "expected": exp_artifacts.get(key),
+                "actual": cur_artifacts.get(key),
+            })
+    return drift
 
 GateBlockedError = intake.GateBlockedError
 
@@ -726,6 +1199,57 @@ def assert_gate_approved(
                     f"{plan_entry.get('revision')}, expected {expected_revision}",
                 )
 
+    if resolved_stage in {"adjudicated_plan", "checklists"}:
+        plan_dir = canonical_root / subject_state.STATE_DIR_NAME / "planning"
+        decisions_doc = _load_json_dict(plan_dir / "decisions.json")
+        bundle_doc = _load_json_dict(plan_dir / "reviewer-bundle.json")
+        baseline = _baseline_reviewed_digests(
+            canonical_root, revision=expected_revision, stage=resolved_stage
+        )
+        digests_expected = bool(
+            baseline is not None
+            or (
+                decisions_doc is not None
+                and decisions_doc.get("revision") == expected_revision
+                and (
+                    state.get("requires_semantic_digests")
+                    or state.get("requires_five_audits")
+                    or decisions_doc.get("requires_semantic_digests")
+                    or decisions_doc.get("requires_five_audits")
+                    or (bundle_doc is not None and bundle_doc.get("reviewed_digests") is not None)
+                )
+            )
+        )
+        if digests_expected:
+            if baseline is None:
+                reason = _invalidate_for_digest_drift(
+                    canonical_root,
+                    current_revision=expected_revision,
+                    drift=[{"artifact": "reviewed_digests", "reason": "missing_reviewed_digests"}],
+                )
+                raise GateBlockedError(resolved_stage, reason)
+            try:
+                current_digests = compute_semantic_digests(canonical_root)
+            except ValueError as exc:
+                reason = _invalidate_for_digest_drift(
+                    canonical_root,
+                    current_revision=expected_revision,
+                    drift=[{"artifact": "semantic_artifact", "reason": str(exc)}],
+                )
+                raise GateBlockedError(resolved_stage, f"{reason}: {exc}") from exc
+            drift = diff_semantic_digests(
+                baseline,
+                current_digests,
+                skip_inline_keys=frozenset({"study_plan", "profile"}),
+            )
+            if drift:
+                reason = _invalidate_for_digest_drift(
+                    canonical_root,
+                    current_revision=expected_revision,
+                    drift=drift,
+                )
+                raise GateBlockedError(resolved_stage, reason)
+
 
 def _strip_self_eval_from_markdown(text: str) -> tuple[str, list[str]]:
     """Remove any clearly headed planner self-evaluation section from Markdown text."""
@@ -1130,6 +1654,13 @@ def prepare_reviewer_bundle(
             rm_instructions["folded_into"] = "audits.minimality"
         review_instructions["reading_minimality_audit"] = rm_instructions
 
+    profile_path = canonical_root / subject_state.STATE_DIR_NAME / "student-profile.json"
+    reviewed_digests = compute_semantic_digests(
+        canonical_root,
+        study_plan=sanitized_draft,
+        profile=None if profile_path.is_file() else student_requirements,
+    )
+
     bundle: dict[str, Any] = {
         "schema_version": REVIEW_FLOW_SCHEMA_VERSION,
         "planning_mode": "simplified" if is_simplified else "legacy",
@@ -1152,10 +1683,12 @@ def prepare_reviewer_bundle(
         "mock": None if is_simplified else (copy.deepcopy(mock) if mock is not None else None),
         "rubric": copy.deepcopy(rubric) if rubric is not None else None,
         "review_instructions": review_instructions,
+        "reviewed_digests": reviewed_digests,
         "recorded_at": _utc_now(),
     }
     if five_audits_required:
         bundle["requires_five_audits"] = True
+        bundle["requires_semantic_digests"] = True
     if is_simplified or reading_justifications:
         bundle["reading_justifications"] = reading_justifications
     if prereq_graph is not None:
@@ -1758,6 +2291,13 @@ def _render_decisions_md(record: dict[str, Any]) -> str:
             entry = record["audits"].get(audit_name)
             if isinstance(entry, dict):
                 lines.append(f"- **{audit_name}**: {entry.get('status')}")
+    if record.get("digest_drift"):
+        drifted = ", ".join(str(d.get("artifact") or "unknown") for d in record["digest_drift"])
+        lines.extend([
+            "",
+            "## Semantic Digest Invalidation",
+            f"- Auto-invalidated due to semantic digest drift in: {drifted}",
+        ])
     if not record.get("budget_free"):
         lines.extend([
             "",
@@ -1775,6 +2315,7 @@ def record_adjudication(
     review_output: dict[str, Any],
     decisions: list[dict[str, Any]],
     draft: dict[str, Any] | None = None,
+    profile: dict[str, Any] | None = None,
     daily_totals: dict[str, Any] | None = None,
     mark_totals: dict[str, Any] | None = None,
     capacities: dict[str, int | float] | None = None,
@@ -1893,12 +2434,37 @@ def record_adjudication(
             raise_on_error=False,
         )
 
+    profile_path = canonical_root / subject_state.STATE_DIR_NAME / "student-profile.json"
+    eff_profile = profile
+    if eff_profile is None and not profile_path.is_file():
+        bundle_doc = _load_json_dict(canonical_root / subject_state.STATE_DIR_NAME / "planning" / "reviewer-bundle.json")
+        if (
+            bundle_doc is not None
+            and bundle_doc.get("revision") == revision
+            and isinstance(bundle_doc.get("reviewed_digests"), dict)
+            and (bundle_doc["reviewed_digests"].get("sources") or {}).get("profile") == "inline"
+            and isinstance(bundle_doc.get("student_requirements"), dict)
+        ):
+            eff_profile = bundle_doc["student_requirements"]
+    current_digests = compute_semantic_digests(canonical_root, study_plan=context, profile=eff_profile)
+    disk_digests = compute_semantic_digests(canonical_root)
+    baseline_digests = _baseline_reviewed_digests(
+        canonical_root, revision=revision, stage="adjudication"
+    )
+    digest_drift: list[dict[str, Any]] = []
+    if baseline_digests is not None:
+        digest_drift = _dedup_drift(
+            diff_semantic_digests(baseline_digests, current_digests)
+            + _check_disk_artifact_drift(baseline_digests, disk_digests=disk_digests, keys=("study_plan", "profile"))
+        )
+    auto_invalidated = bool(digest_drift)
+
     applied_decisions = [d for d in norm_decisions if d["disposition"] in {"accept", "modify"}]
     requires_planner_rewrite = bool(
         force_major_rewrite or any(bool(d.get("major_rewrite")) for d in applied_decisions)
     )
     requires_rereview = bool(
-        requires_planner_rewrite or any(bool(d.get("material")) for d in applied_decisions)
+        requires_planner_rewrite or any(bool(d.get("material")) for d in applied_decisions) or auto_invalidated
     )
 
     if requires_planner_rewrite:
@@ -1911,7 +2477,7 @@ def record_adjudication(
         next_action = "proceed_to_plan_approval"
         target_role = None
 
-    approval_blocked = validated["all_audits_passed"] is False
+    approval_blocked = validated["all_audits_passed"] is False or auto_invalidated
     if approval_blocked and not requires_rereview:
         failing = validated["failing_audits"] or list(REVIEW_AUDITS)
         raise AdjudicationError(
@@ -1926,13 +2492,14 @@ def record_adjudication(
         if next_revision is not None
         else (revision + 1 if requires_rereview else revision)
     )
+    persisted_digests = baseline_digests if baseline_digests is not None else current_digests
 
     record: dict[str, Any] = {
         "schema_version": REVIEW_FLOW_SCHEMA_VERSION,
         "budget_free": is_budget_free,
         "revision": revision,
         "target_revision": target_revision,
-        "clean_review": validated["clean_review"],
+        "clean_review": validated["clean_review"] and not auto_invalidated,
         "decisions": norm_decisions,
         "checked_evidence": validated["checked_evidence"],
         "reading_minimality_audit": validated["reading_minimality_audit"],
@@ -1941,10 +2508,16 @@ def record_adjudication(
         "traceability": traceability,
         "requires_planner_rewrite": requires_planner_rewrite,
         "requires_rereview": requires_rereview,
+        "auto_invalidated": auto_invalidated,
+        "digest_drift": digest_drift,
+        "reviewed_digests": persisted_digests,
         "next_action": next_action,
         "target_role": target_role,
         "recorded_at": _utc_now(),
     }
+    if auto_invalidated:
+        record["current_digests"] = current_digests
+        record["approval_blocked"] = True
     if five_audits_required or validated["audits"]:
         record["audits"] = validated["audits"]
         record["all_audits_passed"] = validated["all_audits_passed"]
@@ -1952,6 +2525,7 @@ def record_adjudication(
         record["approval_blocked"] = approval_blocked
     if five_audits_required:
         record["requires_five_audits"] = True
+        record["requires_semantic_digests"] = True
 
     if write:
         plan_dir = subject_state.ensure_state_dir(canonical_root) / "planning"
@@ -1962,11 +2536,16 @@ def record_adjudication(
         manifest = subject_state.StateManifest(canonical_root, owner_role=owner_role)
         if requires_rereview and target_revision > revision and manifest.exists():
             invalidate_from = "draft" if requires_planner_rewrite else "adjudicated_plan"
+            if auto_invalidated and not requires_planner_rewrite:
+                drifted_names = ", ".join(dict.fromkeys(str(d.get("artifact") or "unknown") for d in digest_drift))
+                reason_txt = f"Automatic semantic-digest invalidation from revision {revision}: {drifted_names}"
+            else:
+                reason_txt = f"Material adjudication change from revision {revision}: {next_action}"
             invalidate_approvals_for_revision(
                 canonical_root,
                 new_revision=target_revision,
                 invalidate_from=invalidate_from,
-                reason=f"Material adjudication change from revision {revision}: {next_action}",
+                reason=reason_txt,
                 owner_role=owner_role,
             )
 
@@ -2245,6 +2824,52 @@ def require_verified_publication(base: Path, state: dict, profile: dict, plan: d
         _require_reading_evidence(plan)
     _check_prerequisite_graph_gate(base.parent, plan)
     _check_selection_rationale_gate(base.parent, plan)
+    digests_required = bool(
+        five_audits_required
+        or state.get("requires_semantic_digests")
+        or bundle.get("requires_semantic_digests")
+        or review.get("requires_semantic_digests")
+        or "reviewed_digests" in review
+        or (bundle.get("revision") == revision and "reviewed_digests" in bundle)
+    )
+    if digests_required:
+        expected_digests = review.get("reviewed_digests")
+        if not isinstance(expected_digests, dict):
+            reason = _invalidate_for_digest_drift(
+                base.parent,
+                current_revision=revision,
+                drift=[{"artifact": "reviewed_digests", "reason": "missing_reviewed_digests"}],
+            )
+            raise ValueError(f"Publication blocked: {reason}")
+        try:
+            current_digests = compute_semantic_digests(base.parent, study_plan=plan, profile=profile)
+            disk_digests = compute_semantic_digests(base.parent)
+        except ValueError as exc:
+            reason = _invalidate_for_digest_drift(
+                base.parent,
+                current_revision=revision,
+                drift=[{"artifact": "semantic_artifact", "reason": str(exc)}],
+            )
+            raise ValueError(f"Publication blocked: {reason}") from exc
+        drift = _dedup_drift(
+            diff_semantic_digests(expected_digests, current_digests)
+            + _check_disk_artifact_drift(expected_digests, disk_digests=disk_digests, keys=("study_plan", "profile"))
+        )
+        if bundle.get("revision") == revision and "reviewed_digests" in bundle:
+            bundle_drift = diff_semantic_digests(bundle.get("reviewed_digests"), expected_digests)
+            drift = _dedup_drift(
+                drift + [
+                    {**d, "artifact": f"bundle_mismatch:{d.get('artifact')}"}
+                    for d in bundle_drift
+                ]
+            )
+        if drift:
+            reason = _invalidate_for_digest_drift(
+                base.parent,
+                current_revision=revision,
+                drift=drift,
+            )
+            raise ValueError(f"Publication blocked: {reason}")
     if any(type(value) is not int or value != revision for value in (
         review.get("revision"), route.get("revision"), outcome.get("revision"), outcome.get("verified_revision")
     )):

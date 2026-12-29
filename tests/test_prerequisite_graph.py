@@ -8,7 +8,7 @@ import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
 
-from scripts import checklist, curriculum, review_flow, subject_state, synthesis
+from scripts import checklist, curriculum, intake, review_flow, subject_state, synthesis
 
 
 def _write_pdf(root: Path, rel: str) -> None:
@@ -563,7 +563,7 @@ class TestPrerequisiteGraph(unittest.TestCase):
                     decisions=[],
                     budget_free=True,
                 )
-            with self.assertRaisesRegex(ValueError, "prerequisite-graph"):
+            with self.assertRaisesRegex(review_flow.GateBlockedError, "prerequisite_graph"):
                 checklist.publish_module_outputs(
                     root,
                     module_name="Linear Algebra",
@@ -571,6 +571,11 @@ class TestPrerequisiteGraph(unittest.TestCase):
                     synthesis_products=products,
                 )
             self.assertFalse((root / "Linear Algebra plan.md").exists())
+
+            # Deleting prerequisite-graph.json automatically invalidated approvals (gate_revision bumped).
+            rev = subject_state.StateManifest(root).load()["gate_revision"]
+            self.assertEqual(rev, 2)
+            intake.approve_gate(root, "draft", revision=rev)
 
             # Corrupting prerequisite-graph.json (cycle) also blocks review and publication.
             corrupt = json.loads(valid_graph_bytes.decode("utf-8"))
@@ -585,10 +590,11 @@ class TestPrerequisiteGraph(unittest.TestCase):
                     course_map=course_map,
                     evidence_products=products,
                     raw_subparts=[],
+                    revision=rev,
                     planner_context_id=dispatch["context_id"],
                     simplified_planning=True,
                 )
-            with self.assertRaisesRegex(ValueError, "[Cc]yclic"):
+            with self.assertRaisesRegex((ValueError, review_flow.GateBlockedError), "[Cc]yclic|adjudicated_plan"):
                 checklist.publish_module_outputs(
                     root,
                     module_name="Linear Algebra",
@@ -596,8 +602,12 @@ class TestPrerequisiteGraph(unittest.TestCase):
                     synthesis_products=products,
                 )
 
-            # Restoring the valid persisted graph allows publication to succeed.
+            # Restoring the valid persisted graph and re-approving at the new revision allows publication to succeed.
             graph_path.write_bytes(valid_graph_bytes)
+            review_for_publication(root, plan)
+            rev = subject_state.StateManifest(root).load()["gate_revision"]
+            for stage in ("adjudicated_plan", "checklists"):
+                intake.approve_gate(root, stage, revision=rev)
             pub = checklist.publish_module_outputs(
                 root,
                 module_name="Linear Algebra",
