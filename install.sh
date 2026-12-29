@@ -86,6 +86,8 @@ EOF
 }
 
 LAST_BACKUP_PATH=""
+INSTALL_SUCCEEDED=0
+TMP_DIR=""
 PROGRESS_MODE="plain"
 PROGRESS_MAX_PCT=-1
 PROGRESS_LINE_ACTIVE=0
@@ -116,6 +118,10 @@ end_progress_line() {
 }
 
 run_preserving_progress() {
+  if [ "$PROGRESS_MODE" = "plain" ] || [ "$PROGRESS_LINE_ACTIVE" -eq 0 ] || [ -z "$TMP_DIR" ]; then
+    "$@"
+    return $?
+  fi
   local err_file="$TMP_DIR/cmd.err"
   local rc=0
   "$@" 2>"$err_file" || rc=$?
@@ -356,8 +362,8 @@ backup_existing() {
     dest="${BACKUP_ROOT}/${TARGET_BASE}-${label}-${TIMESTAMP}-${suffix}"
     suffix=$((suffix + 1))
   done
-  mkdir -p "$BACKUP_ROOT"
-  cp -R "$src" "$dest"
+  run_preserving_progress mkdir -p "$BACKUP_ROOT"
+  run_preserving_progress cp -R "$src" "$dest"
   LAST_BACKUP_PATH="$dest"
   if [ "$ACTION" = "uninstall" ]; then
     info "Backup saved to: $dest"
@@ -381,6 +387,18 @@ if [ "$ACTION" = "uninstall" ]; then
   exit 0
 fi
 
+cleanup() {
+  local rc=$?
+  end_progress_line
+  if [ "$rc" -ne 0 ] && [ "$INSTALL_SUCCEEDED" -eq 0 ] && [ -n "$LAST_BACKUP_PATH" ]; then
+    printf 'Backup saved to: %s\n' "$LAST_BACKUP_PATH" >&2
+  fi
+  if [ -n "$TMP_DIR" ]; then
+    rm -rf "$TMP_DIR"
+  fi
+}
+trap cleanup EXIT
+
 init_progress_mode
 HEADER_LABEL="$REF"
 if [ -n "$SOURCE_PATH" ]; then
@@ -390,11 +408,6 @@ info "study-plan installer (${HEADER_LABEL})"
 progress_update 0 "Starting..."
 
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/study-plan-install.XXXXXX")"
-cleanup() {
-  end_progress_line
-  rm -rf "$TMP_DIR"
-}
-trap cleanup EXIT
 
 find_python() {
   if command -v python3 >/dev/null 2>&1; then
@@ -518,7 +531,17 @@ else
           if [ -z "$EXPECTED" ]; then
             die "Could not find checksum entry for $ZIP_NAME in SHA256SUMS.txt"
           fi
-          ACTUAL="$(sha256_file "$TMP_DIR/$ZIP_NAME")" || die "No SHA-256 tool available; install sha256sum/shasum/python3 or pass --skip-checksum."
+          SHA_ERR_FILE="$TMP_DIR/sha.err"
+          SHA_RC=0
+          ACTUAL="$(sha256_file "$TMP_DIR/$ZIP_NAME" 2>"$SHA_ERR_FILE")" || SHA_RC=$?
+          if [ -s "$SHA_ERR_FILE" ]; then
+            end_progress_line
+            cat "$SHA_ERR_FILE" >&2
+          fi
+          rm -f "$SHA_ERR_FILE"
+          if [ "$SHA_RC" -ne 0 ]; then
+            die "No SHA-256 tool available; install sha256sum/shasum/python3 or pass --skip-checksum."
+          fi
           if [ "$ACTUAL" != "$EXPECTED" ]; then
             die "SHA-256 mismatch for $ZIP_NAME (expected $EXPECTED, got $ACTUAL)"
           fi
@@ -613,11 +636,12 @@ if [ -e "$TARGET_DIR" ]; then
     die "Target '$TARGET_DIR' exists and does not look like a study-plan installation. Pass --force to back it up and replace it, or choose another --target."
   fi
   backup_existing "$TARGET_DIR" "backup"
-  rm -rf "$TARGET_DIR"
+  run_preserving_progress rm -rf "$TARGET_DIR"
 fi
 
-mkdir -p "$PARENT_DIR"
-mv "$STAGE_DIR" "$TARGET_DIR"
+run_preserving_progress mkdir -p "$PARENT_DIR"
+run_preserving_progress mv "$STAGE_DIR" "$TARGET_DIR"
+INSTALL_SUCCEEDED=1
 
 progress_update 100 "Installed v${INSTALLED_VERSION}"
 info "Done! Open your subject folder in your agent and run: \$study-plan"

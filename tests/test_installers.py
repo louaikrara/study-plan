@@ -257,69 +257,73 @@ class TestBashInstaller(unittest.TestCase):
             self.assertNotIn("study-plan installer", r3.stdout)
 
     @staticmethod
-    def _run_in_pty(cmd: list[str], env: dict[str, str], merge_stderr: bool = True) -> tuple[int, str, str]:
+    def _utf8_tty_env(extra: dict[str, str] | None = None) -> dict[str, str]:
+        env = dict(os.environ)
+        env.pop("NO_COLOR", None)
+        env["LC_ALL"] = "C.UTF-8"
+        env["LANG"] = "C.UTF-8"
+        env["TERM"] = "xterm-256color"
+        if extra:
+            env.update(extra)
+        return env
+
+    @staticmethod
+    def _run_in_pty(cmd: list[str], env: dict[str, str]) -> tuple[int, str]:
         import errno
         import pty
         import select
         import termios
+        import time
 
         master, slave = pty.openpty()
-        attrs = termios.tcgetattr(slave)
-        attrs[1] &= ~termios.OPOST
-        termios.tcsetattr(slave, termios.TCSANOW, attrs)
-
-        stderr_target = slave if merge_stderr else subprocess.PIPE
-        proc = subprocess.Popen(
-            cmd,
-            stdin=slave,
-            stdout=slave,
-            stderr=stderr_target,
-            env=env,
-            close_fds=True,
-        )
-        os.close(slave)
-
+        slave_open = True
+        proc: subprocess.Popen[bytes] | None = None
         chunks: list[bytes] = []
-        stderr_chunks: list[bytes] = []
         try:
+            attrs = termios.tcgetattr(slave)
+            attrs[1] &= ~termios.OPOST
+            termios.tcsetattr(slave, termios.TCSANOW, attrs)
+            proc = subprocess.Popen(
+                cmd,
+                stdin=slave,
+                stdout=slave,
+                stderr=slave,
+                env=env,
+                close_fds=True,
+            )
+            os.close(slave)
+            slave_open = False
+
+            deadline = time.monotonic() + 30.0
             while True:
-                rlist = [master]
-                if not merge_stderr and proc.stderr is not None:
-                    rlist.append(proc.stderr)
-                ready, _, _ = select.select(rlist, [], [], 5.0)
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    proc.kill()
+                    raise TimeoutError(f"PTY command timed out: {cmd}")
+                ready, _, _ = select.select([master], [], [], min(remaining, 5.0))
                 if not ready:
                     if proc.poll() is not None:
                         break
                     continue
-                if master in ready:
-                    try:
-                        data = os.read(master, 4096)
-                    except OSError as exc:
-                        if exc.errno == errno.EIO:
-                            break
-                        raise
-                    if not data:
+                try:
+                    data = os.read(master, 4096)
+                except OSError as exc:
+                    if exc.errno == errno.EIO:
                         break
-                    chunks.append(data)
-                if not merge_stderr and proc.stderr is not None and proc.stderr in ready:
-                    data = os.read(proc.stderr.fileno(), 4096)
-                    if data:
-                        stderr_chunks.append(data)
-            if not merge_stderr and proc.stderr is not None:
-                rem = proc.stderr.read()
-                if rem:
-                    stderr_chunks.append(rem)
+                    raise
+                if not data:
+                    break
+                chunks.append(data)
             rc = proc.wait(timeout=10)
         finally:
+            if slave_open:
+                os.close(slave)
             os.close(master)
-            if not merge_stderr and proc.stderr is not None:
-                proc.stderr.close()
+            if proc is not None and proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
 
-        return (
-            rc,
-            b"".join(chunks).decode("utf-8", errors="replace"),
-            b"".join(stderr_chunks).decode("utf-8", errors="replace"),
-        )
+        return rc, b"".join(chunks).decode("utf-8", errors="replace")
 
     @unittest.skipIf(os.name == "nt" or shutil.which("bash") is None, "Bash installer tests run on POSIX")
     def test_tty_utf8_ascii_and_no_color_fallbacks(self) -> None:
@@ -331,12 +335,8 @@ class TestBashInstaller(unittest.TestCase):
             base = Path(tmp)
 
             # 1. Interactive UTF-8 TTY -> Unicode blocks + in-place \r updates
-            utf8_env = dict(os.environ)
-            utf8_env.pop("NO_COLOR", None)
-            utf8_env["LC_ALL"] = "C.UTF-8"
-            utf8_env["LANG"] = "C.UTF-8"
-            utf8_env["TERM"] = "xterm-256color"
-            rc, out, _ = self._run_in_pty(
+            utf8_env = self._utf8_tty_env()
+            rc, out = self._run_in_pty(
                 ["bash", str(install_sh), "--source", str(ROOT), "--target", str(base / "utf8" / "study-plan")],
                 utf8_env,
             )
@@ -354,13 +354,8 @@ class TestBashInstaller(unittest.TestCase):
             )
 
             # 2. Interactive non-UTF-8 TTY -> ASCII [#-] + in-place \r updates, no Unicode blocks
-            ascii_env = dict(os.environ)
-            ascii_env.pop("NO_COLOR", None)
-            ascii_env["LC_ALL"] = "C"
-            ascii_env["LC_CTYPE"] = "C"
-            ascii_env["LANG"] = "C"
-            ascii_env["TERM"] = "xterm"
-            rc, out, _ = self._run_in_pty(
+            ascii_env = self._utf8_tty_env({"LC_ALL": "C", "LC_CTYPE": "C", "LANG": "C", "TERM": "xterm"})
+            rc, out = self._run_in_pty(
                 ["bash", str(install_sh), "--source", str(ROOT), "--target", str(base / "ascii" / "study-plan")],
                 ascii_env,
             )
@@ -373,9 +368,8 @@ class TestBashInstaller(unittest.TestCase):
             self.assertEqual(pcts, [0, 20, 60, 80, 90, 100], repr(out))
 
             # 3. NO_COLOR=1 on UTF-8 TTY -> clean milestone lines, zero \r, no Unicode blocks
-            nocolor_env = dict(utf8_env)
-            nocolor_env["NO_COLOR"] = "1"
-            rc, out, _ = self._run_in_pty(
+            nocolor_env = self._utf8_tty_env({"NO_COLOR": "1"})
+            rc, out = self._run_in_pty(
                 ["bash", str(install_sh), "--source", str(ROOT), "--target", str(base / "nocolor" / "study-plan")],
                 nocolor_env,
             )
@@ -391,11 +385,7 @@ class TestBashInstaller(unittest.TestCase):
         install_sh = ROOT / "install.sh"
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
-            env = dict(os.environ)
-            env.pop("NO_COLOR", None)
-            env["LC_ALL"] = "C.UTF-8"
-            env["LANG"] = "C.UTF-8"
-            env["TERM"] = "xterm-256color"
+            env = self._utf8_tty_env()
 
             # 1. Warning mid-install (no python3/python on PATH)
             no_py_bin = base / "no-py-bin"
@@ -404,9 +394,8 @@ class TestBashInstaller(unittest.TestCase):
                 tool_path = shutil.which(tool)
                 if tool_path:
                     (no_py_bin / tool).symlink_to(tool_path)
-            warn_env = dict(env)
-            warn_env["PATH"] = str(no_py_bin)
-            rc, out, _ = self._run_in_pty(
+            warn_env = self._utf8_tty_env({"PATH": str(no_py_bin)})
+            rc, out = self._run_in_pty(
                 ["bash", str(install_sh), "--source", str(ROOT), "--target", str(base / "warn-target" / "study-plan")],
                 warn_env,
             )
@@ -419,7 +408,7 @@ class TestBashInstaller(unittest.TestCase):
             unrelated = base / "unrelated"
             unrelated.mkdir()
             (unrelated / "keep.txt").write_text("safe", encoding="utf-8")
-            rc, out, _ = self._run_in_pty(
+            rc, out = self._run_in_pty(
                 ["bash", str(install_sh), "--source", str(ROOT), "--target", str(unrelated)],
                 env,
             )
@@ -435,7 +424,7 @@ class TestBashInstaller(unittest.TestCase):
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(ROOT / rel, dst)
             (bad_src / "scripts" / "updates.py").write_text("def broken(:\n    pass\n", encoding="utf-8")
-            rc, out, _ = self._run_in_pty(
+            rc, out = self._run_in_pty(
                 ["bash", str(install_sh), "--source", str(bad_src), "--target", str(base / "bad-target" / "study-plan")],
                 env,
             )
@@ -444,9 +433,40 @@ class TestBashInstaller(unittest.TestCase):
             tb_idx = out.index("Traceback")
             self.assertEqual(out[tb_idx - 1], "\n", repr(out[max(0, tb_idx - 40):tb_idx + 20]))
 
+            # 4. Failed replacement after backup still reports where the backup was saved
+            import stat
+
+            target = base / "fail-replace" / "study-plan"
+            backup_dir = base / "fail-replace-backups"
+            r_init = subprocess.run(
+                ["bash", str(install_sh), "--source", str(ROOT), "--target", str(target), "--backup-dir", str(backup_dir)],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            )
+            self.assertEqual(r_init.returncode, 0, r_init.stdout + r_init.stderr)
+
+            fail_bin = base / "fail-mv-bin"
+            fail_bin.mkdir()
+            mv_stub = fail_bin / "mv"
+            mv_stub.write_text("#!/usr/bin/env bash\necho 'mv failed' >&2\nexit 1\n", encoding="utf-8")
+            mv_stub.chmod(mv_stub.stat().st_mode | stat.S_IXUSR)
+            fail_env = self._utf8_tty_env({"PATH": f"{fail_bin}:{os.environ.get('PATH', '')}"})
+            rc, out = self._run_in_pty(
+                ["bash", str(install_sh), "--source", str(ROOT), "--target", str(target), "--backup-dir", str(backup_dir)],
+                fail_env,
+            )
+            self.assertNotEqual(rc, 0, repr(out))
+            self.assertIn("\nmv failed", out, repr(out))
+            backups = list(backup_dir.iterdir())
+            self.assertEqual(len(backups), 1)
+            self.assertIn(f"Backup saved to: {backups[0]}", out, repr(out))
+
     @unittest.skipIf(os.name == "nt" or shutil.which("bash") is None, "Bash installer tests run on POSIX")
     def test_remote_six_stages_and_fallback_monotonic_progress(self) -> None:
         import re
+        import shlex
         import stat
         import tarfile
 
@@ -484,13 +504,13 @@ class TestBashInstaller(unittest.TestCase):
                 'case "$url" in\n'
                 '  *.zip)\n'
                 '    if [ "${STUB_FAIL_ZIP:-0}" = "1" ]; then exit 22; fi\n'
-                f'    cp "{zip_path}" "$out"\n'
+                f'    cp {shlex.quote(str(zip_path))} "$out"\n'
                 '    ;;\n'
                 '  *SHA256SUMS.txt)\n'
-                f'    cp "{sums_path}" "$out"\n'
+                f'    cp {shlex.quote(str(sums_path))} "$out"\n'
                 '    ;;\n'
                 '  *.tar.gz)\n'
-                f'    cp "{tar_path}" "$out"\n'
+                f'    cp {shlex.quote(str(tar_path))} "$out"\n'
                 '    ;;\n'
                 '  *) exit 22 ;;\n'
                 'esac\n',
@@ -517,13 +537,8 @@ class TestBashInstaller(unittest.TestCase):
             self._assert_matches_manifest(base / "remote" / "study-plan")
 
             # 2. Missing release ZIP -> fallback to source tarball stays monotonic (>= 20%)
-            fb_env = dict(base_env)
-            fb_env.pop("NO_COLOR", None)
-            fb_env["LC_ALL"] = "C.UTF-8"
-            fb_env["LANG"] = "C.UTF-8"
-            fb_env["TERM"] = "xterm-256color"
-            fb_env["STUB_FAIL_ZIP"] = "1"
-            rc, out, _ = self._run_in_pty(
+            fb_env = self._utf8_tty_env({"PATH": base_env["PATH"], "STUB_FAIL_ZIP": "1"})
+            rc, out = self._run_in_pty(
                 ["bash", str(install_sh), "--ref", ref, "--target", str(base / "fallback" / "study-plan")],
                 fb_env,
             )
