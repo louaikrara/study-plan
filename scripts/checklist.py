@@ -1550,6 +1550,8 @@ _MODULE_TEXT: dict[str, dict[str, str]] = {
         "h_essential": "Essential — 80/20",
         "h_excellence": "Beyond 80/20 — Road to Excellence",
         "milestone": "Essential — 80/20 complete (stop here or continue with Beyond 80/20 — Road to Excellence below)",
+        "milestone_mobile_title": "Essential — 80/20 complete",
+        "milestone_mobile_hint": "Stop here or continue below.",
         "no_extra_work": "All in-scope syllabus topics and variations are already covered in Essential (80/20); no extra in-scope work remains.",
         "h_excluded": "Excluded by exam guidance",
         "h_gaps": "Evidence gaps",
@@ -1570,6 +1572,8 @@ _MODULE_TEXT: dict[str, dict[str, str]] = {
         "h_essential": "Essentiel — 80/20",
         "h_excellence": "Au-delà du 80/20 — Vers l'excellence",
         "milestone": "Essentiel — 80/20 terminé (arrêtez-vous ici ou continuez avec Au-delà du 80/20 — Vers l'excellence ci-dessous)",
+        "milestone_mobile_title": "Essentiel — 80/20 terminé",
+        "milestone_mobile_hint": "Arrêtez-vous ici ou continuez.",
         "no_extra_work": "Tous les sujets et variantes au programme sont déjà couverts dans Essentiel (80/20) ; aucun travail supplémentaire au programme ne reste.",
         "h_excluded": "Exclu selon les consignes d'examen",
         "h_gaps": "Lacunes de preuves",
@@ -1590,6 +1594,8 @@ _MODULE_TEXT: dict[str, dict[str, str]] = {
         "h_essential": "الأساسي — 80/20",
         "h_excellence": "ما بعد 80/20 — نحو التميز",
         "milestone": "اكتمل الأساسي — 80/20 (توقف هنا أو تابع مع ما بعد 80/20 — نحو التميز أدناه)",
+        "milestone_mobile_title": "اكتمل الأساسي — 80/20",
+        "milestone_mobile_hint": "توقف هنا أو تابع أدناه.",
         "no_extra_work": "جميع مواضيع المنهج وتنويعاته مغطاة بالفعل في الأساسي (80/20)؛ لا يوجد عمل إضافي متبقٍ ضمن المنهج.",
         "h_excluded": "مستبعد وفق توجيهات الامتحان",
         "h_gaps": "فجوات في الأدلة",
@@ -1613,7 +1619,7 @@ def _friendly_source_label(task: dict[str, Any], locator: str, *, lang: str = "e
     if task.get("kind") == "exam_practice" and task.get("year"):
         return tx["year_exam"].format(year=str(task["year"]))
     if locator:
-        return Path(locator).stem
+        return Path(locator).name
     return _sanitize_module_text(task.get("title") or "source")
 
 
@@ -1687,8 +1693,17 @@ def _append_verbatim_ref_details(ref: str, details: list[str], *, lang: str = "e
     return f"{ref} — {sep.join(additions)}"
 
 
-def _task_verbatim_details(task: dict[str, Any]) -> list[str]:
+def _task_verbatim_details(task: dict[str, Any], *, enclosing_topic: str = "") -> list[str]:
     kind = str(task.get("kind") or "").strip().casefold()
+    enc_norm = _sanitize_module_text(enclosing_topic).casefold() if enclosing_topic else ""
+
+    def _keep_topic(topic_val: str, has_other: bool) -> bool:
+        if not topic_val:
+            return False
+        if has_other and enc_norm and _sanitize_module_text(topic_val).casefold() == enc_norm:
+            return False
+        return True
+
     if kind == "read":
         for key in ("passage_label", "section_heading", "passage_title", "reading_label", "worked_example"):
             val = task.get(key)
@@ -1699,14 +1714,170 @@ def _task_verbatim_details(task: dict[str, Any]) -> list[str]:
                 if isinstance(nested, str) and nested.strip():
                     return [nested.strip()]
         return []
-    if kind == "td_tp":
-        return [str(task.get(k) or "").strip() for k in ("exercise_label", "topic_label") if str(task.get(k) or "").strip()]
-    if kind == "exam_practice":
-        return [str(task.get(k) or "").strip() for k in ("family_label", "topic_label") if str(task.get(k) or "").strip()]
+    detail_key = {"td_tp": "exercise_label", "exam_practice": "family_label"}.get(kind)
+    if detail_key is not None:
+        primary_lbl = str(task.get(detail_key) or "").strip()
+        topic_lbl = str(task.get("topic_label") or "").strip()
+        has_other = bool(primary_lbl or str(task.get("exercise") or "").strip() or str(task.get("subpart") or "").strip())
+        out = [primary_lbl] if primary_lbl else []
+        if _keep_topic(topic_lbl, has_other):
+            out.append(topic_lbl)
+        return out
     return []
 
 
 MOBILE_WRAP_WIDTH = 44
+MOBILE_RULE_WIDTH = 28
+MOBILE_SHORT_FORMULA_MAX = 16
+MOBILE_RULE_HEAVY = "=" * min(MOBILE_RULE_WIDTH, MOBILE_WRAP_WIDTH)
+MOBILE_RULE_LIGHT = "-" * min(MOBILE_RULE_WIDTH, MOBILE_WRAP_WIDTH)
+_MOBILE_RULE_RE = re.compile(r"^(?:={3,}|-{3,})$")
+_MOBILE_RECURRENCE_LINE_RE = re.compile(
+    r"^(?:\d+/\d+\s+|التكرار:|Recurrence unavailable|Récurrence indisponible|التكرار غير متاح)"
+)
+
+
+def _split_formula_at_math_boundaries(expr: str, *, width: int, indent: str) -> list[str]:
+    """Break an overlong formula at mathematical operator boundaries while keeping tokens intact."""
+    full = f"{indent}{expr}"
+    if len(full) <= width:
+        return [full]
+
+    def _split_chunk(chunk: str, seps: tuple[str, ...]) -> list[str]:
+        if len(indent) + len(chunk) <= width or not seps:
+            return [chunk]
+        sep = seps[0]
+        rest_seps = seps[1:]
+        if sep not in chunk:
+            return _split_chunk(chunk, rest_seps)
+        pieces = chunk.split(sep)
+        grouped: list[str] = []
+        cur = pieces[0]
+        for part in pieces[1:]:
+            candidate = cur + sep + part
+            if len(indent) + len(candidate) <= width:
+                cur = candidate
+            elif sep == ", ":
+                # Keep comma trailing on the previous line so space-rejoining preserves "a, b".
+                grouped.extend(_split_chunk(cur + ",", rest_seps))
+                cur = part
+            else:
+                grouped.extend(_split_chunk(cur, rest_seps))
+                cur = sep.lstrip() + part
+        grouped.extend(_split_chunk(cur, rest_seps))
+        return grouped
+
+    seps = (" = ", " ≤ ", " ≥ ", " ≠ ", " ≈ ", " ⇒ ", " ⇔ ", " + ", " − ", " - ", ", ")
+    return [f"{indent}{part}" for part in _split_chunk(expr, seps)]
+
+
+def _format_mobile_note_lines(
+    note: str,
+    *,
+    note_label: str,
+    width: int = MOBILE_WRAP_WIDTH,
+    allow_formula_unwrap: bool = False,
+) -> list[str]:
+    """Format a mobile task note, unwrapping only known generated math backticks onto clean lines."""
+    first_prefix = f"  {note_label} — "
+    prose_indent = "  "
+    formula_indent = "    "
+    if (
+        not allow_formula_unwrap
+        or "`" not in note
+        or "``" in note
+        or note.count("`") % 2 != 0
+    ):
+        return _wrap_mobile_lines(
+            f"{note_label} — {note}",
+            width=width,
+            initial_indent=prose_indent,
+            subsequent_indent=formula_indent,
+        )
+
+    raw_tokens = re.split(r"`([^`]+)`", note)
+    has_known_formula = any(
+        progress.is_known_formula_span(raw_tokens[idx])
+        for idx in range(1, len(raw_tokens), 2)
+    )
+    if not has_known_formula:
+        return _wrap_mobile_lines(
+            f"{note_label} — {note}",
+            width=width,
+            initial_indent=prose_indent,
+            subsequent_indent=formula_indent,
+        )
+
+    # Collapse any non-formula backticked spans back into prose with their literal backticks intact.
+    tokens: list[str] = [raw_tokens[0]]
+    idx = 1
+    while idx < len(raw_tokens):
+        span = raw_tokens[idx]
+        after = raw_tokens[idx + 1] if idx + 1 < len(raw_tokens) else ""
+        if progress.is_known_formula_span(span):
+            tokens.append(span)
+            tokens.append(after)
+        else:
+            tokens[-1] = f"{tokens[-1]}`{span}`{after}"
+        idx += 2
+
+    out: list[str] = []
+    first_line = True
+
+    def _emit_prose(text: str) -> None:
+        nonlocal first_line
+        clean = text.strip()
+        if not clean:
+            return
+        prefix = first_prefix if first_line else prose_indent
+        first_line = False
+        out.extend(
+            _wrap_mobile_lines(
+                clean,
+                width=width,
+                initial_indent=prefix,
+                subsequent_indent=formula_indent,
+            )
+        )
+
+    def _emit_formula(expr: str) -> None:
+        nonlocal first_line
+        if first_line:
+            out.append(first_prefix.rstrip())
+            first_line = False
+        out.extend(_split_formula_at_math_boundaries(expr, width=width, indent=formula_indent))
+
+    i = 0
+    while i < len(tokens):
+        prose = tokens[i].strip()
+        next_formula = tokens[i + 1].strip() if i + 1 < len(tokens) else None
+        after_raw = tokens[i + 2] if i + 2 < len(tokens) else ""
+
+        if prose.startswith("."):
+            prose = prose[1:].strip()
+
+        leading_punct_m = re.match(r"^\s*([.,;:])(.*)$", after_raw) if next_formula is not None else None
+        trailing_punct = leading_punct_m.group(1) if leading_punct_m else ""
+        active_indent = first_prefix if first_line else prose_indent
+        if (
+            prose
+            and next_formula is not None
+            and len(next_formula) <= MOBILE_SHORT_FORMULA_MAX
+            and len(active_indent) + len(prose) + 1 + len(next_formula) + len(trailing_punct) <= width
+        ):
+            _emit_prose(f"{prose} {next_formula}{trailing_punct}")
+            if leading_punct_m is not None:
+                tokens[i + 2] = leading_punct_m.group(2)
+            i += 2
+            continue
+
+        if prose:
+            _emit_prose(prose)
+        if next_formula is not None:
+            _emit_formula(next_formula)
+        i += 2
+
+    return out
 
 
 def _wrap_mobile_lines(
@@ -1740,6 +1911,7 @@ def _format_module_task_row(
     checked: bool,
     root: Path | None,
     lang: str = "english",
+    enclosing_topic: str = "",
 ) -> tuple[str, str]:
     tid = str(task.get("id") or "").strip()
     require(re.fullmatch(ID, tid), f"invalid task ID {tid!r}")
@@ -1770,12 +1942,15 @@ def _format_module_task_row(
         root=root,
         lang=lang,
     )
-    details = _task_verbatim_details(task)
+    details = _task_verbatim_details(task, enclosing_topic=enclosing_topic)
     if details:
         md_ref = _append_verbatim_ref_details(md_ref, details, lang=lang)
+    _, page_text = markdown_lint.format_page_range(pages, lang=lang)
+    ex_text = markdown_lint.format_exercise_ref(exercise, subpart, lang=lang)
     head_parts: list[str] = []
     seen_head: set[str] = set()
-    for raw_detail in (details if details else [label]):
+    fallback_head = ex_text or (Path(locator).stem if locator else label)
+    for raw_detail in (details if details else [fallback_head]):
         cleaned = _sanitize_module_text(raw_detail)
         if cleaned and cleaned.casefold() not in seen_head:
             head_parts.append(cleaned)
@@ -1785,17 +1960,29 @@ def _format_module_task_row(
     head_raw = f"[{mark}] {tid} {verb} — {head_title}" if head_title else f"[{mark}] {tid} {verb}"
     txt_lines = _wrap_mobile_lines(head_raw, width=MOBILE_WRAP_WIDTH, initial_indent="", subsequent_indent="    ")
     if is_valid_path:
-        line = "  "
-        for part in re.findall(r"[^/]+/?", path_line):
-            if line.strip() and len(line + part) > MOBILE_WRAP_WIDTH:
-                txt_lines.append(line)
-                line = "    "
-            line += part
-        txt_lines.append(line)
+        combined = f"  {path_line} · {page_text}" if page_text else ""
+        if combined and len(combined) <= MOBILE_WRAP_WIDTH:
+            txt_lines.append(combined)
+        else:
+            line = "  "
+            for part in re.findall(r"[^/]+/?", path_line):
+                if line.strip() and len(line + part) > MOBILE_WRAP_WIDTH:
+                    txt_lines.append(line)
+                    line = "    "
+                line += part
+            txt_lines.append(line)
+            if page_text:
+                txt_lines.extend(
+                    _wrap_mobile_lines(page_text, width=MOBILE_WRAP_WIDTH, initial_indent="  ", subsequent_indent="    ")
+                )
+        if ex_text:
+            txt_lines.extend(
+                _wrap_mobile_lines(ex_text, width=MOBILE_WRAP_WIDTH, initial_indent="  ", subsequent_indent="    ")
+            )
     else:
         txt_lines.extend(_wrap_mobile_lines(path_line, width=MOBILE_WRAP_WIDTH, initial_indent="  ", subsequent_indent="    "))
-    if desc_line:
-        txt_lines.extend(_wrap_mobile_lines(desc_line, width=MOBILE_WRAP_WIDTH, initial_indent="  ", subsequent_indent="    "))
+        if desc_line:
+            txt_lines.extend(_wrap_mobile_lines(desc_line, width=MOBILE_WRAP_WIDTH, initial_indent="  ", subsequent_indent="    "))
     return (f"- [{mark}] {tid} {verb} {md_ref}", "\n".join(txt_lines))
 
 
@@ -1859,7 +2046,7 @@ def _extract_module_structure(text: str, *, is_md: bool) -> ModuleStructure:
     def _is_mobile_block_boundary(raw_ln: str) -> bool:
         cl = markdown_lint.strip_bidi_controls(raw_ln)
         st = cl.strip()
-        if not st or st == "---":
+        if not st or _MOBILE_RULE_RE.match(st):
             return True
         if re.match(r"^\d+\.\s+", cl):
             return True
@@ -1867,6 +2054,26 @@ def _extract_module_structure(text: str, *, is_md: bool) -> ModuleStructure:
         if mf_p is not None:
             return True
         if raw_ln.startswith("[") and (task_pat.match(cl) or alt_pat.match(cl) or ms_pat.match(cl)):
+            return True
+        return False
+
+    has_variant_b_rules = (not is_md) and any(
+        re.fullmatch(r"={3,}", markdown_lint.strip_bidi_controls(ln).strip())
+        for ln in lines
+    )
+
+    def _is_mobile_recurrence_line(raw_ln: str) -> bool:
+        cl = markdown_lint.strip_bidi_controls(raw_ln)
+        if raw_ln.startswith(" "):
+            return False
+        st = cl.strip()
+        if _MOBILE_RECURRENCE_LINE_RE.match(st):
+            return True
+        if any(tok in st for tok in ("التكرار:", "Recurrence unavailable", "Récurrence indisponible", "التكرار غير متاح")):
+            return True
+        if " · " in st and "×" in st:
+            return True
+        if ":" in st and re.search(r":\s*\d+/\d+\b", st):
             return True
         return False
 
@@ -1888,9 +2095,15 @@ def _extract_module_structure(text: str, *, is_md: bool) -> ModuleStructure:
         if not is_md and re.match(r"^\d+\.\s+", clean_line):
             parts = [clean_line.strip()]
             j = line_idx + 1
-            while j < len(lines) and not _is_mobile_block_boundary(lines[j]):
-                parts.append(markdown_lint.strip_bidi_controls(lines[j]).strip())
-                j += 1
+            if has_variant_b_rules:
+                # Variant B indents wrapped topic heading continuations; column-0 lines start recurrence.
+                while j < len(lines) and lines[j].startswith(" ") and not _is_mobile_block_boundary(lines[j]):
+                    parts.append(markdown_lint.strip_bidi_controls(lines[j]).strip())
+                    j += 1
+            else:
+                while j < len(lines) and not _is_mobile_block_boundary(lines[j]) and not _is_mobile_recurrence_line(lines[j]):
+                    parts.append(markdown_lint.strip_bidi_controls(lines[j]).strip())
+                    j += 1
             heading = " ".join(parts)
             headings.append(heading)
             current_topic = heading
@@ -1939,8 +2152,8 @@ def _extract_module_structure(text: str, *, is_md: bool) -> ModuleStructure:
                 and end_pos is not None
                 and start_pos > 0
                 and end_pos + 1 < len(body_non_empty)
-                and body_non_empty[start_pos - 1][1] == "---"
-                and body_non_empty[end_pos + 1][1] == "---"
+                and bool(progress.LIGHT_RULE_RE.match(body_non_empty[start_pos - 1][1]))
+                and bool(progress.LIGHT_RULE_RE.match(body_non_empty[end_pos + 1][1]))
             )
             milestones.append((mm.group(1).strip() != "", " ".join(ms_parts), framed))
             continue
@@ -2096,7 +2309,7 @@ def validate_module_parity(
         buf: list[str] = []
         for raw_ln in mobile_txt.splitlines():
             clean_ln = markdown_lint.strip_bidi_controls(raw_ln).strip()
-            if clean_ln:
+            if clean_ln and not _MOBILE_RULE_RE.match(clean_ln):
                 buf.append(clean_ln)
             elif buf:
                 mobile_blocks.append(" ".join(buf))
@@ -2117,8 +2330,17 @@ def validate_module_parity(
     for name, entries in (("plan", md.milestones), ("mobile", txt.milestones)):
         for _, _, framed in entries:
             if not framed:
-                violations.append(f"{name} essential milestone must be framed between --- horizontal rules")
-    if md.milestones != txt.milestones:
+                violations.append(f"{name} essential milestone must be framed between horizontal rules")
+    allowed_milestone_pairs = {
+        (tx["milestone"], f"{tx['milestone_mobile_title']} {tx['milestone_mobile_hint']}")
+        for tx in _MODULE_TEXT.values()
+    }
+    if len(md.milestones) != len(txt.milestones) or any(
+        m_chk != t_chk
+        or m_fr != t_fr
+        or (m_txt != t_txt and (m_txt, t_txt) not in allowed_milestone_pairs)
+        for (m_chk, m_txt, m_fr), (t_chk, t_txt, t_fr) in zip(md.milestones, txt.milestones)
+    ):
         violations.append(f"essential milestone mismatch: plan={md.milestones!r} mobile={txt.milestones!r}")
     if md.callouts != txt.callouts:
         violations.append(f"missing-foundation callout mismatch: plan={md.callouts!r} mobile={txt.callouts!r}")
@@ -2238,7 +2460,12 @@ def render_module_outputs(
             mobile_lines.extend(_wrap_mobile_lines(f"{prefix} {clean_detail}", width=MOBILE_WRAP_WIDTH))
             mobile_lines.append("")
 
-    def _append_task_with_notes(task: dict[str, Any], *, extra_foundations: list[Any] | None = None) -> None:
+    def _append_task_with_notes(
+        task: dict[str, Any],
+        *,
+        extra_foundations: list[Any] | None = None,
+        enclosing_topic: str = "",
+    ) -> None:
         mfs = list(extra_foundations or ()) + list(task.get("missing_foundations") or ())
         if mfs:
             _append_missing_foundations(mfs)
@@ -2248,25 +2475,35 @@ def render_module_outputs(
             checked=(tid in done_set),
             root=canonical_root,
             lang=base_lang,
+            enclosing_topic=enclosing_topic,
         )
         if mobile_lines and mobile_lines[-1].strip():
             mobile_lines.append("")
         plan_lines.append(md_row)
         mobile_lines.append(txt_row)
-        task_notes: list[str] = []
-        for raw_note in list(task.get("notes") or ()) + list(notes_map.get(tid) or ()):
+        task_notes: list[tuple[str, bool]] = []
+        seen_note_keys: set[str] = set()
+        for raw_note in (task.get("notes") or ()):
             clean_note = _sanitize_module_text(raw_note)
-            if clean_note and clean_note not in task_notes:
-                task_notes.append(clean_note)
-        for note in task_notes:
+            key = progress.canonical_note_key(clean_note)
+            if clean_note and key not in seen_note_keys:
+                seen_note_keys.add(key)
+                task_notes.append((clean_note, True))
+        for raw_note in (notes_map.get(tid) or ()):
+            clean_note = _sanitize_module_text(raw_note)
+            key = progress.canonical_note_key(clean_note)
+            if clean_note and key not in seen_note_keys:
+                seen_note_keys.add(key)
+                task_notes.append((clean_note, False))
+        for note, is_generated_note in task_notes:
             note_body = f"{tx['note']} — {note}"
             plan_lines.append(f"  - {note_body}")
             mobile_lines.extend(
-                _wrap_mobile_lines(
-                    note_body,
+                _format_mobile_note_lines(
+                    note,
+                    note_label=tx["note"],
                     width=MOBILE_WRAP_WIDTH,
-                    initial_indent="  ",
-                    subsequent_indent="    ",
+                    allow_formula_unwrap=is_generated_note,
                 )
             )
 
@@ -2299,8 +2536,7 @@ def render_module_outputs(
             )
             plan_lines.extend([f"### {heading_text}", "", rec_md, ""])
             mobile_lines.extend([
-                *_wrap_mobile_lines(heading_text, width=MOBILE_WRAP_WIDTH),
-                "",
+                *_wrap_mobile_lines(heading_text, width=MOBILE_WRAP_WIDTH, initial_indent="", subsequent_indent="   "),
                 *_wrap_mobile_lines(rec_txt, width=MOBILE_WRAP_WIDTH),
                 "",
             ])
@@ -2308,7 +2544,7 @@ def render_module_outputs(
                 if not isinstance(task, dict):
                     continue
                 extra_mfs = block.get("missing_foundations") if task_idx == 0 else None
-                _append_task_with_notes(task, extra_foundations=extra_mfs)
+                _append_task_with_notes(task, extra_foundations=extra_mfs, enclosing_topic=t_title)
             plan_lines.append("")
             mobile_lines.append("")
 
@@ -2317,23 +2553,32 @@ def render_module_outputs(
 
     h_essential = tx["h_essential"]
     plan_lines.extend([f"## {h_essential}", ""])
-    mobile_lines.extend([*_wrap_mobile_lines(h_essential, width=MOBILE_WRAP_WIDTH), ""])
+    mobile_lines.extend([
+        MOBILE_RULE_HEAVY,
+        *_wrap_mobile_lines(h_essential, width=MOBILE_WRAP_WIDTH),
+        MOBILE_RULE_HEAVY,
+        "",
+    ])
     _emit_topics(core_topics, start_index=1)
 
     ms_mark = "x" if essential_milestone_checked else " "
     ms_body = tx["milestone"]
     plan_lines.extend(["---", "", f"- [{ms_mark}] {ms_body}", "", "---", ""])
     mobile_lines.extend([
-        "---",
-        "",
+        MOBILE_RULE_LIGHT,
         *_wrap_mobile_lines(
-            ms_body,
+            tx["milestone_mobile_title"],
             width=MOBILE_WRAP_WIDTH,
             initial_indent=f"[{ms_mark}] ",
             subsequent_indent="    ",
         ),
-        "",
-        "---",
+        *_wrap_mobile_lines(
+            tx["milestone_mobile_hint"],
+            width=MOBILE_WRAP_WIDTH,
+            initial_indent="    ",
+            subsequent_indent="    ",
+        ),
+        MOBILE_RULE_LIGHT,
         "",
     ])
 
@@ -2378,7 +2623,12 @@ def render_module_outputs(
 
     h_excellence = tx["h_excellence"]
     plan_lines.extend([f"## {h_excellence}", ""])
-    mobile_lines.extend([*_wrap_mobile_lines(h_excellence, width=MOBILE_WRAP_WIDTH), ""])
+    mobile_lines.extend([
+        MOBILE_RULE_HEAVY,
+        *_wrap_mobile_lines(h_excellence, width=MOBILE_WRAP_WIDTH),
+        MOBILE_RULE_HEAVY,
+        "",
+    ])
     if opt_blocks_to_emit:
         _emit_topics(opt_blocks_to_emit, start_index=len(core_topics) + 1)
     else:
@@ -2390,7 +2640,10 @@ def render_module_outputs(
     if excluded:
         h_excl = tx["h_excluded"]
         plan_lines.extend([f"## {h_excl}", ""])
-        mobile_lines.extend([*_wrap_mobile_lines(h_excl, width=MOBILE_WRAP_WIDTH), ""])
+        mobile_lines.extend([
+            *_wrap_mobile_lines(h_excl, width=MOBILE_WRAP_WIDTH),
+            MOBILE_RULE_LIGHT,
+        ])
         for ex in excluded:
             ex_title = _sanitize_module_text(ex.get("title") or ex.get("topic_id") or "")
             ex_reason = _sanitize_module_text(synthesis.exclusion_detail(str(ex.get("reason") or ""), base_lang))
@@ -2411,13 +2664,16 @@ def render_module_outputs(
         plan_lines.append("")
         mobile_lines.append("")
 
-    gaps = [g for g in (study_plan.get("gaps") or ()) if isinstance(g, dict)]
-    if gaps:
+    rendered_gaps = synthesis.student_facing_gaps(study_plan, base_lang)
+    if rendered_gaps:
         h_gaps = tx["h_gaps"]
         plan_lines.extend([f"## {h_gaps}", ""])
-        mobile_lines.extend([*_wrap_mobile_lines(h_gaps, width=MOBILE_WRAP_WIDTH), ""])
-        for g in gaps:
-            detail = _sanitize_module_text(synthesis.gap_detail(g, base_lang))
+        mobile_lines.extend([
+            *_wrap_mobile_lines(h_gaps, width=MOBILE_WRAP_WIDTH),
+            MOBILE_RULE_LIGHT,
+        ])
+        for raw_detail in rendered_gaps:
+            detail = _sanitize_module_text(raw_detail)
             plan_lines.append(f"- {detail}")
             mobile_lines.extend(
                 _wrap_mobile_lines(detail, width=MOBILE_WRAP_WIDTH, initial_indent="- ", subsequent_indent="  ")
@@ -2625,6 +2881,7 @@ def publish_module_outputs(
     prog_doc["exported_revision"] = eff_rev
     prog_doc["exported_sources"] = progress.source_locators(study_plan)
     prog_doc["exported_checked"] = sorted(preserved_checked)
+    prog_doc["exported_notes"] = preserved_notes
     prog_doc["essential_milestone_checked"] = milestone_checked
     prog_doc["notes"] = preserved_notes
     prog_doc["conflicts"] = list(collected["conflicts"])

@@ -7,6 +7,7 @@ import json
 import re
 import shutil
 import sys
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -52,7 +53,7 @@ MISSING_REFERENCE_PREFIXES: tuple[str, ...] = (
 )
 _PAGE_LOCATOR_RE = re.compile(r"^(?:pp?\.|ص\.)\s*\d+(?:\s*[–-]\s*\d+)?(?:\s*[,،].+)?$", re.I)
 _EX_LOCATOR_RE = re.compile(
-    r"^(?:exercises?|exercices?|exo\.?|ex\.?|warm-up|parts?|parties?|subparts?|questions?|problèmes?|problems?|q\.?|تمرين|تمارين|التمرين|مسألة|الجزء|فقرة)\s*[\d(][\dA-Za-z()–-]*(?:$|[:;,،—–\-\[(]|\s+[:;,،—–\-\[(])",
+    r"^(?:exercises?|exercices?|exo\.?|ex\.?|warm-up|parts?|parties?|subparts?|questions?|problèmes?|problems?|q\.?|تمرين|تمارين|التمرين|مسألة|الجزء|فقرة)\s*[\d(][\dA-Za-z()–-]*(?:\s+(?:and|et|to|à|و)\s+[\dA-Za-z()–-]+)*(?:$|[:;,،—–\-\[(]|\s+[:;,،—–\-\[(])",
     re.I,
 )
 _HEADER_REF_RE = re.compile(
@@ -130,6 +131,88 @@ def _is_locator_line(body: str) -> bool:
     return bool(_PAGE_LOCATOR_RE.match(stripped) or _EX_LOCATOR_RE.match(stripped))
 
 
+LIGHT_RULE_RE = re.compile(r"^-{3,}$")
+MATH_UNICODE_RE = re.compile(
+    r"[∑∏∫√∞≈≠≤≥±×÷·∈∉⊂⊆∪∩∀∃⇒⇔→←∂∇‖°⁄¼½¾⅓⅔α-ωΑ-Ω⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻⁼⁽⁾ⁿⁱ₀-₉₊₋₌₍₎ℝℤℕℚℂ]"
+)
+_CODE_SPAN_HINT_RE = re.compile(
+    r"(?:_|/|\\|\.(?:py|md|txt|pdf|json|sh|ps1|js|ts|ya?ml)\b|\(\)|--|==|:=|['\"]|https?:)",
+    re.I,
+)
+_FORMULA_REL_OP_RE = re.compile(r"\s(?:=|<=|>=|!=|\+|-)\s")
+_FORMULA_CONT_WORD_RE = re.compile(
+    r"^(?:for|where|with|when|and|or|so|then|pour|où|avec|et|ou|حيث|مع)\s+",
+)
+_BARE_NOTE_PREFIXES: tuple[str, ...] = ("Note —", "Remarque —", "ملاحظة —")
+
+
+def is_known_formula_span(expr: str) -> bool:
+    """Return True only when a backticked span is clearly a generated Unicode or algebraic formula."""
+    clean = expr.strip()
+    if not clean or len(clean) < 3 or _CODE_SPAN_HINT_RE.search(clean):
+        return False
+    if MATH_UNICODE_RE.search(clean):
+        return True
+    return bool(_FORMULA_REL_OP_RE.search(clean) and any(ch.isdigit() or ch in "[]" for ch in clean))
+
+
+def canonical_note_key(note: str) -> str:
+    """Normalize away only known generated formula backticks and formula-adjacent periods for deduplication."""
+    cleaned = " ".join(_BIDI_RE.sub("", str(note or "")).split()).strip()
+    if not cleaned:
+        return ""
+    unwrapped_formula = False
+    if "`" in cleaned and "``" not in cleaned and cleaned.count("`") % 2 == 0:
+        tokens = re.split(r"`([^`]+)`", cleaned)
+        parts: list[str] = []
+        skip_leading_dot = False
+        for idx, tok in enumerate(tokens):
+            if idx % 2 == 1:
+                if is_known_formula_span(tok):
+                    parts.append(tok.strip())
+                    unwrapped_formula = True
+                    skip_leading_dot = True
+                else:
+                    parts.append(f"`{tok}`")
+                    skip_leading_dot = False
+            else:
+                if skip_leading_dot and tok.lstrip().startswith("."):
+                    stripped = tok.lstrip()[1:]
+                    parts.append((" " + stripped.lstrip()) if stripped.strip() else "")
+                else:
+                    parts.append(tok)
+                skip_leading_dot = False
+        cleaned = " ".join("".join(parts).split()).strip()
+    if unwrapped_formula or MATH_UNICODE_RE.search(cleaned) or _FORMULA_REL_OP_RE.search(cleaned):
+        # Match desktop "Use `A = [[2, 1]]`. Étudier..." against mobile "Use A = [[2, 1]] Étudier...".
+        cleaned = re.sub(r"\.\s+(?=\S)", " ", cleaned)
+        if cleaned.endswith("."):
+            cleaned = cleaned[:-1].strip()
+    return cleaned.casefold()
+
+
+@dataclass
+class _MobileTaskState:
+    current: str | None = None
+    mode: str = "none"  # none | head | ref | locator | note
+    in_formula_block: bool = False
+    seen_ref: bool = False
+    seen_locator: bool = False
+    seen_page_locator: bool = False
+
+    def reset(self) -> None:
+        self.current = None
+        self.mode = "none"
+        self.in_formula_block = False
+        self.seen_ref = False
+        self.seen_locator = False
+        self.seen_page_locator = False
+
+    def clear_mode(self) -> None:
+        self.mode = "none"
+        self.in_formula_block = False
+
+
 def parse_essential_milestone_checked(text: str) -> bool | None:
     """Return True/False if a framed manual Essential milestone checkbox is present, else None."""
     lines = _clean_text(text).splitlines()
@@ -138,11 +221,11 @@ def parse_essential_milestone_checked(text: str) -> bool | None:
         m = _MILESTONE_MD_RE.match(clean) or _MILESTONE_TXT_RE.match(clean)
         if not m:
             continue
-        if pos == 0 or non_empty[pos - 1] != "---":
+        if pos == 0 or not LIGHT_RULE_RE.match(non_empty[pos - 1]):
             continue
         parts = [m.group(2).strip()]
         end_pos = pos + 1
-        while end_pos < len(non_empty) and non_empty[end_pos] != "---":
+        while end_pos < len(non_empty) and not LIGHT_RULE_RE.match(non_empty[end_pos]):
             nxt = non_empty[end_pos]
             if (
                 nxt.startswith("#")
@@ -154,7 +237,7 @@ def parse_essential_milestone_checked(text: str) -> bool | None:
                 break
             parts.append(nxt)
             end_pos += 1
-        if end_pos >= len(non_empty) or non_empty[end_pos] != "---":
+        if end_pos >= len(non_empty) or not LIGHT_RULE_RE.match(non_empty[end_pos]):
             continue
         if "80/20" not in " ".join(parts):
             continue
@@ -174,8 +257,25 @@ def join_mobile_paths(text: str) -> str:
     return "\n".join(lines)
 
 
+def _split_combined_mobile_ref(body: str, expected: str | None = None) -> tuple[str, str] | None:
+    """Split a Variant B combined 'filename · pages' line into (path, page_locator), or None."""
+    stripped = _BIDI_RE.sub("", body).strip()
+    if " · " not in stripped:
+        return None
+    left, right = stripped.rsplit(" · ", 1)
+    left = left.strip()
+    right = right.strip()
+    if not _PAGE_LOCATOR_RE.match(right):
+        return None
+    if expected and left == expected:
+        return (left, right)
+    if _is_ref_line(left, allow_spaced_path=True):
+        return (left, right)
+    return None
+
+
 def _mobile_reference(lines: list[str], start: int, expected: str | None) -> str | None:
-    """Prefer the actual source, then a directory path over a filename-like note."""
+    """Prefer the actual source (split or combined 'path · pages'), then a directory path over a filename-like note."""
     candidates = []
     for idx in range(start, len(lines)):
         line = lines[idx]
@@ -184,13 +284,26 @@ def _mobile_reference(lines: list[str], start: int, expected: str | None) -> str
         if line.startswith("    "):
             continue
         body = line.strip()
-        if body == expected:
+        if body.startswith(("Note — ", "Remarque — ", "ملاحظة — ", "Note:", "Notes:")):
+            continue
+        if expected and body == expected:
             return body
-        if _is_ref_line(body, allow_spaced_path=True) and not body.startswith(
-            ("Note — ", "Remarque — ", "ملاحظة — ", "Note:", "Notes:")
-        ):
+        combined = _split_combined_mobile_ref(body, expected)
+        if combined is not None:
+            if expected and combined[0] == expected:
+                return body
             candidates.append(body)
-    return max(candidates, key=lambda body: "/" in body or body.startswith(MISSING_REFERENCE_PREFIXES), default=None)
+            continue
+        if _is_ref_line(body, allow_spaced_path=True):
+            candidates.append(body)
+    return max(
+        candidates,
+        key=lambda body: (
+            _split_combined_mobile_ref(body) is not None,
+            "/" in body or body.startswith(MISSING_REFERENCE_PREFIXES),
+        ),
+        default=None,
+    )
 
 
 def source_locators(plan: dict[str, Any] | None) -> dict[str, str]:
@@ -307,105 +420,102 @@ def parse_checklist_progress(
             _add_note(current, note)
     else:
         footer_headings = {eff_labels["sources"], eff_labels["marking_guides"]}
-        in_note = False
-        in_head = False
-        in_ref = False
-        in_locator = False
-        seen_ref = False
-        seen_locator = False
+        st = _MobileTaskState()
         for idx, line in enumerate(lines):
             if _BIDI_RE.sub("", line).strip() in footer_headings:
-                current = None
-                in_note = False
-                in_head = False
-                in_ref = False
-                in_locator = False
-                seen_ref = False
-                seen_locator = False
+                st.reset()
                 continue
             tm = txt_task_pat.match(_BIDI_RE.sub("", line))
             if tm:
-                current = tm.group(2)
-                reference = _mobile_reference(clean_lines, idx + 1, (expected_sources or {}).get(current)) if use_module_re else None
-                titles[current] = tm.group(3 if use_module_re else 4)
-                task_ids.append(current)
+                st.reset()
+                st.current = tm.group(2)
+                reference = _mobile_reference(clean_lines, idx + 1, (expected_sources or {}).get(st.current)) if use_module_re else None
+                titles[st.current] = tm.group(3 if use_module_re else 4)
+                task_ids.append(st.current)
                 if tm.group(1).strip():
-                    checked.append(current)
-                in_note = False
-                in_head = True
-                in_ref = False
-                in_locator = False
-                seen_ref = bool(use_module_re and _HEADER_REF_RE.search(titles[current]))
-                seen_locator = False
+                    checked.append(st.current)
+                st.mode = "head"
+                st.seen_ref = bool(use_module_re and _HEADER_REF_RE.search(titles[st.current]))
                 continue
-            if current is None or not line.strip():
+            if st.current is None or not line.strip():
                 if not line.strip():
-                    in_note = False
-                    in_head = False
-                    in_ref = False
-                    in_locator = False
+                    st.clear_mode()
                 continue
             if line.startswith("    "):
-                if in_note and notes.get(current):
-                    notes[current][-1] = f"{notes[current][-1]} {_BIDI_RE.sub('', line).strip()}".strip()
-                elif in_head and current in titles:
-                    titles[current] = f"{titles[current]} {_BIDI_RE.sub('', line).strip()}".strip()
+                cont = _BIDI_RE.sub("", line).strip()
+                if st.mode == "note" and cont:
+                    bucket = notes.setdefault(st.current, [])
+                    if bucket:
+                        bucket[-1] = f"{bucket[-1]} {cont}".strip()
+                    else:
+                        bucket.append(cont)
+                    st.in_formula_block = True
+                elif st.mode == "head" and st.current in titles:
+                    titles[st.current] = f"{titles[st.current]} {cont}".strip()
                 continue
             if line.startswith("  "):
-                in_head = False
                 body = line[2:]
                 note = _BIDI_RE.sub("", body)
+                note_stripped = note.strip()
                 if is_missing_foundation_line(note):
-                    in_note = False
-                    in_ref = False
-                    in_locator = False
+                    st.clear_mode()
                     continue
                 if note.startswith(("Note — ", "Remarque — ", "ملاحظة — ")):
-                    _add_note(current, note.partition(" — ")[2])
-                    in_note = True
-                    in_ref = False
-                    in_locator = False
+                    _add_note(st.current, note.partition(" — ")[2])
+                    st.mode = "note"
+                    st.in_formula_block = False
+                elif note_stripped in _BARE_NOTE_PREFIXES:
+                    notes.setdefault(st.current, []).append("")
+                    st.mode = "note"
+                    st.in_formula_block = False
                 elif note.startswith(("Note:", "Notes:")):
-                    _add_note(current, note.split(":", 1)[1])
-                    in_note = True
-                    in_ref = False
-                    in_locator = False
+                    _add_note(st.current, note.split(":", 1)[1])
+                    st.mode = "note"
+                    st.in_formula_block = False
                 elif note.startswith(gen_prefixes):
-                    in_note = False
-                    in_ref = False
-                    in_locator = False
+                    st.clear_mode()
+                elif (
+                    st.mode == "note"
+                    and st.in_formula_block
+                    and notes.get(st.current)
+                    and "`" not in note
+                    and (
+                        (note_stripped and note_stripped[0].islower())
+                        or _FORMULA_CONT_WORD_RE.match(note_stripped)
+                        or MATH_UNICODE_RE.search(note)
+                    )
+                ):
+                    notes[st.current][-1] = f"{notes[st.current][-1]} {note_stripped}".strip()
+                    st.in_formula_block = False
                 elif use_module_re:
-                    if not seen_ref and note.strip() == reference:
-                        seen_ref = True
-                        in_ref = True
-                        in_locator = False
-                        in_note = False
-                    elif not seen_locator and _is_locator_line(body):
-                        seen_locator = True
-                        in_locator = True
-                        in_ref = False
-                        in_note = False
+                    if not st.seen_ref and note_stripped == reference:
+                        st.seen_ref = True
+                        st.mode = "ref"
+                        st.in_formula_block = False
+                        if _split_combined_mobile_ref(note) is not None:
+                            st.seen_page_locator = True
+                    elif not st.seen_locator and _is_locator_line(body):
+                        if _PAGE_LOCATOR_RE.match(note_stripped) and not st.seen_page_locator:
+                            st.seen_page_locator = True
+                        else:
+                            st.seen_locator = True
+                        st.mode = "locator"
+                        st.in_formula_block = False
                     else:
-                        _add_note(current, body)
-                        in_note = True
-                        in_ref = False
-                        in_locator = False
+                        _add_note(st.current, body)
+                        st.mode = "note"
+                        st.in_formula_block = False
                 elif _is_ref_line(body):
-                    in_note = False
-                    in_ref = True
+                    st.mode = "ref"
+                    st.in_formula_block = False
                 else:
-                    _add_note(current, body)
-                    in_note = True
-                    in_ref = False
+                    _add_note(st.current, body)
+                    st.mode = "note"
+                    st.in_formula_block = False
                 continue
             # Any other non-indented line is a section/day heading ending the block.
-            current = None
-            in_note = False
-            in_head = False
-            in_ref = False
-            in_locator = False
-            seen_ref = False
-            seen_locator = False
+            st.reset()
+        notes = {tid: [n for n in nlist if n] for tid, nlist in notes.items() if any(nlist)}
 
     return {
         "format": detected,
@@ -664,14 +774,25 @@ def reconcile_module_progress(
 ) -> dict[str, Any]:
     completed: set[str] = set(explicit_completed or ())
     notes_by_id: dict[str, list[str]] = {}
+    note_keys_by_id: dict[str, dict[str, int]] = {}
 
     def _merge_notes(tid: str, items: Any) -> None:
         if not tid or not isinstance(items, list):
             return
         bucket = notes_by_id.setdefault(tid, [])
+        key_index = note_keys_by_id.setdefault(tid, {})
         for raw in items:
             cleaned = " ".join(_BIDI_RE.sub("", str(raw)).split()).strip()
-            if cleaned and cleaned not in bucket:
+            if not cleaned:
+                continue
+            ckey = canonical_note_key(cleaned)
+            if ckey in key_index:
+                # Prefer the backtick-delimited desktop/plan form over a mobile unwrapped copy of the same note.
+                existing_idx = key_index[ckey]
+                if "`" in cleaned and "`" not in bucket[existing_idx]:
+                    bucket[existing_idx] = cleaned
+            else:
+                key_index[ckey] = len(bucket)
                 bucket.append(cleaned)
 
     prog_doc = load_progress(base)
@@ -714,15 +835,29 @@ def reconcile_module_progress(
     tasks_doc = _load_optional_json(base / "tasks.json") or {}
     completed.update(map(legacy_id, _canonical_completed(profile, tasks_doc)))
     completed.update(saved_completed_ids({}, study_plan))
-    for task in tasks_doc.get("tasks") or ():
-        if isinstance(task, dict) and isinstance(task.get("id"), str):
-            _merge_notes(legacy_id(task["id"].strip()), task.get("notes"))
-    for task in active:
-        _merge_notes(task["id"], task.get("notes"))
     completed.update(saved_id(tid) for tid in prog_doc["exported_checked"])
-    for tid, nlist in (prog_doc.get("notes") or {}).items():
-        _merge_notes(saved_id(tid), nlist)
     undo_revs = {saved_id(tid): rev for tid, rev in prog_doc["undo_revisions"].items()}
+
+    has_exported_notes = isinstance(prog_doc.get("exported_notes"), dict)
+    exported_notes_by_tid: dict[str, list[str]] = {}
+    if has_exported_notes:
+        for tid, nlist in (prog_doc.get("exported_notes") or {}).items():
+            mtid = saved_id(tid)
+            if isinstance(nlist, list):
+                exported_notes_by_tid.setdefault(mtid, []).extend(
+                    " ".join(_BIDI_RE.sub("", str(x)).split()).strip()
+                    for x in nlist
+                    if str(x).strip()
+                )
+    saved_notes_by_tid: dict[str, list[str]] = {}
+    for tid, nlist in (prog_doc.get("notes") or {}).items():
+        mtid = saved_id(tid)
+        if isinstance(nlist, list):
+            saved_notes_by_tid.setdefault(mtid, []).extend(
+                " ".join(_BIDI_RE.sub("", str(x)).split()).strip()
+                for x in nlist
+                if str(x).strip()
+            )
 
     candidate_files = _discover_checklist_paths(root, base, profile) if not module_names else [
         root / "STUDY_CHECKLIST.md",
@@ -735,6 +870,7 @@ def reconcile_module_progress(
     milestone_states: list[bool] = []
     on_disk_task_ids: set[str] = set()
     on_disk_checked: set[str] = set()
+    per_file_notes: list[tuple[set[str], dict[str, list[str]]]] = []
     for path in candidate_files:
         if path.is_file():
             try:
@@ -746,10 +882,44 @@ def reconcile_module_progress(
                 milestone_states.append(ms_checked)
             parsed = parse_checklist_progress(raw, expected_sources=sources)
             translate = legacy_id if path.name in {"STUDY_CHECKLIST.md", "STUDY_CHECKLIST_MOBILE.txt"} else saved_id
-            on_disk_task_ids.update(map(translate, parsed["task_ids"]))
+            file_tids = set(map(translate, parsed["task_ids"]))
+            on_disk_task_ids.update(file_tids)
             on_disk_checked.update(map(translate, parsed["checked"]))
+            file_note_map: dict[str, list[str]] = {}
             for tid, nlist in (parsed.get("notes") or {}).items():
-                _merge_notes(translate(tid), nlist)
+                file_note_map.setdefault(translate(tid), []).extend(nlist)
+            per_file_notes.append((file_tids, file_note_map))
+
+    # Merge notes: when a prior publish recorded exported_notes, treat on-disk notes for published tasks as
+    # authoritative (so in-place edits/deletions never resurrect stale pre-edit notes from progress.json).
+    # During legacy upgrades (no exported_notes snapshot), preserve saved notes from tasks.json and progress.json.
+    for task in active:
+        _merge_notes(task["id"], task.get("notes"))
+    if not has_exported_notes:
+        for task in tasks_doc.get("tasks") or ():
+            if isinstance(task, dict) and isinstance(task.get("id"), str):
+                _merge_notes(legacy_id(task["id"].strip()), task.get("notes"))
+        for mtid, nlist in saved_notes_by_tid.items():
+            _merge_notes(mtid, nlist)
+    for tid in sorted(on_disk_task_ids):
+        present_lists = [fmap.get(tid, []) for ftids, fmap in per_file_notes if tid in ftids]
+        if has_exported_notes:
+            exp_keys = {canonical_note_key(n) for n in exported_notes_by_tid.get(tid, ()) if canonical_note_key(n)}
+            changed_lists = [
+                nlist
+                for nlist in present_lists
+                if {canonical_note_key(n) for n in nlist if canonical_note_key(n)} != exp_keys
+            ]
+            chosen_lists = changed_lists if (changed_lists and len(changed_lists) < len(present_lists)) else present_lists
+        else:
+            chosen_lists = present_lists
+        for nlist in chosen_lists:
+            _merge_notes(tid, nlist)
+
+    if has_exported_notes:
+        for mtid, nlist in saved_notes_by_tid.items():
+            if mtid not in on_disk_task_ids:
+                _merge_notes(mtid, nlist)
     del confirm_conflicts  # On-disk checklists are the direct source of truth on publish/upgrade.
     conflicts: list[dict[str, Any]] = []
     ignored_stale_undo: list[str] = []

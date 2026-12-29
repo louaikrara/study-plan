@@ -22,6 +22,19 @@ def _make_checks(status: str = "pass", note: str = "") -> dict[str, dict[str, st
         "narrow_pane": {"status": status, "note": note},
         "formulas": {"status": status, "note": note},
         "arabic_latin_bidi": {"status": status, "note": note},
+        "ordinary_links": {"status": status, "note": note},
+        "portable_pdf_references": {"status": status, "note": note},
+        "checkbox_toggle": {"status": status, "note": note},
+        "layout_spacing": {"status": status, "note": note},
+    }
+
+
+def _make_legacy_checks(status: str = "pass", note: str = "") -> dict[str, dict[str, str]]:
+    return {
+        "wide_pane": {"status": status, "note": note},
+        "narrow_pane": {"status": status, "note": note},
+        "formulas": {"status": status, "note": note},
+        "arabic_latin_bidi": {"status": status, "note": note},
         "links_and_pdf_jumps": {"status": status, "note": note},
         "checkbox_toggle": {"status": status, "note": note},
         "layout_spacing": {"status": status, "note": note},
@@ -391,3 +404,165 @@ class TestZedPreviewCLI(unittest.TestCase):
                 cwd=root,
             )
             self.assertEqual(bad_both.returncode, 2)
+
+
+class TestZedPreviewSplitChecksAndLegacyPreservation(unittest.TestCase):
+    def test_legacy_links_and_pdf_jumps_failure_remains_blocking_and_unmigrated(self) -> None:
+        legacy_checks = _make_legacy_checks("pass")
+        legacy_checks["links_and_pdf_jumps"] = {
+            "status": "fail",
+            "note": "Relative exam PDF link opened unsupported binary tab in Zed 1.34.0.",
+        }
+        legacy_checks["arabic_latin_bidi"] = {
+            "status": "unverified",
+            "note": "Arabic intentionally unverified.",
+        }
+        legacy_rec = _make_record(checks=legacy_checks)
+
+        # Historical record remains valid under the old schema on read.
+        val = zed_preview.validate_record(legacy_rec)
+        self.assertTrue(val["ok"], val["errors"])
+        self.assertEqual(val.get("schema_mode"), "legacy")
+
+        # Historical failure MUST still block — never migrated to pass or unverified.
+        gate = zed_preview.evaluate_record(legacy_rec)
+        self.assertFalse(gate["ok"])
+        self.assertFalse(gate["gate_passed"])
+        self.assertTrue(gate["blocks_completion"])
+        self.assertEqual(gate["status"], "blocked_failed_checks")
+        self.assertEqual(gate["failed_checks"], ["links_and_pdf_jumps"])
+        self.assertEqual(gate["unverified_checks"], ["arabic_latin_bidi"])
+
+        # Writing a fresh record must reject legacy schema and require split checks.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "subject"
+            root.mkdir()
+            with self.assertRaises(zed_preview.ZedPreviewValidationError):
+                zed_preview.record_zed_preview(
+                    root,
+                    zed_version="1.34.0",
+                    platform="linux",
+                    checks=legacy_checks,
+                )
+
+            # Even a saved legacy record on disk blocks via CLI gate with exit 1.
+            rec_path = root / zed_preview.ZED_PREVIEW_REL
+            rec_path.parent.mkdir(parents=True, exist_ok=True)
+            rec_path.write_text(json.dumps(legacy_rec), encoding="utf-8")
+            cli_val = _run_cli("validate", "--root", str(root), "--json", cwd=root)
+            self.assertEqual(cli_val.returncode, 0, cli_val.stdout + cli_val.stderr)
+            cli_gate = _run_cli("gate", "--root", str(root), "--json", cwd=root)
+            self.assertEqual(cli_gate.returncode, 1, cli_gate.stdout + cli_gate.stderr)
+            payload = json.loads(cli_gate.stdout)
+            self.assertEqual(payload["status"], "blocked_failed_checks")
+            self.assertEqual(payload["failed_checks"], ["links_and_pdf_jumps"])
+
+    def test_legacy_record_without_failures_still_requires_fresh_split_record(self) -> None:
+        legacy_pass = _make_record(checks=_make_legacy_checks("pass"))
+        gate = zed_preview.evaluate_record(legacy_pass)
+        self.assertFalse(gate["ok"])
+        self.assertFalse(gate["gate_passed"])
+        self.assertTrue(gate["blocks_completion"])
+        self.assertEqual(gate["status"], "legacy_schema_requires_fresh_record")
+        self.assertTrue(gate["errors"])
+
+    def test_mixing_legacy_and_split_checks_is_rejected(self) -> None:
+        mixed = {**_make_checks("pass"), "links_and_pdf_jumps": {"status": "fail", "note": ""}}
+        res = zed_preview.validate_record(_make_record(checks=mixed))
+        self.assertFalse(res["ok"])
+        self.assertTrue(res["errors"])
+
+    def test_optional_native_pdf_navigation_failure_disclosed_when_required_checks_pass(self) -> None:
+        checks = _make_checks("pass")
+        checks["native_pdf_navigation"] = {
+            "status": "fail",
+            "note": "Zed 1.34.0 opens relative PDF links in unsupported binary tab.",
+        }
+        rec = _make_record(
+            checks=checks,
+            editor_limitations=[
+                {
+                    "id": "zed-1.34-pdf-binary-tab",
+                    "description": "Relative PDF links open unsupported binary tab instead of jumping to #page=N.",
+                    "affected_checks": ["native_pdf_navigation"],
+                    "mitigation": "Use visible literal filename, exact page range, and passage/question locator.",
+                }
+            ],
+        )
+        val = zed_preview.validate_record(rec)
+        self.assertTrue(val["ok"], val["errors"])
+
+        gate = zed_preview.evaluate_record(rec)
+        self.assertTrue(gate["ok"])
+        self.assertTrue(gate["gate_passed"])
+        self.assertFalse(gate["blocks_completion"])
+        self.assertEqual(gate["status"], "pass_with_disclosure")
+        self.assertTrue(gate["disclosure_required"])
+        self.assertEqual(gate["failed_checks"], [])
+        self.assertEqual(gate["optional_failed_checks"], ["native_pdf_navigation"])
+        self.assertIn("native_pdf_navigation", gate["disclosure"])
+        self.assertIn("fail", gate["disclosure"].lower())
+
+    def test_optional_native_failure_plus_unverified_arabic_discloses_both(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "subject"
+            root.mkdir()
+            rec_res = _run_cli(
+                "record",
+                "--root",
+                str(root),
+                "--zed-version",
+                "1.34.0",
+                "--platform",
+                "linux",
+                "--all-pass",
+                "--check",
+                "arabic_latin_bidi=unverified:Arabic live rendering intentionally unverified.",
+                "--check",
+                "native_pdf_navigation=fail:Relative PDF links do not jump directly in Zed 1.34.0.",
+                "--json",
+                cwd=root,
+            )
+            self.assertEqual(rec_res.returncode, 0, rec_res.stdout + rec_res.stderr)
+            gate_res = _run_cli("gate", "--root", str(root), "--json", cwd=root)
+            self.assertEqual(gate_res.returncode, 0, gate_res.stdout + gate_res.stderr)
+            payload = json.loads(gate_res.stdout)
+            self.assertEqual(payload["status"], "pass_with_disclosure")
+            self.assertTrue(payload["disclosure_required"])
+            self.assertEqual(payload["unverified_checks"], ["arabic_latin_bidi"])
+            self.assertEqual(payload["optional_failed_checks"], ["native_pdf_navigation"])
+            self.assertIn("arabic_latin_bidi", payload["disclosure"])
+            self.assertIn("native_pdf_navigation", payload["disclosure"])
+
+    def test_required_portable_or_ordinary_link_failure_blocks_even_if_optional_passes(self) -> None:
+        for req_check in ("ordinary_links", "portable_pdf_references"):
+            with self.subTest(req_check=req_check):
+                checks = _make_checks("pass")
+                checks[req_check] = {"status": "fail", "note": "Broken reference."}
+                checks["arabic_latin_bidi"] = {"status": "unverified", "note": "Not tested."}
+                checks["native_pdf_navigation"] = {"status": "pass", "note": "Custom handler worked."}
+                gate = zed_preview.evaluate_record(_make_record(checks=checks))
+                self.assertFalse(gate["ok"])
+                self.assertFalse(gate["gate_passed"])
+                self.assertTrue(gate["blocks_completion"])
+                self.assertEqual(gate["status"], "blocked_failed_checks")
+                self.assertEqual(gate["failed_checks"], [req_check])
+                self.assertEqual(gate["unverified_checks"], ["arabic_latin_bidi"])
+
+    def test_optional_native_unverified_is_disclosed_and_pass_needs_no_disclosure(self) -> None:
+        checks_unv = _make_checks("pass")
+        checks_unv["native_pdf_navigation"] = {"status": "unverified", "note": "Not attempted."}
+        gate_unv = zed_preview.evaluate_record(_make_record(checks=checks_unv))
+        self.assertTrue(gate_unv["gate_passed"])
+        self.assertEqual(gate_unv["status"], "pass_with_disclosure")
+        self.assertTrue(gate_unv["disclosure_required"])
+        self.assertEqual(gate_unv["optional_unverified_checks"], ["native_pdf_navigation"])
+        self.assertIn("native_pdf_navigation", gate_unv["disclosure"])
+
+        checks_pass = _make_checks("pass")
+        checks_pass["native_pdf_navigation"] = {"status": "pass", "note": "Opt-in viewer verified."}
+        gate_pass = zed_preview.evaluate_record(_make_record(checks=checks_pass))
+        self.assertTrue(gate_pass["gate_passed"])
+        self.assertEqual(gate_pass["status"], "pass")
+        self.assertFalse(gate_pass["disclosure_required"])
+        self.assertEqual(gate_pass["optional_passed_checks"], ["native_pdf_navigation"])

@@ -371,11 +371,20 @@ def format_source_ref_md(
         sep = "، " if eff_lang == "arabic" else ", "
         return f"{missing_word} ({sep.join(details)})" if details else f"{missing_word} ({unavail_word})"
     assert safe_loc is not None
-    display_label = label.strip() if isinstance(label, str) and label.strip() else Path(safe_loc).name
+    literal_name = Path(safe_loc).name
+    display_label = label.strip() if isinstance(label, str) and label.strip() else literal_name
+    rendered_label = format_md_display_label(display_label)
     page_target = first_page if safe_loc.lower().endswith(".pdf") else None
     link_md = format_md_link(safe_loc, label=display_label, page=page_target)
     head = f"**{link_md}**" if bold else link_md
-    return f"{head} — {desc}" if desc else head
+    sep = "، " if eff_lang == "arabic" else ", "
+    visible_parts: list[str] = []
+    if literal_name and literal_name not in rendered_label:
+        visible_parts.append(literal_name)
+    if desc:
+        visible_parts.append(desc)
+    tail = sep.join(visible_parts)
+    return f"{head} — {tail}" if tail else head
 
 
 def format_source_ref_plain_parts(
@@ -472,8 +481,12 @@ def _doc_policy(
     return fenced_mode, tables_allowed
 
 
+_STUDENT_NOTE_LINE_RE = re.compile(r"^\s{2}-\s+(?:Note|Remarque|ملاحظة)\s+—\s+")
+
+
 def _strip_inline_code(line: str, lineno: int, violations: list[dict[str, Any]]) -> tuple[str, int]:
     """Parse balanced inline code spans (supporting multi-backtick runs) and mask their contents."""
+    allow_literal_unpaired = bool(_STUDENT_NOTE_LINE_RE.match(line))
     out: list[str] = []
     n = len(line)
     i = 0
@@ -502,13 +515,14 @@ def _strip_inline_code(line: str, lineno: int, violations: list[dict[str, Any]])
                 break
             j = close_end
         if found == -1:
-            violations.append(
-                _violation(
-                    "unbalanced_inline_code",
-                    "Unbalanced inline code backtick delimiter.",
-                    line=lineno,
+            if not allow_literal_unpaired:
+                violations.append(
+                    _violation(
+                        "unbalanced_inline_code",
+                        "Unbalanced inline code backtick delimiter.",
+                        line=lineno,
+                    )
                 )
-            )
             out.append(line[i:run_end])
             i = run_end
         else:

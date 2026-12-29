@@ -489,11 +489,10 @@ class TestModulePublication(unittest.TestCase):
                 "---"
             )
             milestone_txt_block = (
-                "---\n\n"
-                "[ ] Essential — 80/20 complete (stop here or\n"
-                "    continue with Beyond 80/20 — Road to\n"
-                "    Excellence below)\n\n"
-                "---"
+                "----------------------------\n"
+                "[ ] Essential — 80/20 complete\n"
+                "    Stop here or continue below.\n"
+                "----------------------------"
             )
             self.assertIn(milestone_md_block, plan_md)
             self.assertIn(milestone_txt_block, mobile_txt)
@@ -744,7 +743,7 @@ class TestModulePublication(unittest.TestCase):
             self.assertFalse(checklist.validate_module_parity(plan_md, mobile_txt.replace("[ ] T01", "[x] T01", 1))["ok"])
             self.assertFalse(checklist.validate_module_parity(plan_md, mobile_txt + "\n[x](foo.pdf)\n")["ok"])
             self.assertFalse(checklist.validate_module_parity(plan_md + "\n.exam-prep/secret.json\n", mobile_txt)["ok"])
-            self.assertFalse(checklist.validate_module_parity(plan_md, mobile_txt.replace("---\n\n[ ] ", "[ ] ", 1))["ok"])
+            self.assertFalse(checklist.validate_module_parity(plan_md, mobile_txt.replace("----------------------------\n[ ] ", "[ ] ", 1))["ok"])
             self.assertFalse(checklist.validate_module_parity(plan_md.replace("- [ ] Essential", "- [ ] T99 Essential", 1), mobile_txt)["ok"])
 
             # Source collision rejected before overwriting

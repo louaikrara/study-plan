@@ -151,22 +151,20 @@ class TestMobileWrappedTaskLayout(unittest.TestCase):
                 mobile_txt,
             )
 
-            # TD/TP task splits verbatim title, intact path, and wrapped locator line.
+            # TD/TP task combines filename + pages when <=44 chars and omits redundant enclosing topic (#42).
             self.assertIn(
-                "[ ] T04 Solve — Conversion binaire [ABR],\n"
-                "    Binary representation\n"
-                "  TD/TD 01 [Bases].pdf\n"
-                "  pp. 2–3, Exercise 1: Base conversions,\n"
-                "    parts (a)–(c)",
+                "[ ] T04 Solve — Conversion binaire [ABR]\n"
+                "  TD/TD 01 [Bases].pdf · pp. 2–3\n"
+                "  Exercise 1: Base conversions, parts\n"
+                "    (a)–(c)",
                 mobile_txt,
             )
 
-            # Exam practice task splits verbatim labels, intact path, and locator line.
+            # Exam practice task combines filename + pages when <=44 chars and preserves exercise/subpart (#42).
             self.assertIn(
-                "[ ] T05 Solve — Compute signed arithmetic,\n"
-                "    Binary representation\n"
-                "  Exams/2024 exam.pdf\n"
-                "  p. 1, Exercise 1, part (b)",
+                "[ ] T05 Solve — Compute signed arithmetic\n"
+                "  Exams/2024 exam.pdf · p. 1\n"
+                "  Exercise 1, part (b)",
                 mobile_txt,
             )
 
@@ -370,9 +368,9 @@ class TestMobileWrappedTaskLayout(unittest.TestCase):
                         self.assertIn("(1×)", norm)
                     # Task blocks are separated by a blank line (after note or locator).
                     self.assertIn("any node during the exam.\n\n" + mf_prefix, mobile_txt)
-                    self.assertIn("parts (a)–(c)\n\n[ ] T03 ", mobile_txt)
-                    # Topic heading is separated from recurrence line by a blank line.
-                    self.assertIn("traversal methods\n\n", mobile_txt)
+                    self.assertIn("(a)–(c)\n\n[ ] T03 ", mobile_txt)
+                    # Topic heading is immediately followed by recurrence line in Variant B (#42).
+                    self.assertIn("   traversal methods\n", mobile_txt)
                     # Revision line sits directly after wrapped title before blank line.
                     self.assertEqual(progress.parse_checklist_progress(mobile_txt)["revision"], 1)
 
@@ -420,10 +418,10 @@ class TestMobileWrappedTaskLayout(unittest.TestCase):
             # Dropping a continuation line of wrapped title, heading, callout, or milestone breaks parity.
             mutations = (
                 ("dropped_title_cont", mobile_txt.replace("Plan\nRevision: 1", "Revision: 1", 1)),
-                ("dropped_heading_cont", mobile_txt.replace("traversal methods\n\n", "\n", 1)),
+                ("dropped_heading_cont", mobile_txt.replace("   traversal methods\n", "", 1)),
                 ("dropped_callout_cont", mobile_txt.replace("before starting the first insertion task.\n", "", 1)),
-                ("dropped_milestone_cont", mobile_txt.replace("    Excellence below)\n", "", 1)),
-                ("unframed_milestone", mobile_txt.replace("---\n\n[x] ", "[x] ", 1)),
+                ("dropped_milestone_cont", mobile_txt.replace("    Stop here or continue below.\n", "", 1)),
+                ("unframed_milestone", mobile_txt.replace("----------------------------\n[x] ", "[x] ", 1)),
                 ("status_flip", mobile_txt.replace("[ ] T01 ", "[x] T01 ", 1)),
                 ("markdown_link", mobile_txt + "\n[file](Courses/a.pdf)\n"),
                 ("bidi_control", mobile_txt.replace("T01", "\u200fT01", 1)),

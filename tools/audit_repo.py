@@ -80,6 +80,16 @@ PREVIEW_GATE_REQUIRED_DOCS: frozenset[str] = frozenset({
     "references/outputs.md",
 })
 PREVIEW_GATE_REQUIRED_TOKENS: tuple[str, ...] = ("zed_preview.py", "zed-preview.json")
+PREVIEW_SPLIT_REQUIRED_TOKENS: tuple[str, ...] = (
+    "ordinary_links",
+    "portable_pdf_references",
+    "native_pdf_navigation",
+)
+LEGACY_COMBINED_PREVIEW_CHECK_RE = re.compile(r"\blinks_and_pdf_jumps\b")
+_HISTORICAL_PRESERVATION_RE = re.compile(
+    r"\b(?:historical|legacy|retired|old\s+schema|preserve|previous)\b",
+    re.I,
+)
 LOCAL_RETIRED_UNDO_RE = re.compile(r'checklist\.py"?\s+undo\b', re.I)
 
 
@@ -148,6 +158,37 @@ def audit_local_preview_and_manual_contract(root: Path, tracked_files: list[Path
             if LOCAL_RETIRED_UNDO_RE.search(line):
                 errors.append(
                     f"{rel}:{lineno}: local preview/manual contract violation (retired checklist.py undo workflow): {line.strip()[:120]}"
+                )
+
+
+def audit_local_portable_preview_contract(root: Path, tracked_files: list[Path], errors: list[str]) -> None:
+    """Require split portable preview checks in local docs and reject live regressions to links_and_pdf_jumps."""
+    tracked_by_rel = {p.relative_to(root).as_posix(): p for p in tracked_files}
+    targets: list[tuple[str, str]] = list(_local_texts(root, tracked_files))
+    for web_rel in WEB_ASSET_PATHS:
+        web_path = tracked_by_rel.get(web_rel)
+        if web_path is not None and web_path.is_file():
+            try:
+                targets.append((web_rel, web_path.read_text(encoding="utf-8")))
+            except UnicodeDecodeError:
+                continue
+
+    for rel, text in targets:
+        if rel in PREVIEW_GATE_REQUIRED_DOCS:
+            for token in PREVIEW_SPLIT_REQUIRED_TOKENS:
+                if token not in text:
+                    errors.append(
+                        f"{rel}: local portable preview contract violation (missing required check reference {token!r})"
+                    )
+        for lineno, line in enumerate(text.splitlines(), start=1):
+            for match in LEGACY_COMBINED_PREVIEW_CHECK_RE.finditer(line):
+                before = re.split(r"[.;!]", line[: match.start()])[-1]
+                after = re.split(r"[.;!]", line[match.end() :])[0]
+                clause = f"{before} {after}"
+                if _HISTORICAL_PRESERVATION_RE.search(clause):
+                    continue
+                errors.append(
+                    f"{rel}:{lineno}: local portable preview contract violation (retired combined links_and_pdf_jumps check): {line.strip()[:120]}"
                 )
 
 
@@ -585,6 +626,7 @@ def main(argv: list[str] | None = None) -> int:
     audit_local_language_contract(root, tracked_files, errors)
     audit_local_bidi_contract(root, tracked_files, errors)
     audit_local_preview_and_manual_contract(root, tracked_files, errors)
+    audit_local_portable_preview_contract(root, tracked_files, errors)
 
     # License consistency checks
     license_path = root / "LICENSE"

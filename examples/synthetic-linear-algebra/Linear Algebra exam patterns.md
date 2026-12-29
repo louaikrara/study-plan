@@ -23,7 +23,7 @@ Historical recurrence counts are reported separately from upcoming exam guidance
 - Upcoming exam guidance: none affecting this question type.
 - Typical formulation: Given three vectors in ℝ³, determine whether they form a basis and express a fourth vector in that basis if possible.
 - Meaningful variants: single observed formulation
-- Linked evidence: [2025 exam, Question 1](exams/exam-2025.md)
+- Linked evidence: [2025 exam](exams/exam-2025.md) — exam-2025.md, Question 1
 
 ### 2. Parameter-dependent systems
 
@@ -34,4 +34,4 @@ Historical recurrence counts are reported separately from upcoming exam guidance
 - Upcoming exam guidance: none affecting this question type.
 - Typical formulation: Solve a parameterized 3×3 linear system using row reduction and determine all parameter values for which the coefficient matrix is invertible.
 - Meaningful variants: single observed formulation
-- Linked evidence: [2025 exam, Question 2](exams/exam-2025-question-2.md)
+- Linked evidence: [2025 exam](exams/exam-2025-question-2.md) — exam-2025-question-2.md, Question 2

@@ -387,9 +387,9 @@ class TestVerbatimReadingAndPracticeLabels(unittest.TestCase):
                 self.assertIn(tail, plan_md)
             mob_norm = " ".join(mobile_txt.split())
             for expected_mob in (
-                "[ ] T01 Read — Binary conversion\n  Courses/Course 01 [Binary].pdf\n  pp. 9–12",
-                "[ ] T02 Read — Worked Example 2.4: Two's\n    complement\n  Courses/Course 01 [Binary].pdf\n  pp. 18–20",
-                "[ ] T03 Read — Signed overflow check\n  Courses/Course 02.pdf\n  pp. 3–4",
+                "[ ] T01 Read — Binary conversion\n  Courses/Course 01 [Binary].pdf · pp. 9–12",
+                "[ ] T02 Read — Worked Example 2.4: Two's\n    complement\n  Courses/Course 01 [Binary].pdf · pp. 18–20",
+                "[ ] T03 Read — Signed overflow check\n  Courses/Course 02.pdf · pp. 3–4",
             ):
                 self.assertIn(expected_mob, mobile_txt)
 
@@ -403,17 +403,19 @@ class TestVerbatimReadingAndPracticeLabels(unittest.TestCase):
                 self.assertIn(expected, plan_md)
                 self.assertIn(expected, mob_norm)
 
-            # Exam practice row preserves verbatim exercise, subpart, family label, and topic label.
+            # Exam practice row preserves verbatim exercise, subpart, and family label while omitting redundant enclosing topic (#42).
             exam_lines_md = [ln for ln in plan_md.splitlines() if "2024 exam" in ln]
             self.assertEqual(len(exam_lines_md), 1, plan_md)
-            for expected in ("Exercise 1", "part (b)", "Signed arithmetic", "Binary representation"):
+            for expected in ("2024 exam.pdf", "Exercise 1", "part (b)", "Signed arithmetic"):
                 self.assertIn(expected, exam_lines_md[0])
+            self.assertNotIn("Binary representation", exam_lines_md[0])
 
             mob_blocks = [b for b in mobile_txt.split("\n\n") if "Exams/2024 exam.pdf" in b]
             self.assertEqual(len(mob_blocks), 1, mobile_txt)
             exam_block_norm = " ".join(mob_blocks[0].split())
-            for expected in ("Exercise 1", "part (b)", "Signed arithmetic", "Binary representation"):
+            for expected in ("Exercise 1", "part (b)", "Signed arithmetic"):
                 self.assertIn(expected, exam_block_norm)
+            self.assertNotIn("Binary representation", exam_block_norm)
 
             # Single-reading legacy topic also shows verbatim section_heading / title on desktop and mobile.
             single_cm = copy.deepcopy(course_map)

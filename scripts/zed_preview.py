@@ -24,6 +24,17 @@ REQUIRED_CHECKS: tuple[str, ...] = (
     "narrow_pane",
     "formulas",
     "arabic_latin_bidi",
+    "ordinary_links",
+    "portable_pdf_references",
+    "checkbox_toggle",
+    "layout_spacing",
+)
+OPTIONAL_CHECKS: tuple[str, ...] = ("native_pdf_navigation",)
+LEGACY_REQUIRED_CHECKS: tuple[str, ...] = (
+    "wide_pane",
+    "narrow_pane",
+    "formulas",
+    "arabic_latin_bidi",
     "links_and_pdf_jumps",
     "checkbox_toggle",
     "layout_spacing",
@@ -45,7 +56,13 @@ def _validate_non_empty_str(value: Any, field: str, errors: list[str]) -> bool:
     return True
 
 
-def _validate_limitation(item: Any, idx: int, errors: list[str]) -> None:
+def _validate_limitation(
+    item: Any,
+    idx: int,
+    errors: list[str],
+    *,
+    allowed_checks: tuple[str, ...],
+) -> None:
     if isinstance(item, str):
         if not item.strip():
             errors.append(f"editor_limitations[{idx}] must be a non-empty string or object.")
@@ -63,21 +80,27 @@ def _validate_limitation(item: Any, idx: int, errors: list[str]) -> None:
             errors.append(f"editor_limitations[{idx}].affected_checks must be a list of check names.")
         else:
             for c_idx, check_name in enumerate(affected):
-                if not isinstance(check_name, str) or check_name not in REQUIRED_CHECKS:
+                if not isinstance(check_name, str) or check_name not in allowed_checks:
                     errors.append(
                         f"editor_limitations[{idx}].affected_checks[{c_idx}] unknown check {check_name!r}; "
-                        f"expected one of {REQUIRED_CHECKS}."
+                        f"expected one of {allowed_checks}."
                     )
 
 
-def validate_record(record: Any, *, raise_on_error: bool = False) -> dict[str, Any]:
-    """Validate a Zed preview verification record against the required schema."""
+def validate_record(
+    record: Any,
+    *,
+    allow_legacy: bool = True,
+    raise_on_error: bool = False,
+) -> dict[str, Any]:
+    """Validate a Zed preview verification record against the current or historical schema."""
     errors: list[str] = []
+    schema_mode = "current"
     if not isinstance(record, dict):
         errors.append("Zed preview record must be a JSON object.")
         if raise_on_error:
             raise ZedPreviewValidationError(errors)
-        return {"ok": False, "errors": errors}
+        return {"ok": False, "errors": errors, "schema_mode": schema_mode}
 
     _validate_non_empty_str(record.get("zed_version"), "zed_version", errors)
     _validate_non_empty_str(record.get("platform"), "platform", errors)
@@ -86,14 +109,35 @@ def validate_record(record: Any, *, raise_on_error: bool = False) -> dict[str, A
         _validate_non_empty_str(record["schema_version"], "schema_version", errors)
 
     checks = record.get("checks")
+    allowed_checks: tuple[str, ...] = REQUIRED_CHECKS + OPTIONAL_CHECKS
     if not isinstance(checks, dict):
         errors.append("'checks' must be an object mapping each required check to a verdict entry.")
     else:
-        for name in REQUIRED_CHECKS:
+        has_legacy = "links_and_pdf_jumps" in checks
+        has_split = any(k in checks for k in ("ordinary_links", "portable_pdf_references", *OPTIONAL_CHECKS))
+        if has_legacy and has_split:
+            errors.append(
+                "checks cannot mix historical 'links_and_pdf_jumps' with split "
+                "'ordinary_links'/'portable_pdf_references'/'native_pdf_navigation' checks."
+            )
+            req_checks = REQUIRED_CHECKS
+        elif has_legacy:
+            schema_mode = "legacy"
+            req_checks = LEGACY_REQUIRED_CHECKS
+            allowed_checks = LEGACY_REQUIRED_CHECKS
+            if not allow_legacy:
+                errors.append(
+                    "Fresh Zed preview records must use independent 'ordinary_links' and "
+                    "'portable_pdf_references' checks instead of retired 'links_and_pdf_jumps'."
+                )
+        else:
+            req_checks = REQUIRED_CHECKS
+
+        for name in req_checks:
             if name not in checks:
                 errors.append(f"checks missing required check {name!r}.")
         for name, entry in checks.items():
-            if name not in REQUIRED_CHECKS:
+            if name not in allowed_checks:
                 errors.append(f"checks contains unknown check {name!r}.")
                 continue
             if not isinstance(entry, dict):
@@ -112,7 +156,7 @@ def validate_record(record: Any, *, raise_on_error: bool = False) -> dict[str, A
         errors.append("'editor_limitations' must be a list.")
     else:
         for idx, item in enumerate(limitations):
-            _validate_limitation(item, idx, errors)
+            _validate_limitation(item, idx, errors, allowed_checks=allowed_checks)
 
     if "files_checked" in record and record["files_checked"] is not None:
         files_checked = record["files_checked"]
@@ -125,7 +169,7 @@ def validate_record(record: Any, *, raise_on_error: bool = False) -> dict[str, A
     if "recorded_at" in record and record["recorded_at"] is not None:
         _validate_non_empty_str(record["recorded_at"], "recorded_at", errors)
 
-    result = {"ok": not errors, "errors": errors}
+    result = {"ok": not errors, "errors": errors, "schema_mode": schema_mode}
     if raise_on_error and errors:
         raise ZedPreviewValidationError(errors)
     return result
@@ -176,7 +220,7 @@ def record_zed_preview(
     if files_checked is not None:
         record["files_checked"] = list(files_checked)
 
-    validate_record(record, raise_on_error=True)
+    validate_record(record, allow_legacy=False, raise_on_error=True)
 
     plan_dir = subject_state.ensure_state_dir(canonical_root) / "planning"
     plan_dir.mkdir(parents=True, exist_ok=True)
@@ -185,130 +229,181 @@ def record_zed_preview(
     return {"ok": True, "path": ZED_PREVIEW_REL, "record": record}
 
 
+def _gate_result(
+    *,
+    ok: bool,
+    status: str,
+    schema_mode: str | None = None,
+    errors: list[str] | None = None,
+    zed_version: str | None = None,
+    platform: str | None = None,
+    passed_checks: list[str] | None = None,
+    failed_checks: list[str] | None = None,
+    unverified_checks: list[str] | None = None,
+    optional_passed_checks: list[str] | None = None,
+    optional_failed_checks: list[str] | None = None,
+    optional_unverified_checks: list[str] | None = None,
+    disclosure_required: bool = False,
+    disclosure: str | None = None,
+    editor_limitations: list[Any] | None = None,
+) -> dict[str, Any]:
+    return {
+        "ok": ok,
+        "gate_passed": ok,
+        "blocks_completion": not ok,
+        "status": status,
+        "schema_mode": schema_mode,
+        "errors": list(errors or ()),
+        "zed_version": zed_version,
+        "platform": platform,
+        "passed_checks": list(passed_checks or ()),
+        "failed_checks": list(failed_checks or ()),
+        "unverified_checks": list(unverified_checks or ()),
+        "optional_passed_checks": list(optional_passed_checks or ()),
+        "optional_failed_checks": list(optional_failed_checks or ()),
+        "optional_unverified_checks": list(optional_unverified_checks or ()),
+        "disclosure_required": disclosure_required,
+        "disclosure": disclosure,
+        "editor_limitations": copy.deepcopy(editor_limitations) if isinstance(editor_limitations, list) else [],
+    }
+
+
 def evaluate_record(record: Any) -> dict[str, Any]:
     """Evaluate completion gating for a Zed preview verification record."""
-    validation = validate_record(record)
+    validation = validate_record(record, allow_legacy=True)
+    schema_mode = validation.get("schema_mode", "current")
     if not validation["ok"]:
-        return {
-            "ok": False,
-            "gate_passed": False,
-            "blocks_completion": True,
-            "status": "invalid_record",
-            "errors": validation["errors"],
-            "zed_version": record.get("zed_version") if isinstance(record, dict) else None,
-            "platform": record.get("platform") if isinstance(record, dict) else None,
-            "passed_checks": [],
-            "failed_checks": [],
-            "unverified_checks": [],
-            "disclosure_required": False,
-            "disclosure": None,
-            "editor_limitations": (
-                copy.deepcopy(record.get("editor_limitations"))
-                if isinstance(record, dict) and isinstance(record.get("editor_limitations"), list)
-                else []
-            ),
-        }
+        return _gate_result(
+            ok=False,
+            status="invalid_record",
+            schema_mode=schema_mode,
+            errors=validation["errors"],
+            zed_version=record.get("zed_version") if isinstance(record, dict) else None,
+            platform=record.get("platform") if isinstance(record, dict) else None,
+            editor_limitations=record.get("editor_limitations") if isinstance(record, dict) else [],
+        )
 
     checks: dict[str, dict[str, Any]] = record["checks"]
+    zed_version = str(record["zed_version"])
+    platform = str(record["platform"])
+    limitations = record["editor_limitations"]
+
+    if schema_mode == "legacy":
+        passed_checks = [name for name in LEGACY_REQUIRED_CHECKS if checks[name]["status"] == "pass"]
+        failed_checks = [name for name in LEGACY_REQUIRED_CHECKS if checks[name]["status"] == "fail"]
+        unverified_checks = [name for name in LEGACY_REQUIRED_CHECKS if checks[name]["status"] == "unverified"]
+        if failed_checks:
+            return _gate_result(
+                ok=False,
+                status="blocked_failed_checks",
+                schema_mode="legacy",
+                zed_version=zed_version,
+                platform=platform,
+                passed_checks=passed_checks,
+                failed_checks=failed_checks,
+                unverified_checks=unverified_checks,
+                editor_limitations=limitations,
+            )
+        return _gate_result(
+            ok=False,
+            status="legacy_schema_requires_fresh_record",
+            schema_mode="legacy",
+            errors=[
+                "Historical record uses retired combined 'links_and_pdf_jumps' check; "
+                "record a fresh verification with independent 'ordinary_links' and "
+                "'portable_pdf_references' checks."
+            ],
+            zed_version=zed_version,
+            platform=platform,
+            passed_checks=passed_checks,
+            unverified_checks=unverified_checks,
+            editor_limitations=limitations,
+        )
+
     passed_checks = [name for name in REQUIRED_CHECKS if checks[name]["status"] == "pass"]
     failed_checks = [name for name in REQUIRED_CHECKS if checks[name]["status"] == "fail"]
     unverified_checks = [name for name in REQUIRED_CHECKS if checks[name]["status"] == "unverified"]
-    zed_version = str(record["zed_version"])
-    platform = str(record["platform"])
-    limitations = copy.deepcopy(record["editor_limitations"])
+    optional_passed = [name for name in OPTIONAL_CHECKS if name in checks and checks[name]["status"] == "pass"]
+    optional_failed = [name for name in OPTIONAL_CHECKS if name in checks and checks[name]["status"] == "fail"]
+    optional_unverified = [name for name in OPTIONAL_CHECKS if name in checks and checks[name]["status"] == "unverified"]
 
     if failed_checks:
-        return {
-            "ok": False,
-            "gate_passed": False,
-            "blocks_completion": True,
-            "status": "blocked_failed_checks",
-            "errors": [],
-            "zed_version": zed_version,
-            "platform": platform,
-            "passed_checks": passed_checks,
-            "failed_checks": failed_checks,
-            "unverified_checks": unverified_checks,
-            "disclosure_required": False,
-            "disclosure": None,
-            "editor_limitations": limitations,
-        }
-
-    if unverified_checks:
-        disclosure = (
-            f"Live Zed Markdown preview remains unverified for: {', '.join(unverified_checks)} "
-            f"(zed_version={zed_version}, platform={platform})."
+        return _gate_result(
+            ok=False,
+            status="blocked_failed_checks",
+            schema_mode="current",
+            zed_version=zed_version,
+            platform=platform,
+            passed_checks=passed_checks,
+            failed_checks=failed_checks,
+            unverified_checks=unverified_checks,
+            optional_passed_checks=optional_passed,
+            optional_failed_checks=optional_failed,
+            optional_unverified_checks=optional_unverified,
+            editor_limitations=limitations,
         )
-        return {
-            "ok": True,
-            "gate_passed": True,
-            "blocks_completion": False,
-            "status": "pass_with_disclosure",
-            "errors": [],
-            "zed_version": zed_version,
-            "platform": platform,
-            "passed_checks": passed_checks,
-            "failed_checks": [],
-            "unverified_checks": unverified_checks,
-            "disclosure_required": True,
-            "disclosure": disclosure,
-            "editor_limitations": limitations,
-        }
 
-    return {
-        "ok": True,
-        "gate_passed": True,
-        "blocks_completion": False,
-        "status": "pass",
-        "errors": [],
-        "zed_version": zed_version,
-        "platform": platform,
-        "passed_checks": passed_checks,
-        "failed_checks": [],
-        "unverified_checks": [],
-        "disclosure_required": False,
-        "disclosure": None,
-        "editor_limitations": limitations,
-    }
+    disclosure_parts: list[str] = []
+    if unverified_checks:
+        disclosure_parts.append(
+            f"Live Zed Markdown preview remains unverified for: {', '.join(unverified_checks)}"
+        )
+    if optional_failed:
+        disclosure_parts.append(
+            f"Optional preview check failed: {', '.join(optional_failed)}"
+        )
+    if optional_unverified:
+        disclosure_parts.append(
+            f"Optional preview check remains unverified: {', '.join(optional_unverified)}"
+        )
+
+    if disclosure_parts:
+        disclosure = f"{'; '.join(disclosure_parts)} (zed_version={zed_version}, platform={platform})."
+        return _gate_result(
+            ok=True,
+            status="pass_with_disclosure",
+            schema_mode="current",
+            zed_version=zed_version,
+            platform=platform,
+            passed_checks=passed_checks,
+            unverified_checks=unverified_checks,
+            optional_passed_checks=optional_passed,
+            optional_failed_checks=optional_failed,
+            optional_unverified_checks=optional_unverified,
+            disclosure_required=True,
+            disclosure=disclosure,
+            editor_limitations=limitations,
+        )
+
+    return _gate_result(
+        ok=True,
+        status="pass",
+        schema_mode="current",
+        zed_version=zed_version,
+        platform=platform,
+        passed_checks=passed_checks,
+        optional_passed_checks=optional_passed,
+        editor_limitations=limitations,
+    )
 
 
 def evaluate_gate(root: str | Path | None = None, *, path: str | Path | None = None) -> dict[str, Any]:
     """Load and evaluate the completion gate for .exam-prep/planning/zed-preview.json."""
     target = _resolve_record_path(root, path)
     if not target.is_file():
-        return {
-            "ok": False,
-            "gate_passed": False,
-            "blocks_completion": True,
-            "status": "missing_record",
-            "errors": [f"Missing Zed preview verification record: {target.as_posix()}"],
-            "zed_version": None,
-            "platform": None,
-            "passed_checks": [],
-            "failed_checks": [],
-            "unverified_checks": [],
-            "disclosure_required": False,
-            "disclosure": None,
-            "editor_limitations": [],
-        }
+        return _gate_result(
+            ok=False,
+            status="missing_record",
+            errors=[f"Missing Zed preview verification record: {target.as_posix()}"],
+        )
     try:
         record = json.loads(target.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
-        return {
-            "ok": False,
-            "gate_passed": False,
-            "blocks_completion": True,
-            "status": "invalid_record",
-            "errors": [f"Could not read Zed preview record: {exc}"],
-            "zed_version": None,
-            "platform": None,
-            "passed_checks": [],
-            "failed_checks": [],
-            "unverified_checks": [],
-            "disclosure_required": False,
-            "disclosure": None,
-            "editor_limitations": [],
-        }
+        return _gate_result(
+            ok=False,
+            status="invalid_record",
+            errors=[f"Could not read Zed preview record: {exc}"],
+        )
     return evaluate_record(record)
 
 

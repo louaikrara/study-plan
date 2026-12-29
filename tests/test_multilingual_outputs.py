@@ -584,7 +584,8 @@ class TestMultilingualModulePublication(unittest.TestCase):
                     self.assertIn("Exercice 2 [Override]", plan_md)
                     self.assertIn("Exercice 2 [Override]", mobile_txt)
                     # Bracket replacement ( / ) ONLY inside Markdown link display labels, %5B / %5D in URLs
-                    self.assertIn("[Course 03 (OOP) — محاضرة](Courses/Course%2003%20%5BOOP%5D", plan_md)
+                    self.assertIn("[Course 03 (OOP) — محاضرة.pdf](Courses/Course%2003%20%5BOOP%5D", plan_md)
+                    self.assertIn("Course 03 [OOP] — محاضرة.pdf", plan_md)
                     self.assertIn("Courses/Course 03 [OOP] — محاضرة.pdf", mobile_txt)
                     self.assertIn("Method overriding", plan_md)
                     self.assertIn("Constructor order", plan_md)

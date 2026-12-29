@@ -698,6 +698,8 @@ class TestValidationAndRelease(unittest.TestCase):
         self.assertIn("## Essential — 80/20", plan_text)
         self.assertIn("## Beyond 80/20 — Road to Excellence", plan_text)
         self.assertIn("- [ ] Essential — 80/20 complete", plan_text)
+        self.assertIn("============================\nEssential — 80/20\n============================", mobile_text)
+        self.assertIn("----------------------------\n[ ] Essential — 80/20 complete\n    Stop here or continue below.\n----------------------------", mobile_text)
         self.assertIn("### 3. Vectors", plan_text)
         self.assertIn("### 4. Matrices", plan_text)
         self.assertNotIn("Optional work", plan_text)
@@ -824,6 +826,63 @@ class TestValidationAndRelease(unittest.TestCase):
             adr.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(ROOT / "docs" / "adr" / "0001-progressive-two-section-plan.md", adr)
             subprocess.run(["git", "add", "docs/adr/0001-progressive-two-section-plan.md"], cwd=exempt_repo, check=True)
+            res_ok = self._run_repo_audit(exempt_repo)
+            self.assertEqual(res_ok.returncode, 0, res_ok.stdout + res_ok.stderr)
+
+    def test_local_portable_preview_audit_guard_mutations_and_exemptions(self) -> None:
+        combined_key = "links_and_" + "pdf_jumps"
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+
+            # 1. Removing split check references from SKILL.md or references/outputs.md fails audit.
+            for rel in ("SKILL.md", "references/outputs.md"):
+                for token in ("ordinary_links", "portable_pdf_references", "native_pdf_navigation"):
+                    with self.subTest(rel=rel, missing_token=token):
+                        repo = base / f"miss-{Path(rel).stem}-{token}"
+                        self._copy_tracked_repo(repo)
+                        target = repo / rel
+                        target.write_text(target.read_text(encoding="utf-8").replace(token, "removed"), encoding="utf-8")
+                        res = self._run_repo_audit(repo)
+                        self.assertNotEqual(res.returncode, 0)
+                        self.assertIn(
+                            f"{rel}: local portable preview contract violation (missing required check reference {token!r})",
+                            res.stderr,
+                        )
+
+            # 2. Reintroducing combined links_and_pdf_jumps as an active requirement fails audit (local & web).
+            for idx, (rel, snippet) in enumerate([
+                ("SKILL.md", f"\nRecord verdicts for `{combined_key}` on fresh runs.\n"),
+                ("references/outputs.md", f"\nRequire `{combined_key}=pass` before delivery.\n"),
+                ("examples/synthetic-linear-algebra/README.md", f"\nCheck `{combined_key}` in preview.\n"),
+                ("assets/web-skill/SKILL.md", f"\nCheck `{combined_key}` in preview.\n"),
+            ]):
+                with self.subTest(active_regression=rel):
+                    repo = base / f"combined-fail-{idx}"
+                    self._copy_tracked_repo(repo)
+                    target = repo / rel
+                    target.write_text(target.read_text(encoding="utf-8") + snippet, encoding="utf-8")
+                    res = self._run_repo_audit(repo)
+                    self.assertNotEqual(res.returncode, 0, f"Active {combined_key} regression in {rel} must fail audit")
+                    self.assertIn(rel, res.stderr)
+                    self.assertIn("local portable preview contract violation", res.stderr)
+
+            # 3. Historical preservation wording (before or after token), untracked .scratch notes, and ADR-0003 stay exempt.
+            exempt_repo = base / "portable-exempt"
+            self._copy_tracked_repo(exempt_repo)
+            scratch = exempt_repo / ".scratch" / "preview-notes.md"
+            scratch.parent.mkdir(parents=True)
+            scratch.write_text(f"Draft note: require {combined_key}=pass.\n", encoding="utf-8")
+            out_ref = exempt_repo / "references" / "outputs.md"
+            out_ref.write_text(
+                out_ref.read_text(encoding="utf-8")
+                + f"\nPreserve historical `{combined_key}=fail` records under the old schema.\n"
+                + f"Never migrate `{combined_key}=fail` under the old schema.\n",
+                encoding="utf-8",
+            )
+            adr = exempt_repo / "docs" / "adr" / "0003-zed-preview-and-unicode-math.md"
+            adr.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(ROOT / "docs" / "adr" / "0003-zed-preview-and-unicode-math.md", adr)
+            subprocess.run(["git", "add", "docs/adr/0003-zed-preview-and-unicode-math.md"], cwd=exempt_repo, check=True)
             res_ok = self._run_repo_audit(exempt_repo)
             self.assertEqual(res_ok.returncode, 0, res_ok.stdout + res_ok.stderr)
 

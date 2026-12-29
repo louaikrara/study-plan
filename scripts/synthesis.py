@@ -3053,6 +3053,7 @@ _REPORT_TEXT: dict[str, dict[str, str]] = {
         "formulation": "Typical formulation: {value}",
         "variants": "Meaningful variants: {value}",
         "single_variant": "single observed formulation",
+        "multiple_unlabeled_variants": "multiple observed formulations (no distinct variant labels recorded)",
         "linked_evidence": "Linked evidence:",
         "missing_ev": "Linked evidence: Missing reference (no question locator recorded)",
         "year_exam": "{year} exam",
@@ -3098,6 +3099,7 @@ _REPORT_TEXT: dict[str, dict[str, str]] = {
         "formulation": "Formulation typique : {value}",
         "variants": "Variantes significatives : {value}",
         "single_variant": "formulation unique observée",
+        "multiple_unlabeled_variants": "plusieurs formulations observées (aucun libellé de variante distinct enregistré)",
         "linked_evidence": "Preuves liées :",
         "missing_ev": "Preuves liées : Référence manquante (aucun emplacement de question enregistré)",
         "year_exam": "examen {year}",
@@ -3143,6 +3145,7 @@ _REPORT_TEXT: dict[str, dict[str, str]] = {
         "formulation": "الصياغة النموذجية: {value}",
         "variants": "التنويعات المهمة: {value}",
         "single_variant": "صياغة واحدة مرصودة",
+        "multiple_unlabeled_variants": "عدة صياغات مرصودة (لم تُسجَّل تسميات مميَّزة للتنويعات)",
         "linked_evidence": "الأدلة المرتبطة:",
         "missing_ev": "الأدلة المرتبطة: مرجع مفقود (لا يوجد موقع سؤال مسجَّل)",
         "year_exam": "امتحان {year}",
@@ -3263,6 +3266,178 @@ def _recurrence_summary(entry: dict[str, Any]) -> dict[str, Any]:
     return rows[0] if len(rows) == 1 else {"cohorts": rows}
 
 
+_ASSESSMENT_TYPE_LABELS: dict[str, dict[str, str]] = {
+    "english": {
+        "final": "final",
+        "midterm": "midterm",
+        "retake": "retake",
+        "resit": "resit",
+        "rattrapage": "retake",
+        "quiz": "quiz",
+        "partial": "midterm",
+        "partiel": "midterm",
+        "exam": "exam",
+    },
+    "french": {
+        "final": "examen final",
+        "midterm": "partiel",
+        "retake": "rattrapage",
+        "resit": "rattrapage",
+        "rattrapage": "rattrapage",
+        "quiz": "contrôle",
+        "partial": "partiel",
+        "partiel": "partiel",
+        "exam": "examen",
+    },
+    "arabic": {
+        "final": "امتحان نهائي",
+        "midterm": "امتحان نصفي",
+        "retake": "امتحان استدراكي",
+        "resit": "امتحان استدراكي",
+        "rattrapage": "امتحان استدراكي",
+        "quiz": "اختبار قصير",
+        "partial": "امتحان نصفي",
+        "partiel": "امتحان نصفي",
+        "exam": "امتحان",
+    },
+}
+
+_PLACEHOLDER_VARIANT_RE = re.compile(
+    r"^(?:v|var|variant|opt|option|case|type|q|ex|item|id)(?:[_-][A-Za-z0-9]{1,8}|\d+)$"
+    r"|^(?:default|standard|base|main|normal|basic|single|none|unknown|other|tbd|placeholder|tmp|temp)$",
+    re.I,
+)
+_OPAQUE_KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+
+
+def _assessment_source_stem(assessment: dict[str, Any]) -> str:
+    src = str(assessment.get("source_locator") or "").strip()
+    if not src:
+        srcs = assessment.get("statement_sources") or ()
+        src = str(srcs[0]).strip() if srcs else ""
+    return Path(src).stem if src else ""
+
+
+def _format_sitting_description(
+    sid: str,
+    assessment: dict[str, Any] | None,
+    *,
+    lang: str,
+    disambiguate: bool = False,
+) -> str | None:
+    """Return a human-readable sitting description grounded in assessment metadata without leaking raw IDs."""
+    if isinstance(assessment, dict):
+        for key in ("sitting_label", "display_label", "title", "label"):
+            val = str(assessment.get(key) or "").strip()
+            if val:
+                return val
+        year = assessment.get("year")
+        raw_type = str(assessment.get("assessment_type") or assessment.get("type") or "").strip().casefold()
+        type_map = _ASSESSMENT_TYPE_LABELS.get(lang, _ASSESSMENT_TYPE_LABELS["english"])
+        type_lbl = type_map.get(raw_type) or (raw_type if raw_type and " " in raw_type else type_map["exam"])
+        if isinstance(year, int) and not isinstance(year, bool):
+            base = f"{year} {type_lbl}" if lang == "english" else f"{type_lbl} {year}"
+            if disambiguate:
+                extra = str(assessment.get("syllabus_period") or "").strip()
+                if not extra or extra == str(year):
+                    extra = _assessment_source_stem(assessment)
+                if extra and extra.casefold() not in base.casefold():
+                    return f"{base} ({extra})"
+            return base
+        stem = _assessment_source_stem(assessment)
+        if stem:
+            return stem
+    clean_sid = str(sid or "").strip()
+    if clean_sid and " " in clean_sid and not _OPAQUE_KEY_RE.fullmatch(clean_sid):
+        return clean_sid
+    return None
+
+
+def _is_placeholder_variant_id(vid: str, *, family_id: str, family_label: str) -> bool:
+    clean = vid.strip()
+    if not clean:
+        return True
+    if _PLACEHOLDER_VARIANT_RE.fullmatch(clean):
+        return True
+    low = clean.casefold()
+    if family_id and low == family_id.strip().casefold():
+        return True
+    if " " not in clean and "_" not in clean and "-" not in clean:
+        label_tokens = {tok.casefold() for tok in re.findall(r"[A-Za-z0-9]+", family_label)}
+        if low in label_tokens:
+            return True
+    return False
+
+
+def _collect_meaningful_variants(
+    f_entry: dict[str, Any],
+    qs: list[dict[str, Any]],
+    *,
+    family_id: str,
+    family_label: str,
+) -> tuple[list[str], int]:
+    """Return (meaningful_display_variants, distinct_variant_count) without leaking placeholder keys."""
+    raw_entries: dict[str, dict[str, Any]] = {}
+    order: list[str] = []
+
+    def _register(vid: str, label: str, constraints: list[str]) -> None:
+        key = vid or label or "|".join(constraints)
+        if not key:
+            return
+        if key not in raw_entries:
+            raw_entries[key] = {"vid": vid, "label": label, "constraints": []}
+            order.append(key)
+        entry = raw_entries[key]
+        if label and not entry["label"]:
+            entry["label"] = label
+        for c in constraints:
+            c_clean = str(c).strip()
+            if c_clean and c_clean not in entry["constraints"]:
+                entry["constraints"].append(c_clean)
+
+    for coh in (f_entry.get("cohorts") or ()):
+        for vd in (coh.get("variant_details") or ()):
+            if not isinstance(vd, dict):
+                continue
+            _register(
+                str(vd.get("variant_id") or "").strip(),
+                str(vd.get("variant_label") or vd.get("label") or vd.get("description") or "").strip(),
+                [str(c) for c in (vd.get("constraints") or ()) if str(c).strip()],
+            )
+    for q in qs:
+        _register(
+            str(q.get("variant_id") or "").strip(),
+            str(q.get("variant_label") or q.get("variant_description") or "").strip(),
+            [str(c) for c in (q.get("constraints") or ()) if str(c).strip()],
+        )
+
+    distinct_count = len(order)
+    display: list[str] = []
+    seen_disp: set[str] = set()
+    for key in order:
+        entry = raw_entries[key]
+        vid = entry["vid"]
+        vlabel = entry["label"]
+        c_txt = ", ".join(entry["constraints"])
+        text = ""
+        if vlabel:
+            text = f"{vlabel} ({c_txt})" if c_txt else vlabel
+        elif c_txt:
+            is_meaningful_vid = (
+                bool(vid)
+                and not _is_placeholder_variant_id(vid, family_id=family_id, family_label=family_label)
+                and (" " in vid or "_" in vid or "-" in vid)
+            )
+            text = f"{vid} ({c_txt})" if is_meaningful_vid else c_txt
+        elif vid and not _is_placeholder_variant_id(vid, family_id=family_id, family_label=family_label):
+            if distinct_count > 1 or " " in vid:
+                text = vid
+        if text and text.casefold() not in seen_disp:
+            seen_disp.add(text.casefold())
+            display.append(text)
+    return display, distinct_count
+
+
 def render_module_exam_patterns_md(
     synthesis: dict[str, dict[str, Any]],
     *,
@@ -3318,6 +3493,17 @@ def render_module_exam_patterns_md(
 
     by_family_freq = freq.get("by_family") or {}
     by_topic_freq = freq.get("by_topic") or {}
+    topic_title_by_id: dict[str, str] = {
+        str(tid).strip(): str((te or {}).get("title") or "").strip()
+        for tid, te in by_topic_freq.items()
+        if str(tid).strip() and str((te or {}).get("title") or "").strip()
+    }
+    assessment_by_sid: dict[str, dict[str, Any]] = {}
+    for a in assessments:
+        for key in (a.get("sitting_id"), a.get("canonical_assessment_id")):
+            k = str(key or "").strip()
+            if k and k not in assessment_by_sid:
+                assessment_by_sid[k] = a
     fam_by_id = {
         str(f.get("family_id") or ""): f
         for f in (patterns.get("families") or ())
@@ -3353,12 +3539,20 @@ def render_module_exam_patterns_md(
     if norm_guidance["exam_format"].casefold() not in {"", "unknown"}:
         lines.append(_bullet(tx["format"].format(value=_sanitize_md_inline(norm_guidance["exam_format"]))))
         has_guidance = True
+    def _display_guidance_target(raw_id: str) -> str:
+        if raw_id in topic_title_by_id:
+            return topic_title_by_id[raw_id]
+        fam_entry = fam_by_id.get(raw_id)
+        if isinstance(fam_entry, dict) and str(fam_entry.get("label") or "").strip():
+            return str(fam_entry["label"]).strip()
+        return raw_id
+
     if g_emph_topics or g_emph_fams:
-        labels = sorted(g_emph_topics | g_emph_fams)
+        labels = sorted({_display_guidance_target(x) for x in (g_emph_topics | g_emph_fams)})
         lines.append(_bullet(tx["emphasized"].format(value=tx["sep"].join(_sanitize_md_inline(x) for x in labels))))
         has_guidance = True
     if g_excl_topics or g_excl_fams:
-        labels = sorted(g_excl_topics | g_excl_fams)
+        labels = sorted({_display_guidance_target(x) for x in (g_excl_topics | g_excl_fams)})
         lines.append(_bullet(tx["excluded_req"].format(value=tx["sep"].join(_sanitize_md_inline(x) for x in labels))))
         has_guidance = True
     for field in ("scope_topics", "hints"):
@@ -3376,7 +3570,8 @@ def render_module_exam_patterns_md(
 
     def _statement_refs(assessment: dict[str, Any]) -> str:
         sources = assessment.get("statement_sources") or [assessment.get("source_locator")]
-        label = assessment.get("sitting_id") or assessment.get("canonical_assessment_id")
+        sid = str(assessment.get("sitting_id") or assessment.get("canonical_assessment_id") or "")
+        label = _format_sitting_description(sid, assessment, lang=base_lang)
         return tx["sep"].join(
             markdown_lint.format_source_ref_md(source, label=label, root=canonical_root, lang=base_lang)
             for source in dict.fromkeys(sources)
@@ -3471,29 +3666,46 @@ def render_module_exam_patterns_md(
 
         sittings_set: set[str] = set()
         years_set: set[int] = set()
-        variants_list: list[str] = []
-        seen_vars: set[str] = set()
         for coh in (f_entry.get("cohorts") or ()):
             for sid in (coh.get("present_sittings") or ()):
                 sittings_set.add(str(sid))
             for yr in (coh.get("years") or ()):
                 if isinstance(yr, int):
                     years_set.add(yr)
-            for vd in (coh.get("variant_details") or ()):
-                vid = str(vd.get("variant_id") or "").strip()
-                if vid and vid not in seen_vars:
-                    seen_vars.add(vid)
-                    c_txt = ", ".join(str(c) for c in (vd.get("constraints") or ()))
-                    variants_list.append(f"{vid} ({c_txt})" if c_txt else vid)
         for q in qs:
             if q.get("sitting_id"):
                 sittings_set.add(str(q["sitting_id"]))
             if isinstance(q.get("year"), int):
                 years_set.add(q["year"])
-            vid = str(q.get("variant_id") or "").strip()
-            if vid and vid not in seen_vars:
-                seen_vars.add(vid)
-                variants_list.append(vid)
+
+        variants_list, distinct_variant_count = _collect_meaningful_variants(
+            f_entry,
+            qs,
+            family_id=fid,
+            family_label=raw_label,
+        )
+
+        # Build supported human sitting descriptions without exposing synthetic IDs like final24.
+        sorted_sids = sorted(sittings_set)
+        raw_sitting_labels = [
+            _format_sitting_description(sid, assessment_by_sid.get(sid), lang=base_lang, disambiguate=False)
+            for sid in sorted_sids
+        ]
+        sitting_counts: dict[str, int] = {}
+        for lbl in raw_sitting_labels:
+            if lbl:
+                sitting_counts[lbl] = sitting_counts.get(lbl, 0) + 1
+        sitting_descriptions: list[str] = []
+        for sid, base_lbl in zip(sorted_sids, raw_sitting_labels):
+            if not base_lbl:
+                continue
+            final_lbl = (
+                _format_sitting_description(sid, assessment_by_sid.get(sid), lang=base_lang, disambiguate=True)
+                if sitting_counts.get(base_lbl, 0) > 1
+                else base_lbl
+            )
+            if final_lbl and final_lbl not in sitting_descriptions:
+                sitting_descriptions.append(final_lbl)
 
         formulation = ""
         for q in qs:
@@ -3524,15 +3736,16 @@ def render_module_exam_patterns_md(
         lines.append(_heading("###", f"{rank}. {raw_label}"))
         lines.append("")
         if topic_ids:
-            lines.append(_bullet(tx["topic"].format(value=tx["sep"].join(_sanitize_md_inline(t) for t in topic_ids))))
+            display_topics = list(dict.fromkeys(_sanitize_md_inline(topic_title_by_id.get(t) or t) for t in topic_ids))
+            lines.append(_bullet(tx["topic"].format(value=tx["sep"].join(display_topics))))
         lines.append(_bullet(tx["priority"].format(tier=tier, reason=tier_reason)))
         for ratio in _ratios(f_entry, topic=False):
             lines.append(_bullet(tx["hist_evidence"].format(ratio=ratio)))
         if years_set:
             yrs_val = ", ".join(str(y) for y in sorted(years_set))
             lines.append(_bullet(tx["years"].format(value=yrs_val)))
-        if sittings_set:
-            sit_val = ", ".join(sorted(sittings_set))
+        if sitting_descriptions:
+            sit_val = tx["sep"].join(_sanitize_md_inline(s) for s in sitting_descriptions)
             lines.append(_bullet(tx["sittings"].format(value=sit_val)))
         if is_excl:
             lines.append(_bullet(tx["guidance_excl"].format(reason=_sanitize_md_inline(exclusion_detail(excl_reason, base_lang)))))
@@ -3544,6 +3757,8 @@ def render_module_exam_patterns_md(
         if variants_list:
             vars_fmt = tx["var_sep"].join(_sanitize_md_inline(v) for v in variants_list)
             lines.append(_bullet(tx["variants"].format(value=vars_fmt)))
+        elif distinct_variant_count > 1:
+            lines.append(_bullet(tx["variants"].format(value=tx["multiple_unlabeled_variants"])))
         else:
             lines.append(_bullet(tx["variants"].format(value=tx["single_variant"])))
 
@@ -3553,7 +3768,8 @@ def render_module_exam_patterns_md(
                 if q.get("year"):
                     yr_label = tx["year_exam"].format(year=str(q["year"]))
                 else:
-                    yr_label = str(q.get("sitting_id") or "exam")
+                    q_sid = str(q.get("sitting_id") or q.get("canonical_assessment_id") or "").strip()
+                    yr_label = _format_sitting_description(q_sid, assessment_by_sid.get(q_sid), lang=base_lang)
                 ref_md = markdown_lint.format_source_ref_md(
                     q.get("source_locator"),
                     label=yr_label,
@@ -3803,6 +4019,15 @@ def _parse_task_num(task_id: Any) -> int:
 
 
 _GAP_TRANSLATIONS = {
+    "english": {
+        "no_past_exams": "No past exams available; priorities use curriculum emphasis and recurrence is unavailable.",
+        "missing_reading_evidence": "No course reading locator found for {target}.",
+        "missing_foundation": "Supplied materials skip {target}; review this foundation before starting this task.",
+        "missing_td_tp_practice": "No matching TD/TP exercise found for {target}.",
+        "missing_td_tp_bridge": "No matching TD/TP exercise found for {target}.",
+        "indeterminate_sittings": "{count} additional paper(s) indeterminate for {target}.",
+        "combined_transfer_check": "Schedule at least one combined practice task for {target} or disclose missing transfer.",
+    },
     "french": {
         "no_past_exams": "Aucun ancien sujet disponible. Les priorités suivent le programme.",
         "indeterminate_exam_evidence": "Les sujets illisibles ou incertains sont exclus du dénominateur ({papers} épreuves, {sources} sources non attribuées).",
@@ -3833,9 +4058,102 @@ def gap_detail(gap: dict, language: str) -> str:
         return str(gap.get("original_detail") or gap.get("detail") or gap.get("kind") or "gap")
     template = _GAP_TRANSLATIONS.get(language, {}).get(gap.get("kind"))
     if template:
-        return template.format(target=gap.get("foundation") or gap.get("title") or gap.get("target"), count=gap.get("count", "؟"),
-                               papers=gap.get("papers", "؟"), sources=gap.get("sources", "؟"))
+        unknown_num = "؟" if language == "arabic" else "?"
+        target = (
+            gap.get("foundation")
+            or gap.get("title")
+            or gap.get("family_label")
+            or gap.get("target")
+        )
+        return template.format(
+            target=target,
+            count=gap.get("count", unknown_num),
+            papers=gap.get("papers", unknown_num),
+            sources=gap.get("sources", unknown_num),
+        )
     return gap.get("original_detail") or gap.get("detail") or gap.get("kind") or "gap"
+
+
+def student_facing_gaps(study_plan: dict[str, Any], language: str) -> list[str]:
+    """Consolidate duplicate student-facing missing-TD/TP summaries while keeping private records intact."""
+    raw_gaps = [g for g in (study_plan.get("gaps") or ()) if isinstance(g, dict)]
+    if not raw_gaps:
+        return []
+
+    topic_titles: dict[str, str] = {}
+    family_topics: dict[str, list[str]] = {}
+    family_labels: dict[str, str] = {}
+
+    def _register_family(fid: str, flbl: str, tid: str) -> None:
+        if not fid:
+            return
+        if tid and tid not in family_topics.setdefault(fid, []):
+            family_topics[fid].append(tid)
+        if flbl and fid not in family_labels:
+            family_labels[fid] = flbl
+
+    for blk_key in ("core_topics", "optional_topics"):
+        for blk in (study_plan.get(blk_key) or ()):
+            if not isinstance(blk, dict):
+                continue
+            tid = str(blk.get("topic_id") or "").strip()
+            title = str(blk.get("title") or "").strip()
+            if tid and title:
+                topic_titles[tid] = title
+            for qt in (blk.get("question_types") or ()):
+                if isinstance(qt, dict):
+                    _register_family(str(qt.get("family_id") or "").strip(), str(qt.get("label") or "").strip(), tid)
+            for task in (blk.get("tasks") or ()):
+                if isinstance(task, dict):
+                    _register_family(str(task.get("family_id") or "").strip(), str(task.get("family_label") or "").strip(), tid)
+
+    practice_gap_tids: set[str] = set()
+    practice_gap_titles: set[str] = set()
+    for g in raw_gaps:
+        if g.get("kind") == "missing_td_tp_practice":
+            for cand in (g.get("topic_id"), g.get("target")):
+                if isinstance(cand, str) and cand.strip():
+                    practice_gap_tids.add(cand.strip())
+            t_lbl = str(g.get("title") or "").strip()
+            if t_lbl:
+                practice_gap_titles.add(t_lbl.casefold())
+
+    rendered: list[str] = []
+    seen_rendered: set[str] = set()
+    for g in raw_gaps:
+        kind = str(g.get("kind") or "").strip()
+        target_str = str(g.get("target") or "").strip()
+        g_tids: list[str] = []
+        if isinstance(g.get("topic_ids"), list):
+            g_tids = [str(x).strip() for x in g["topic_ids"] if str(x).strip()]
+        elif isinstance(g.get("topic_id"), str) and g["topic_id"].strip():
+            g_tids = [g["topic_id"].strip()]
+        elif target_str in family_topics:
+            g_tids = list(family_topics[target_str])
+        elif target_str in topic_titles:
+            g_tids = [target_str]
+
+        if kind == "missing_td_tp_bridge":
+            if g_tids and all(tid in practice_gap_tids for tid in g_tids):
+                continue
+            g_title = str(g.get("title") or "").strip()
+            if g_title and g_title.casefold() in practice_gap_titles:
+                continue
+
+        enriched = dict(g)
+        if not enriched.get("title"):
+            resolved_titles = [topic_titles[t] for t in g_tids if t in topic_titles]
+            if resolved_titles:
+                enriched["title"] = ", ".join(dict.fromkeys(resolved_titles))
+        if not enriched.get("family_label") and target_str in family_labels:
+            enriched["family_label"] = family_labels[target_str]
+
+        text = gap_detail(enriched, language)
+        norm = " ".join(text.split()).strip()
+        if norm and norm.casefold() not in seen_rendered:
+            seen_rendered.add(norm.casefold())
+            rendered.append(text)
+    return rendered
 
 
 def _matches_exam_format(item: dict, requested: str) -> bool:
@@ -4386,7 +4704,7 @@ def build_study_plan(
                 if not is_mastered or _is_already_checked(read_obj, is_sole_read=True):
                     topic_tasks.append(_assign_task_id(read_obj, is_sole_read=True))
             elif not is_mastered:
-                _add_gap("missing_reading_evidence", tid, f"No course reading locator found for topic {tid} ({title}).", title=title)
+                _add_gap("missing_reading_evidence", tid, f"No course reading locator found for {title}.", topic_id=tid, title=title)
 
         # 1b. Simple bridging exercise(s) from course_map (skip unchecked bridging for mastered topics)
         raw_bridging: list[Any] = list(cm_t.get("bridging_exercises") or ())
@@ -4498,7 +4816,7 @@ def build_study_plan(
                     continue
                 extra_opt_tasks.append(_assign_task_id(td_opt))
         elif not prerequisite_only and not is_mastered:
-            _add_gap("missing_td_tp_practice", tid, f"No matching TD/TP exercise found for topic {tid} ({title}).", title=title)
+            _add_gap("missing_td_tp_practice", tid, f"No matching TD/TP exercise found for {title}.", topic_id=tid, title=title)
 
         # 3. Representative past questions & variations with distinct learning value
         if not is_no_exam:
@@ -4782,13 +5100,36 @@ def build_study_plan(
         if t_id:
             reading_justifications[t_id] = copy.deepcopy(just_entry)
 
-    # Propagate synthesis & course_map gaps
+    # Propagate synthesis & course_map gaps (retaining separate private bridge records with topic/title metadata)
+    priorities_by_fid = {
+        str(p.get("family_id") or "").strip(): p
+        for p in priorities_list
+        if str(p.get("family_id") or "").strip()
+    }
     for cg in (tp.get("coverage_gaps") or ()):
         if isinstance(cg, dict):
+            fid = str(cg.get("family_id") or "").strip()
+            cg_tid = str(cg.get("topic_id") or "").strip()
+            pri_meta = priorities_by_fid.get(fid) or {}
+            cg_tids = [cg_tid] if cg_tid else [str(t).strip() for t in (pri_meta.get("topic_ids") or ()) if str(t).strip()]
+            resolved_titles = [
+                str((cm_topics.get(t) or {}).get("title") or (by_topic_freq.get(t) or {}).get("title") or "").strip()
+                for t in cg_tids
+            ]
+            resolved_titles = [t for t in resolved_titles if t]
+            fam_label = str(pri_meta.get("label") or "").strip()
+            gap_ctx: dict[str, Any] = {"count": cg.get("count")}
+            if cg_tids:
+                gap_ctx["topic_ids"] = cg_tids
+            if resolved_titles:
+                gap_ctx["title"] = ", ".join(dict.fromkeys(resolved_titles))
+            if fam_label:
+                gap_ctx["family_label"] = fam_label
             _add_gap(
                 str(cg.get("kind") or "coverage_gap"),
-                str(cg.get("family_id") or cg.get("topic_id") or "general"),
-                str(cg.get("detail") or cg.get("kind") or "coverage gap"), count=cg.get("count"),
+                str(fid or cg_tid or "general"),
+                str(cg.get("detail") or cg.get("kind") or "coverage gap"),
+                **gap_ctx,
             )
 
     language_profile = profile or {}
