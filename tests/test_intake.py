@@ -2071,16 +2071,56 @@ class TestCompactRoleAssignmentTable(unittest.TestCase):
         self.assertIn("role_assignments", conflict_keys)
         self.assertIn("role_main_agent", conflict_keys)
 
-        # 5. Table display-name aliases (e.g. "Difficult scan reader", "Independent reviewer") parse too.
+        # 5. Table display-name aliases, short aliases ("course:", "scan:"), and option value "accept_suggested".
         alias_parsed = intake.parse_intake_reply(
             form,
-            f"{role_num} Difficult scan reader: Alpha Core high, Independent reviewer: Alpha Deep high",
+            f"{role_num} Difficult scan reader: Alpha Core high, Independent reviewer: Alpha Deep high, course: Alpha Core medium",
             {"module_name": "Linear Algebra"},
             caps,
         )
         self.assertEqual(alias_parsed["conflicts"], [])
         self.assertEqual(alias_parsed["role_selections"]["difficult_scan"]["model_id"], "alpha-core")
         self.assertEqual(alias_parsed["role_selections"]["reviewer"]["model_id"], "alpha-deep")
+        self.assertEqual(alias_parsed["role_selections"]["course_reader"]["model_id"], "alpha-core")
+
+        scan_parsed = intake.parse_intake_reply(
+            form,
+            f"{role_num} scan: Alpha Core high",
+            {"module_name": "Linear Algebra"},
+            caps,
+        )
+        self.assertEqual(scan_parsed["conflicts"], [])
+        self.assertEqual(scan_parsed["role_selections"]["difficult_scan"]["model_id"], "alpha-core")
+
+        opt_val_parsed = intake.parse_intake_reply(
+            form,
+            f"{role_num} accept_suggested",
+            {"module_name": "Linear Algebra"},
+            caps,
+        )
+        self.assertEqual(opt_val_parsed["conflicts"], [])
+        self.assertEqual(
+            opt_val_parsed["role_selections"]["exam_reader"]["model_id"],
+            form["suggested_roles"]["exam_reader"]["model_id"],
+        )
+
+        # 5b. "accept suggested roles except ..." and "accept all except ..." stay scoped to roles.
+        for phrase in ("accept suggested roles except", "accept all except"):
+            exc_parsed = intake.parse_intake_reply(
+                form,
+                f"{role_num} {phrase} exam_reader: Alpha Core high",
+                {"module_name": "Linear Algebra"},
+                caps,
+            )
+            self.assertEqual(exc_parsed["conflicts"], [])
+            self.assertEqual(exc_parsed["role_selections"]["exam_reader"]["model_id"], "alpha-core")
+            self.assertEqual(
+                exc_parsed["role_selections"]["reviewer"]["model_id"],
+                form["suggested_roles"]["reviewer"]["model_id"],
+            )
+            self.assertNotIn("execution", exc_parsed["answers"])
+            self.assertNotIn("max_workers", exc_parsed["answers"])
+            self.assertNotIn("spending_limit", exc_parsed["answers"])
 
         # 6. Accept-all when difficult_scan has no vision suggestion keeps role_assignments unresolved.
         no_vis_caps = make_base_capabilities(
@@ -2180,7 +2220,10 @@ class TestCompactRoleAssignmentTable(unittest.TestCase):
         )
         self.assertEqual(smuggled["grants"].get("gamma"), "default_denied")
         self.assertFalse(smuggled["consent"]["new_spending"])
-        self.assertTrue(smuggled["conflicts"])
+        smuggled_details = " ".join(c["detail"] for c in smuggled["conflicts"])
+        self.assertNotIn("'accept'", smuggled_details)
+        self.assertIn("provider_grant", smuggled_details)
+        self.assertIn("spending_limit", smuggled_details)
 
         # 4. Explicit separate confirmations unlock the override cleanly.
         approved = intake.parse_intake_reply(
