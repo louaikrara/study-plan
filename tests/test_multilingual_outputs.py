@@ -605,7 +605,7 @@ class TestMultilingualModulePublication(unittest.TestCase):
                         self.assertIn("ص. 12–18", plan_md)
                         # Zed 1.34.0 Arabic-first recurrence line with parenthesized counts
                         self.assertIn("**التكرار: 5/6 امتحانات** · Method overriding (5×) · Constructor order (4×)", plan_md)
-                        self.assertIn("التكرار: 5/6 امتحانات · Method overriding (5×) · Constructor order (4×)", mobile_txt)
+                        self.assertIn("التكرار: 5/6 امتحانات · Method overriding (5×) · Constructor order (4×)", " ".join(mobile_txt.split()))
                         self.assertNotIn("\u2060", plan_md)
                         self.assertIn("مستبعد وفق توجيهات الامتحان", plan_md)
                         self.assertIn("فجوات في الأدلة", plan_md)
@@ -770,8 +770,10 @@ class TestMultilingualModulePublication(unittest.TestCase):
                     resit = "resit / Prof A / 2020-2025:"
                     self.assertIn(resit, body)
                     if "plan" in name:
-                        separator = "\n\n" if name.endswith(".md") else "\n"
-                        self.assertRegex(body, rf"4/5[^\n]*{separator}{re.escape(resit)}[^\n]*1/1")
+                        if name.endswith(".md"):
+                            self.assertRegex(body, rf"4/5[^\n]*\n\n{re.escape(resit)}[^\n]*1/1")
+                        else:
+                            self.assertRegex(body, rf"4/5[\s\S]*?\n{re.escape(resit)}[\s\S]*?1/1")
 
     def test_missing_cohort_context_limits_comparability_once_per_output(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -788,7 +790,8 @@ class TestMultilingualModulePublication(unittest.TestCase):
                         root=root, output_language=language)
                     for name, body in outputs.items():
                         with self.subTest(name=name, language=language, multiple=multiple):
-                            self.assertEqual(body.count(phrase), 1)
+                            norm_body = " ".join(body.split()) if name.endswith(".txt") else body
+                            self.assertEqual(norm_body.count(phrase), 1)
                             self.assertNotIn("unknown", body)
                             if multiple:
                                 self.assertIn("final:", body)

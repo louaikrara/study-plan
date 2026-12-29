@@ -248,6 +248,30 @@ def format_source_ref_md(
     return f"{head} — {desc}" if desc else head
 
 
+def format_source_ref_plain_parts(
+    locator: str | None,
+    *,
+    label: str | None = None,
+    pages: Any = None,
+    exercise: str | None = None,
+    subpart: str | None = None,
+    root: Path | None = None,
+    lang: str = "english",
+) -> tuple[str, str, bool]:
+    """Return (path_or_missing_label, descriptor, is_valid_path) for wrapped plain-text mobile output."""
+    eff_lang = _normalize_single_lang(lang) or "english"
+    _, desc = _format_ref_descriptor(pages, exercise, subpart, lang=eff_lang)
+    safe_loc = _is_safe_rel_locator(locator)
+    is_valid = bool(safe_loc and (root is None or _is_valid_local_file(safe_loc, root=root)))
+    if not is_valid:
+        missing_word, unavail_word = _missing_ref_labels(eff_lang)
+        raw_lbl = label.strip() if isinstance(label, str) and label.strip() else ""
+        head = f"{missing_word}: {raw_lbl}" if raw_lbl else f"{missing_word}: {unavail_word}"
+        return (head, desc, False)
+    assert safe_loc is not None
+    return (format_mobile_path(safe_loc), desc, True)
+
+
 def format_source_ref_plain(
     locator: str | None,
     *,

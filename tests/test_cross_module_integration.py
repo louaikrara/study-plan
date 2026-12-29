@@ -406,7 +406,7 @@ class TestStudyPlanWorkflow(unittest.TestCase):
             mob_txt = (root / "Trees plan mobile.txt").read_text(encoding="utf-8")
             self.assertLess(plan_md.index("1. Tree Terminology"), plan_md.index("2. BST Insertion"))
             self.assertIn("**Missing foundation:** Supplied materials skip pointer basics", plan_md)
-            self.assertIn("Missing foundation: Supplied materials skip pointer basics", mob_txt)
+            self.assertIn("Missing foundation: Supplied materials skip pointer basics", " ".join(mob_txt.split()))
             self.assertIn("pointer basics", plan_md.split("## Evidence gaps", 1)[1])
 
             # Parser ignores generated missing-foundation callout when importing progress
@@ -803,7 +803,7 @@ class TestStudyPlanWorkflow(unittest.TestCase):
             self.assertIn("Conversion binaire [ABR]", plan_md2)
             self.assertIn("2/2 exams", plan_md2)
             self.assertIn("**Missing foundation:** Supplied materials skip positional weights", plan_md2)
-            self.assertIn("Missing foundation: Supplied materials skip positional weights", mob_txt2)
+            self.assertIn("Missing foundation: Supplied materials skip positional weights", " ".join(mob_txt2.split()))
             for skipped in (t_intro_read, t_p2, t_bridge, t_found_td):
                 self.assertNotIn(f" {skipped['id']} ", plan_md2)
                 self.assertNotIn(f" {skipped['id']} ", mob_txt2)

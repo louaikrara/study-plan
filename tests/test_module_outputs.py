@@ -485,7 +485,9 @@ class TestModulePublication(unittest.TestCase):
             )
             milestone_txt_block = (
                 "---\n\n"
-                "[ ] Essential — 80/20 complete (stop here or continue with Beyond 80/20 — Road to Excellence below)\n\n"
+                "[ ] Essential — 80/20 complete (stop here or\n"
+                "    continue with Beyond 80/20 — Road to\n"
+                "    Excellence below)\n\n"
                 "---"
             )
             self.assertIn(milestone_md_block, plan_md)
@@ -852,7 +854,7 @@ class TestModulePublication(unittest.TestCase):
                     self.assertIn(empty_sub, md_text.lower())
                     self.assertIn(s1, txt_text.replace("\u2066", "").replace("\u2069", ""))
                     self.assertIn(s2, txt_text.replace("\u2066", "").replace("\u2069", ""))
-                    self.assertIn(empty_sub, txt_text.lower())
+                    self.assertIn(empty_sub, " ".join(txt_text.lower().split()))
                     parsed_md = progress.parse_checklist_progress(md_text)
                     parsed_txt = progress.parse_checklist_progress(txt_text)
                     self.assertEqual(parsed_md["task_ids"], [t["id"] for t in small_plan["tasks"]])
@@ -979,12 +981,20 @@ class TestModulePublication(unittest.TestCase):
             self.assertEqual(non_empty_before_td[-1], expected_callout)
             self.assertFalse(non_empty_before_td[-1].startswith(">"))
 
-            # Mobile plain-text callout sits immediately above the same dependent task
+            # Mobile plain-text wrapped callout sits immediately above the same dependent task
             txt_lines = mobile_txt.splitlines()
             mob_td_idx = next(i for i, ln in enumerate(txt_lines) if ln.startswith(f"[ ] {td_task_id} "))
-            mob_before_td = [ln for ln in txt_lines[:mob_td_idx] if ln.strip()]
+            mob_callout_lines: list[str] = []
+            for ln in reversed(txt_lines[:mob_td_idx]):
+                if not ln.strip():
+                    if mob_callout_lines:
+                        break
+                    continue
+                mob_callout_lines.append(ln.strip())
+            mob_callout_lines.reverse()
+            mob_callout_joined = " ".join(mob_callout_lines)
             self.assertEqual(
-                mob_before_td[-1],
+                mob_callout_joined,
                 "Missing foundation: Supplied materials skip basic tree terminology "
                 "(node, root, left/right child); review this foundation before starting the first insertion task.",
             )
@@ -995,7 +1005,7 @@ class TestModulePublication(unittest.TestCase):
             self.assertIn("missing_basics", gaps_section)
 
             # Dropping the callout on mobile breaks parity
-            dropped_mobile = mobile_txt.replace(mob_before_td[-1], "", 1)
+            dropped_mobile = mobile_txt.replace("\n".join(mob_callout_lines), "", 1)
             self.assertFalse(checklist.validate_module_parity(plan_md, dropped_mobile)["ok"])
 
             # French and Arabic localized generated prefixes (for auto-detected missing prerequisite)

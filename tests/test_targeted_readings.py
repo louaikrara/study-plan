@@ -374,7 +374,8 @@ class TestVerbatimReadingAndPracticeLabels(unittest.TestCase):
             plan_md = outputs["Architecture plan.md"]
             mobile_txt = outputs["Architecture plan mobile.txt"]
 
-            # Disjoint reading rows carry verbatim heading / worked example / passage title after page range.
+            # Disjoint reading rows carry verbatim heading / worked example / passage title after page range on desktop,
+            # and split across task head, intact path line, and locator line on mobile (#38).
             expected_read_tails = (
                 "pp. 9–12, Binary conversion",
                 "pp. 18–20, Worked Example 2.4: Two's complement",
@@ -382,7 +383,13 @@ class TestVerbatimReadingAndPracticeLabels(unittest.TestCase):
             )
             for tail in expected_read_tails:
                 self.assertIn(tail, plan_md)
-                self.assertIn(tail, mobile_txt)
+            mob_norm = " ".join(mobile_txt.split())
+            for expected_mob in (
+                "[ ] T01 Read — Binary conversion\n  Courses/Course 01 [Binary].pdf\n  pp. 9–12",
+                "[ ] T02 Read — Worked Example 2.4: Two's\n    complement\n  Courses/Course 01 [Binary].pdf\n  pp. 18–20",
+                "[ ] T03 Read — Signed overflow check\n  Courses/Course 02.pdf\n  pp. 3–4",
+            ):
+                self.assertIn(expected_mob, mobile_txt)
 
             # TD/TP row preserves verbatim exercise, subpart, exercise_label, and topic label.
             for expected in (
@@ -392,7 +399,7 @@ class TestVerbatimReadingAndPracticeLabels(unittest.TestCase):
                 "Binary representation",
             ):
                 self.assertIn(expected, plan_md)
-                self.assertIn(expected, mobile_txt)
+                self.assertIn(expected, mob_norm)
 
             # Exam practice row preserves verbatim exercise, subpart, family label, and topic label.
             exam_lines_md = [ln for ln in plan_md.splitlines() if "2024 exam" in ln]
@@ -400,12 +407,13 @@ class TestVerbatimReadingAndPracticeLabels(unittest.TestCase):
             for expected in ("Exercise 1", "part (b)", "Signed arithmetic", "Binary representation"):
                 self.assertIn(expected, exam_lines_md[0])
 
-            exam_lines_txt = [ln for ln in mobile_txt.splitlines() if "2024 exam.pdf" in ln]
-            self.assertEqual(len(exam_lines_txt), 1, mobile_txt)
+            mob_blocks = [b for b in mobile_txt.split("\n\n") if "Exams/2024 exam.pdf" in b]
+            self.assertEqual(len(mob_blocks), 1, mobile_txt)
+            exam_block_norm = " ".join(mob_blocks[0].split())
             for expected in ("Exercise 1", "part (b)", "Signed arithmetic", "Binary representation"):
-                self.assertIn(expected, exam_lines_txt[0])
+                self.assertIn(expected, exam_block_norm)
 
-            # Single-reading legacy topic also shows verbatim section_heading / title after page range.
+            # Single-reading legacy topic also shows verbatim section_heading / title on desktop and mobile.
             single_cm = copy.deepcopy(course_map)
             single_cm["topics"][0].pop("passages")
             single_cm["topics"][0]["section_heading"] = "Section 2.1 — Représentation binaire"
@@ -417,7 +425,9 @@ class TestVerbatimReadingAndPracticeLabels(unittest.TestCase):
                 root=root,
             )
             self.assertIn("pp. 9–20, Section 2.1 — Représentation binaire", single_out["Architecture plan.md"])
-            self.assertIn("pp. 9–20, Section 2.1 — Représentation binaire", single_out["Architecture plan mobile.txt"])
+            single_mob_norm = " ".join(single_out["Architecture plan mobile.txt"].split())
+            self.assertIn("Section 2.1 — Représentation binaire", single_mob_norm)
+            self.assertIn("pp. 9–20", single_mob_norm)
 
             # Parity & lint remain green.
             self.assertTrue(checklist.validate_module_parity(plan_md, mobile_txt)["ok"])

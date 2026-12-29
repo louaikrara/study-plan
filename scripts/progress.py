@@ -45,6 +45,16 @@ MISSING_FOUNDATION_PREFIXES: tuple[str, ...] = (
     "Base manquante :",
     "أساس مفقود:",
 )
+MISSING_REFERENCE_PREFIXES: tuple[str, ...] = (
+    "Missing reference:",
+    "Référence manquante:",
+    "مرجع مفقود:",
+)
+_PAGE_LOCATOR_RE = re.compile(r"^(?:pp?\.|ص\.)\s*\d+", re.I)
+_EX_LOCATOR_RE = re.compile(
+    r"^(?:exercises?|exercices?|exo\.?|ex\.?|warm-up|parts?|parties?|subparts?|questions?|problèmes?|problems?|q\.?|تمرين|تمارين|التمرين|مسألة|الجزء|فقرة)\s+[\d(]",
+    re.I,
+)
 
 
 def strip_missing_foundation_prefix(text: str) -> tuple[str | None, str]:
@@ -72,8 +82,14 @@ def _clean_text(text: str) -> str:
 def _parse_revision(lines: list[str]) -> int | None:
     if len(lines) < 2:
         return None
-    match = _REV_LINE_RE.match(_BIDI_RE.sub("", lines[1]).strip())
-    return int(match.group(1)) if match else None
+    for line in lines[1:]:
+        clean = _BIDI_RE.sub("", line).strip()
+        if not clean:
+            break
+        match = _REV_LINE_RE.match(clean)
+        if match:
+            return int(match.group(1))
+    return None
 
 
 def _generated_prefixes(labels: dict[str, str]) -> tuple[str, ...]:
@@ -82,19 +98,28 @@ def _generated_prefixes(labels: dict[str, str]) -> tuple[str, ...]:
 
 
 def _is_ref_line(body: str) -> bool:
-    stripped = body.strip()
+    stripped = _BIDI_RE.sub("", body).strip()
     if not stripped:
+        return True
+    if stripped.startswith(MISSING_REFERENCE_PREFIXES):
         return True
     first = stripped.split(" ", 1)[0]
     if re.fullmatch(r"R\d+", first):
         return True
     if "/" in first:
         return True
-    if _REF_EXT_RE.search(first):
+    if _REF_EXT_RE.search(first) or _REF_EXT_RE.search(stripped):
         return True
     if re.search(r"STUDY_(?:MOCK|MARKING)_[A-Za-z0-9][A-Za-z0-9._-]*\.md$", stripped):
         return True
     return False
+
+
+def _is_locator_line(body: str) -> bool:
+    stripped = _BIDI_RE.sub("", body).strip()
+    if not stripped:
+        return True
+    return bool(_PAGE_LOCATOR_RE.match(stripped) or _EX_LOCATOR_RE.match(stripped))
 
 
 def parse_essential_milestone_checked(text: str) -> bool | None:
@@ -105,11 +130,25 @@ def parse_essential_milestone_checked(text: str) -> bool | None:
         m = _MILESTONE_MD_RE.match(clean) or _MILESTONE_TXT_RE.match(clean)
         if not m:
             continue
-        if pos == 0 or pos + 1 >= len(non_empty):
+        if pos == 0 or non_empty[pos - 1] != "---":
             continue
-        if non_empty[pos - 1] != "---" or non_empty[pos + 1] != "---":
+        parts = [m.group(2).strip()]
+        end_pos = pos + 1
+        while end_pos < len(non_empty) and non_empty[end_pos] != "---":
+            nxt = non_empty[end_pos]
+            if (
+                nxt.startswith("#")
+                or _RAW_MD_CHECKBOX_RE.match(nxt)
+                or _MILESTONE_TXT_RE.match(nxt)
+                or _MODULE_TXT_TASK_RE.match(nxt)
+                or _TXT_TASK_RE.match(nxt)
+            ):
+                break
+            parts.append(nxt)
+            end_pos += 1
+        if end_pos >= len(non_empty) or non_empty[end_pos] != "---":
             continue
-        if "80/20" not in m.group(2):
+        if "80/20" not in " ".join(parts):
             continue
         return m.group(1).strip() != ""
     return None
@@ -222,10 +261,12 @@ def parse_checklist_progress(
     else:
         footer_headings = {eff_labels["sources"], eff_labels["marking_guides"]}
         in_note = False
+        in_head = False
         for line in lines:
             if line in footer_headings:
                 current = None
                 in_note = False
+                in_head = False
                 continue
             tm = txt_task_pat.match(_BIDI_RE.sub("", line))
             if tm:
@@ -235,16 +276,21 @@ def parse_checklist_progress(
                 if tm.group(1).strip():
                     checked.append(current)
                 in_note = False
+                in_head = True
                 continue
             if current is None or not line.strip():
                 if not line.strip():
                     in_note = False
+                    in_head = False
                 continue
             if line.startswith("    "):
                 if in_note and notes.get(current):
                     notes[current][-1] = f"{notes[current][-1]} {line.strip()}".strip()
+                elif in_head and current in titles:
+                    titles[current] = f"{titles[current]} {_BIDI_RE.sub('', line).strip()}".strip()
                 continue
             if line.startswith("  "):
+                in_head = False
                 body = line[2:]
                 note = _BIDI_RE.sub("", body)
                 if is_missing_foundation_line(note):
@@ -258,7 +304,7 @@ def parse_checklist_progress(
                     in_note = True
                 elif body.startswith(gen_prefixes):
                     in_note = False
-                elif _is_ref_line(body):
+                elif _is_ref_line(body) or (use_module_re and _is_locator_line(body)):
                     in_note = False
                 else:
                     _add_note(current, body)
@@ -267,6 +313,7 @@ def parse_checklist_progress(
             # Any other non-indented line is a section/day heading ending the block.
             current = None
             in_note = False
+            in_head = False
 
     return {
         "format": detected,
