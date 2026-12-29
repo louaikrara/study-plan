@@ -688,6 +688,59 @@ def _check_prerequisite_graph_gate(
     return graph
 
 
+def _check_selection_rationale_gate(
+    root: Path,
+    draft_or_plan: dict[str, Any] | None,
+    *,
+    require: bool = False,
+) -> dict[str, Any] | None:
+    """Enforce a valid persisted selection-rationale artifact on fresh runs while keeping legacy v2.0.0 readable."""
+    canonical_root = subject_state.resolve_subject_root(root)
+    rationale_path = canonical_root / synthesis.SELECTION_RATIONALE_REL
+
+    sources: list[dict[str, Any]] = []
+    if isinstance(draft_or_plan, dict):
+        sources.append(draft_or_plan)
+        if isinstance(draft_or_plan.get("study_plan"), dict):
+            sources.append(draft_or_plan["study_plan"])
+
+    saved_study_plan: dict[str, Any] | None = None
+    for rel in ("planning/study-plan.json", "state.json"):
+        p = canonical_root / subject_state.STATE_DIR_NAME / rel
+        if p.is_file():
+            try:
+                loaded = json.loads(p.read_text(encoding="utf-8"))
+            except (OSError, ValueError, json.JSONDecodeError):
+                loaded = None
+            if isinstance(loaded, dict):
+                sources.append(loaded)
+                if rel == "planning/study-plan.json":
+                    saved_study_plan = loaded
+
+    has_marker = any(
+        src.get("requires_selection_rationale") is True
+        or bool(src.get("selection_rationale_rel"))
+        or bool(src.get("selection_rationale"))
+        for src in sources
+    )
+    if not require and not rationale_path.is_file() and not has_marker:
+        return None
+    if not rationale_path.is_file():
+        raise ValueError(f"Missing required selection rationale at {synthesis.SELECTION_RATIONALE_REL}.")
+
+    study_plan: dict[str, Any] | None = saved_study_plan
+    if isinstance(draft_or_plan, dict):
+        nested = draft_or_plan.get("study_plan")
+        if isinstance(nested, dict):
+            study_plan = nested
+        elif "tasks" in draft_or_plan or "core_topics" in draft_or_plan:
+            study_plan = draft_or_plan
+
+    rationale = synthesis.load_selection_rationale(canonical_root)
+    synthesis.validate_selection_rationale(rationale, study_plan=study_plan, raise_on_error=True)
+    return rationale
+
+
 def prepare_reviewer_bundle(
     root: str | Path,
     *,
@@ -707,6 +760,7 @@ def prepare_reviewer_bundle(
     reviewer_context_id: str | None = None,
     simplified_planning: bool = False,
     require_prerequisite_graph: bool = False,
+    require_selection_rationale: bool = False,
     write: bool = False,
     owner_role: str = "parent",
 ) -> dict[str, Any]:
@@ -728,6 +782,11 @@ def prepare_reviewer_bundle(
             canonical_root,
             draft,
             require=require_prerequisite_graph,
+        )
+        selection_rationale = _check_selection_rationale_gate(
+            canonical_root,
+            draft,
+            require=require_selection_rationale,
         )
     except (OSError, ValueError, json.JSONDecodeError) as exc:
         raise ReviewerBundleError(str(exc)) from exc
@@ -809,6 +868,9 @@ def prepare_reviewer_bundle(
     if prereq_graph is not None:
         bundle["prerequisite_graph_rel"] = synthesis.PREREQUISITE_GRAPH_REL
         bundle["prerequisite_graph"] = copy.deepcopy(prereq_graph)
+    if selection_rationale is not None:
+        bundle["selection_rationale_rel"] = synthesis.SELECTION_RATIONALE_REL
+        bundle["selection_rationale"] = copy.deepcopy(selection_rationale)
 
     if write:
         plan_dir = subject_state.ensure_state_dir(canonical_root) / "planning"
@@ -1180,6 +1242,7 @@ def record_adjudication(
     force_major_rewrite: bool = False,
     budget_free: bool = False,
     require_prerequisite_graph: bool = False,
+    require_selection_rationale: bool = False,
     write: bool = False,
     owner_role: str = "parent",
 ) -> dict[str, Any]:
@@ -1194,6 +1257,11 @@ def record_adjudication(
             canonical_root,
             context,
             require=require_prerequisite_graph,
+        )
+        _check_selection_rationale_gate(
+            canonical_root,
+            context,
+            require=require_selection_rationale,
         )
     except (OSError, ValueError, json.JSONDecodeError) as exc:
         raise ReviewerValidationError([str(exc)]) from exc
@@ -1569,6 +1637,7 @@ def require_verified_publication(base: Path, state: dict, profile: dict, plan: d
             raise ValueError("Publication blocked: " + "; ".join(errors))
         _require_reading_evidence(plan)
     _check_prerequisite_graph_gate(base.parent, plan)
+    _check_selection_rationale_gate(base.parent, plan)
     if any(type(value) is not int or value != revision for value in (
         review.get("revision"), route.get("revision"), outcome.get("revision"), outcome.get("verified_revision")
     )):
@@ -1778,6 +1847,7 @@ def main(argv: list[str] | None = None) -> int:
     p_rev.add_argument("--revision", type=int, default=1)
     p_rev.add_argument("--simplified", action="store_true", dest="simplified")
     p_rev.add_argument("--require-prerequisite-graph", action="store_true", dest="require_prerequisite_graph")
+    p_rev.add_argument("--require-selection-rationale", action="store_true", dest="require_selection_rationale")
     p_rev.add_argument("--write", action="store_true")
     p_rev.add_argument("--owner-role", default="parent", dest="owner_role")
     p_rev.add_argument("--json", action="store_true", dest="as_json")
@@ -1798,6 +1868,7 @@ def main(argv: list[str] | None = None) -> int:
     p_adj.add_argument("--revision", type=int, default=1)
     p_adj.add_argument("--budget-free", action="store_true", dest="budget_free")
     p_adj.add_argument("--require-prerequisite-graph", action="store_true", dest="require_prerequisite_graph")
+    p_adj.add_argument("--require-selection-rationale", action="store_true", dest="require_selection_rationale")
     p_adj.add_argument("--write", action="store_true")
     p_adj.add_argument("--owner-role", default="parent", dest="owner_role")
     p_adj.add_argument("--json", action="store_true", dest="as_json")
@@ -1867,6 +1938,7 @@ def main(argv: list[str] | None = None) -> int:
                 reviewer_config=data.get("reviewer_config"),
                 simplified_planning=bool(args.simplified),
                 require_prerequisite_graph=bool(args.require_prerequisite_graph),
+                require_selection_rationale=bool(args.require_selection_rationale),
                 write=bool(args.write),
                 owner_role=args.owner_role,
             )
@@ -1892,6 +1964,7 @@ def main(argv: list[str] | None = None) -> int:
                 revision=args.revision,
                 budget_free=bool(args.budget_free),
                 require_prerequisite_graph=bool(args.require_prerequisite_graph),
+                require_selection_rationale=bool(args.require_selection_rationale),
                 write=bool(args.write),
                 owner_role=args.owner_role,
             )

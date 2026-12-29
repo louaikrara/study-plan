@@ -1073,6 +1073,11 @@ class TestBudgetFreePlanningAndReviewFlow(unittest.TestCase):
             }
         }
         course_map, reconciled = _make_six_paper_fixture()
+        for topic in course_map["topics"]:
+            if topic.get("locator") and not topic.get("justification"):
+                topic["justification"] = {
+                    "without_it": f"Without the definitions and worked example in {topic['title']}, students cannot complete the paired exercises."
+                }
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "POO"
