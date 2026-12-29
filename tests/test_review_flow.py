@@ -157,6 +157,305 @@ class TestPlannerDispatch(unittest.TestCase):
                     owner_role="planner",
                 )
 
+    def test_planner_dispatch_default_matching_and_explicit_intake_override(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "subj"
+            root.mkdir()
+            brief = make_brief()
+            caps = make_capabilities(
+                main_agent={
+                    "provider": "alpha",
+                    "model_id": "alpha-core",
+                    "display_name": "Alpha Core",
+                    "effort": "high",
+                    "observed_effort": "high",
+                },
+            )
+            caps["providers"].append({
+                "provider": "gamma",
+                "model_id": "gamma-paid",
+                "display_name": "Gamma Paid",
+                "supported_efforts": ["high"],
+                "vision": True,
+                "cost_tier": "high",
+                "new_spending_required": True,
+                "available": True,
+            })
+            inv = {
+                "files": {
+                    "course.pdf": {
+                        "source_id": "S001",
+                        "locator": "course.pdf",
+                        "role": "course",
+                        "file_type": "text",
+                        "status": "indexed",
+                    },
+                },
+            }
+            form = intake.build_intake_form({}, inv, caps, root=root)
+
+            # 1. Default (no override): exact main-agent model and thinking effort match.
+            default_parsed = intake.parse_intake_reply(
+                form, "accept suggestions, execution autonomous, language english", {}, caps
+            )
+            default_dispatch = review_flow.prepare_planner_dispatch(
+                root,
+                brief=brief,
+                capabilities=caps,
+                approved_override=default_parsed["role_selections"]["planner"],
+                grants=default_parsed["grants"],
+                consent=default_parsed["consent"],
+                revision=1,
+            )
+            self.assertTrue(default_dispatch["ok"])
+            self.assertEqual(default_dispatch["resolved"]["model_id"], "alpha-core")
+            self.assertEqual(default_dispatch["resolved"]["effort"], "high")
+            self.assertFalse(default_dispatch["overridden"])
+            self.assertTrue(default_dispatch["matches_main_agent"])
+            self.assertTrue(default_dispatch["fresh_context"])
+            self.assertFalse(default_dispatch["share_parent_context"])
+            self.assertFalse(default_dispatch["parent_authored"])
+
+            # Strict thinking-effort mismatch rejected without override.
+            with self.assertRaises(review_flow.PlannerMatchError):
+                review_flow.prepare_planner_dispatch(
+                    root,
+                    brief=brief,
+                    capabilities=caps,
+                    requested_model={"provider": "alpha", "model_id": "alpha-core", "effort": "medium"},
+                )
+
+            # Non-override dict claiming a different model is rejected.
+            with self.assertRaises(review_flow.PlannerMatchError):
+                review_flow.prepare_planner_dispatch(
+                    root,
+                    brief=brief,
+                    capabilities=caps,
+                    approved_override={
+                        "provider": "beta",
+                        "model_id": "beta-review",
+                        "effort": "high",
+                        "overridden": False,
+                    },
+                    grants={"beta": "granted"},
+                )
+
+            # 2. Explicit same-provider override with different effort is accepted.
+            sp_parsed = intake.parse_intake_reply(
+                form,
+                "accept suggestions, override planner Alpha Core medium, execution autonomous, language english",
+                {},
+                caps,
+            )
+            sp_dispatch = review_flow.prepare_planner_dispatch(
+                root,
+                brief=brief,
+                capabilities=caps,
+                approved_override=sp_parsed["role_selections"]["planner"],
+                grants=sp_parsed["grants"],
+                consent=sp_parsed["consent"],
+                revision=1,
+                write=True,
+            )
+            self.assertTrue(sp_dispatch["ok"])
+            self.assertTrue(sp_dispatch["overridden"])
+            self.assertFalse(sp_dispatch["matches_main_agent"])
+            self.assertEqual(sp_dispatch["inheritance_mode"], "explicit_override")
+            self.assertEqual(sp_dispatch["resolved"]["effort"], "medium")
+            self.assertTrue(sp_dispatch["fresh_context"])
+            self.assertFalse(sp_dispatch["share_parent_context"])
+            self.assertFalse(sp_dispatch["parent_authored"])
+
+            # 3. Cross-provider override requires explicit sharing grant and spending consent.
+            grant_num = form["key_to_number"]["provider_grant:beta"]
+            cp_unconsented = intake.parse_intake_reply(
+                form,
+                "accept suggestions, planner Beta Review high, execution autonomous, language english",
+                {},
+                caps,
+            )
+            with self.assertRaises(review_flow.PlannerMatchError):
+                review_flow.prepare_planner_dispatch(
+                    root,
+                    brief=brief,
+                    capabilities=caps,
+                    approved_override=cp_unconsented["role_selections"]["planner"],
+                    grants=cp_unconsented["grants"],
+                )
+            with self.assertRaises(review_flow.PlannerMatchError):
+                review_flow.prepare_planner_dispatch(
+                    root,
+                    brief=brief,
+                    capabilities=caps,
+                    approved_override=cp_unconsented["role_selections"]["planner"],
+                    grants={"beta": "denied"},
+                )
+
+            cp_consented = intake.parse_intake_reply(
+                form,
+                f"accept suggestions, planner Beta Review high, {grant_num} B, execution autonomous, language english",
+                {},
+                caps,
+            )
+            cp_dispatch = review_flow.prepare_planner_dispatch(
+                root,
+                brief=brief,
+                capabilities=caps,
+                approved_override=cp_consented["role_selections"]["planner"],
+                grants=cp_consented["grants"],
+                consent=cp_consented["consent"],
+            )
+            self.assertTrue(cp_dispatch["ok"])
+            self.assertTrue(cp_dispatch["overridden"])
+            self.assertEqual(cp_dispatch["resolved"]["provider"], "beta")
+            self.assertEqual(cp_dispatch["resolved"]["model_id"], "beta-review")
+            self.assertEqual(cp_dispatch["resolved"]["effort"], "high")
+            self.assertTrue(cp_dispatch["fresh_context"])
+            self.assertFalse(cp_dispatch["parent_authored"])
+
+            # Unapproved requested_model swap alongside an approved override is rejected.
+            with self.assertRaises(review_flow.PlannerMatchError):
+                review_flow.prepare_planner_dispatch(
+                    root,
+                    brief=brief,
+                    capabilities=caps,
+                    approved_override=cp_consented["role_selections"]["planner"],
+                    grants=cp_consented["grants"],
+                    requested_model={"provider": "beta", "model_id": "beta-review", "effort": "medium"},
+                )
+
+            # Spending consent enforced for paid override.
+            gamma_grant = form["key_to_number"]["provider_grant:gamma"]
+            spend_num = form["key_to_number"]["spending_limit"]
+            paid_no_spend = intake.parse_intake_reply(
+                form,
+                f"accept suggestions, planner Gamma Paid high, {gamma_grant} B, execution autonomous, language english",
+                {},
+                caps,
+            )
+            with self.assertRaises(review_flow.PlannerMatchError):
+                review_flow.prepare_planner_dispatch(
+                    root,
+                    brief=brief,
+                    capabilities=caps,
+                    approved_override=paid_no_spend["role_selections"]["planner"],
+                    grants=paid_no_spend["grants"],
+                    consent=paid_no_spend["consent"],
+                )
+            paid_ok = intake.parse_intake_reply(
+                form,
+                f"accept suggestions, planner Gamma Paid high, {gamma_grant} B, {spend_num} B, execution autonomous, language english",
+                {},
+                caps,
+            )
+            paid_dispatch = review_flow.prepare_planner_dispatch(
+                root,
+                brief=brief,
+                capabilities=caps,
+                approved_override=paid_ok["role_selections"]["planner"],
+                grants=paid_ok["grants"],
+                consent=paid_ok["consent"],
+            )
+            self.assertTrue(paid_dispatch["ok"])
+            self.assertEqual(paid_dispatch["resolved"]["model_id"], "gamma-paid")
+
+            # Unsupported effort on override is rejected.
+            with self.assertRaises(review_flow.PlannerMatchError):
+                review_flow.prepare_planner_dispatch(
+                    root,
+                    brief=brief,
+                    capabilities=caps,
+                    approved_override={
+                        "provider": "beta",
+                        "model_id": "beta-review",
+                        "effort": "low",
+                        "overridden": True,
+                    },
+                    grants={"beta": "granted"},
+                )
+
+            # 4. Parent-authored drafts and non-fresh contexts remain strictly rejected even with override.
+            for bad_author in ("parent", "main", "main_agent", "self"):
+                with self.assertRaises(review_flow.PlannerMatchError):
+                    review_flow.prepare_planner_dispatch(
+                        root,
+                        brief=brief,
+                        capabilities=caps,
+                        approved_override=cp_consented["role_selections"]["planner"],
+                        grants=cp_consented["grants"],
+                        author_role=bad_author,
+                    )
+            with self.assertRaises(review_flow.PlannerMatchError):
+                review_flow.prepare_planner_dispatch(
+                    root,
+                    brief=brief,
+                    capabilities=caps,
+                    approved_override={
+                        **cp_consented["role_selections"]["planner"],
+                        "fresh_context": False,
+                    },
+                    grants=cp_consented["grants"],
+                )
+            with self.assertRaises(review_flow.PlannerMatchError):
+                review_flow.prepare_planner_dispatch(
+                    root,
+                    brief=brief,
+                    capabilities=caps,
+                    approved_override={
+                        **cp_consented["role_selections"]["planner"],
+                        "share_parent_context": True,
+                    },
+                    grants=cp_consented["grants"],
+                )
+
+            # Explicit override works when session_inheritance is unavailable,
+            # while concurrency_cap=0 still falls back to guided manual workflow.
+            caps_unavail = make_capabilities(session_inheritance="unavailable")
+            unavail_dispatch = review_flow.prepare_planner_dispatch(
+                root,
+                brief=brief,
+                capabilities=caps_unavail,
+                approved_override=cp_consented["role_selections"]["planner"],
+                grants=cp_consented["grants"],
+            )
+            self.assertTrue(unavail_dispatch["ok"])
+            self.assertEqual(unavail_dispatch["resolved"]["model_id"], "beta-review")
+
+            zero_dispatch = review_flow.prepare_planner_dispatch(
+                root,
+                brief=brief,
+                capabilities=make_capabilities(concurrency_cap=0),
+                approved_override=cp_consented["role_selections"]["planner"],
+                grants=cp_consented["grants"],
+            )
+            self.assertFalse(zero_dispatch["ok"])
+            self.assertEqual(zero_dispatch["status"], "manual_fallback_offered")
+            self.assertFalse(zero_dispatch["self_drafting_allowed"])
+
+            # 5. CLI supports --approved-override, --grants, --consent, --requested-model.
+            cli_proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(REPO_ROOT / "scripts" / "review_flow.py"),
+                    "planner-dispatch",
+                    "--root", str(root),
+                    "--brief", json.dumps(brief),
+                    "--capabilities", json.dumps(caps),
+                    "--approved-override", json.dumps(cp_consented["role_selections"]["planner"]),
+                    "--grants", json.dumps(cp_consented["grants"]),
+                    "--consent", json.dumps(cp_consented["consent"]),
+                    "--json",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(cli_proc.returncode, 0, cli_proc.stderr)
+            cli_payload = json.loads(cli_proc.stdout)
+            self.assertTrue(cli_payload["ok"])
+            self.assertTrue(cli_payload["overridden"])
+            self.assertEqual(cli_payload["resolved"]["model_id"], "beta-review")
+
 
 def make_complete_draft(**overrides: object) -> dict:
     draft: dict = {

@@ -1610,5 +1610,270 @@ class TestEffortMatchingAndCapabilityRanking(unittest.TestCase):
         )
 
 
+class TestFreshPlannerIntake(unittest.TestCase):
+    def test_intake_suggests_planner_matching_main_agent_and_v2_profile_defaults(self) -> None:
+        caps_high = make_base_capabilities(
+            main_agent={
+                "provider": "alpha",
+                "model_id": "alpha-deep",
+                "display_name": "Alpha Deep",
+                "effort": "xhigh",
+                "observed_effort": "xhigh",
+            },
+        )
+        inv = make_course_only_inventory()
+        form = intake.build_intake_form({}, inv, caps_high)
+
+        self.assertIn("planner", form["suggested_roles"])
+        planner_sugg = form["suggested_roles"]["planner"]
+        self.assertEqual(planner_sugg["provider"], "alpha")
+        self.assertEqual(planner_sugg["model_id"], "alpha-deep")
+        self.assertEqual(planner_sugg["display_name"], "Alpha Deep")
+        self.assertEqual(planner_sugg["effort"], "xhigh")
+        self.assertTrue(planner_sugg["matches_main_agent"])
+        self.assertFalse(planner_sugg["overridden"])
+
+        planner_q = next((q for q in form["questions"] if q["key"] == "role_planner"), None)
+        self.assertIsNotNone(planner_q)
+        self.assertFalse(planner_q["required"])
+        self.assertEqual(planner_q["default"], "Alpha Deep xhigh")
+
+        rendered = intake.render_intake_form(form)
+        self.assertIn("Fresh planner", rendered)
+        self.assertIn("Alpha Deep", rendered)
+        self.assertIn("xhigh", rendered)
+
+        # Existing v2.0.0 saved profile lacking an explicit planner entry loads cleanly
+        # and defaults to main-agent matching without prompting for role_planner.
+        v2_profile = {
+            "module_name": "Linear Algebra",
+            "execution": "autonomous",
+            "output_language": "english",
+            "professor_messages": "none",
+            "scope_topics": "confirmed_syllabus",
+            "exclusions": "none",
+            "exam_format": "written",
+            "max_workers": 4,
+            "retry_limit": 2,
+            "final_check_policy": "automatic",
+            "fallbacks": {},
+            "spending_limit": "existing_only",
+            "grants": {"beta": "granted"},
+            "role_selections": {
+                "course_reader": {"provider": "alpha", "model_id": "alpha-lite", "effort": "low"},
+                "td_tp_reader": {"provider": "alpha", "model_id": "alpha-lite", "effort": "low"},
+                "reviewer": {"provider": "beta", "model_id": "beta-review", "effort": "high"},
+                "final_checker": {"provider": "alpha", "model_id": "alpha-deep", "effort": "medium"},
+            },
+        }
+        resumed = intake.build_intake_form(v2_profile, inv, caps_high)
+        self.assertEqual(resumed["questions"], [])
+        self.assertFalse(resumed["follow_up_required"])
+        self.assertEqual(resumed["suggested_roles"]["planner"]["model_id"], "alpha-deep")
+        self.assertEqual(resumed["suggested_roles"]["planner"]["effort"], "xhigh")
+
+        val = intake.validate_model_and_consent(
+            {**v2_profile, "roles": v2_profile["role_selections"]},
+            caps_high,
+            v2_profile["grants"],
+            has_exams=False,
+        )
+        self.assertTrue(val["ok"], val["blockers"])
+        self.assertEqual(val["resolved_roles"]["planner"]["resolved"]["provider"], "alpha")
+        self.assertEqual(val["resolved_roles"]["planner"]["resolved"]["model_id"], "alpha-deep")
+        self.assertEqual(val["resolved_roles"]["planner"]["resolved"]["effort"], "xhigh")
+        self.assertFalse(val["resolved_roles"]["planner"]["overridden"])
+        self.assertTrue(val["resolved_roles"]["planner"]["matches_main_agent"])
+
+    def test_planner_reply_default_match_override_consent_and_spending(self) -> None:
+        caps = make_base_capabilities()
+        caps["providers"].append({
+            "provider": "gamma",
+            "model_id": "gamma-paid",
+            "display_name": "Gamma Paid",
+            "supported_efforts": ["high"],
+            "vision": True,
+            "cost_tier": "high",
+            "new_spending_required": True,
+            "available": True,
+        })
+        inv = make_course_only_inventory()
+        form = intake.build_intake_form({}, inv, caps)
+
+        # Bulk accept without mentioning planner preserves default exact main-agent match.
+        default_parsed = intake.parse_intake_reply(
+            form,
+            "accept suggestions, execution autonomous, language english",
+            {},
+            caps,
+        )
+        planner_sel = default_parsed["role_selections"]["planner"]
+        self.assertEqual(planner_sel["provider"], "alpha")
+        self.assertEqual(planner_sel["model_id"], "alpha-core")
+        self.assertEqual(planner_sel["effort"], "medium")
+        self.assertTrue(planner_sel["matches_main_agent"])
+        self.assertFalse(planner_sel["overridden"])
+
+        # Explicit same-provider override changes effort cleanly (via natural language).
+        eff_parsed = intake.parse_intake_reply(
+            form,
+            "accept suggestions, override planner Alpha Core high, execution autonomous, language english",
+            {},
+            caps,
+        )
+        self.assertTrue(eff_parsed["role_selections"]["planner"]["overridden"])
+        self.assertFalse(eff_parsed["role_selections"]["planner"]["matches_main_agent"])
+        self.assertEqual(eff_parsed["role_selections"]["planner"]["effort"], "high")
+        eff_val = intake.validate_model_and_consent(
+            {**eff_parsed["answers"], "roles": eff_parsed["role_selections"]},
+            caps,
+            eff_parsed["grants"],
+            consent=eff_parsed["consent"],
+            has_exams=False,
+        )
+        self.assertTrue(eff_val["ok"], eff_val["blockers"])
+        self.assertTrue(eff_val["resolved_roles"]["planner"]["overridden"])
+        self.assertEqual(eff_val["resolved_roles"]["planner"]["resolved"]["effort"], "high")
+        planner_ro = next(r for r in eff_val["read_only_roles"] if r["role"] == "fresh_planner")
+        self.assertEqual(planner_ro["status_label"], "overridden")
+        self.assertEqual(planner_ro["requested_effort"], "high")
+
+        # Cross-provider override without sharing grant is blocked.
+        beta_parsed = intake.parse_intake_reply(
+            form,
+            "accept suggestions, fresh planner Beta Review high, execution autonomous, language english",
+            {},
+            caps,
+        )
+        self.assertTrue(beta_parsed["role_selections"]["planner"]["overridden"])
+        beta_blocked = intake.validate_model_and_consent(
+            {**beta_parsed["answers"], "roles": beta_parsed["role_selections"]},
+            caps,
+            beta_parsed["grants"],
+            consent=beta_parsed["consent"],
+            has_exams=False,
+        )
+        self.assertFalse(beta_blocked["ok"])
+        self.assertTrue(
+            any(b["code"] == "missing_sharing_grant" and b["role"] == "planner" for b in beta_blocked["blockers"]),
+            beta_blocked["blockers"],
+        )
+
+        # Granting sharing unlocks the cross-provider override.
+        grant_q_num = form["key_to_number"]["provider_grant:beta"]
+        beta_consented = intake.parse_intake_reply(
+            form,
+            f"accept suggestions, planner Beta Review high, {grant_q_num} B, execution autonomous, language english",
+            {},
+            caps,
+        )
+        beta_ok = intake.validate_model_and_consent(
+            {**beta_consented["answers"], "roles": beta_consented["role_selections"]},
+            caps,
+            beta_consented["grants"],
+            consent=beta_consented["consent"],
+            has_exams=False,
+        )
+        self.assertTrue(beta_ok["ok"], beta_ok["blockers"])
+        self.assertEqual(beta_ok["resolved_roles"]["planner"]["resolved"]["provider"], "beta")
+        self.assertEqual(beta_ok["resolved_roles"]["planner"]["resolved"]["effort"], "high")
+
+        # Override requiring new spending blocks without spending consent and passes with it.
+        gamma_grant_num = form["key_to_number"]["provider_grant:gamma"]
+        spend_num = form["key_to_number"]["spending_limit"]
+        gamma_no_spend = intake.parse_intake_reply(
+            form,
+            f"accept suggestions, planner Gamma Paid high, {gamma_grant_num} B, execution autonomous, language english",
+            {},
+            caps,
+        )
+        gamma_blocked = intake.validate_model_and_consent(
+            {**gamma_no_spend["answers"], "roles": gamma_no_spend["role_selections"]},
+            caps,
+            gamma_no_spend["grants"],
+            consent=gamma_no_spend["consent"],
+            has_exams=False,
+        )
+        self.assertFalse(gamma_blocked["ok"])
+        self.assertTrue(
+            any(b["code"] == "missing_spending_consent" for b in gamma_blocked["blockers"]),
+            gamma_blocked["blockers"],
+        )
+
+        gamma_with_spend = intake.parse_intake_reply(
+            form,
+            f"accept suggestions, planner Gamma Paid high, {gamma_grant_num} B, {spend_num} B, execution autonomous, language english",
+            {},
+            caps,
+        )
+        gamma_ok = intake.validate_model_and_consent(
+            {**gamma_with_spend["answers"], "roles": gamma_with_spend["role_selections"]},
+            caps,
+            gamma_with_spend["grants"],
+            consent=gamma_with_spend["consent"],
+            has_exams=False,
+        )
+        self.assertTrue(gamma_ok["ok"], gamma_ok["blockers"])
+
+        # Numbered clause override works too, and explicit override clears session_inheritance_unavailable.
+        caps_unavail = make_base_capabilities(session_inheritance="unavailable")
+        form_unavail = intake.build_intake_form({}, inv, caps_unavail)
+        pnum = form_unavail["key_to_number"]["role_planner"]
+        num_parsed = intake.parse_intake_reply(
+            form_unavail,
+            f"accept suggestions, {pnum} Beta Review high, execution autonomous, language english",
+            {},
+            caps_unavail,
+        )
+        unavail_ok = intake.validate_model_and_consent(
+            {**num_parsed["answers"], "roles": num_parsed["role_selections"]},
+            caps_unavail,
+            {"beta": "granted"},
+            has_exams=False,
+        )
+        self.assertTrue(unavail_ok["ok"], unavail_ok["blockers"])
+        self.assertEqual(unavail_ok["resolved_roles"]["planner"]["resolved"]["model_id"], "beta-review")
+
+        # Saved planner override is reused on resume without re-asking.
+        saved_with_override = {
+            "module_name": "Algebra",
+            "execution": "autonomous",
+            "output_language": "english",
+            "role_selections": {
+                "planner": {
+                    "provider": "beta",
+                    "model_id": "beta-review",
+                    "display_name": "Beta Review",
+                    "effort": "high",
+                    "overridden": True,
+                },
+            },
+        }
+        resumed = intake.build_intake_form(saved_with_override, inv, caps)
+        self.assertIn("role_planner", resumed["reused_keys"])
+        resumed_parsed = intake.parse_intake_reply(resumed, "accept suggestions", saved_with_override, caps)
+        self.assertEqual(resumed_parsed["role_selections"]["planner"]["model_id"], "beta-review")
+        self.assertTrue(resumed_parsed["role_selections"]["planner"]["overridden"])
+
+        # Unsupported effort on planner override is rejected.
+        bad_eff = intake.parse_intake_reply(
+            form,
+            "accept suggestions, planner Beta Review low, execution autonomous, language english",
+            {},
+            caps,
+        )
+        bad_val = intake.validate_model_and_consent(
+            {**bad_eff["answers"], "roles": bad_eff["role_selections"]},
+            caps,
+            {"beta": "granted"},
+            has_exams=False,
+        )
+        self.assertFalse(bad_val["ok"])
+        self.assertTrue(
+            any(b["code"] == "unsupported_effort" and b["role"] == "planner" for b in bad_val["blockers"]),
+            bad_val["blockers"],
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

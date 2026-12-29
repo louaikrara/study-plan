@@ -24,11 +24,13 @@ ROLES: tuple[str, ...] = (
     "reviewer",
     "final_checker",
 )
+PLANNER_ROLE = "planner"
 ROLE_LABELS: dict[str, str] = {
     "course_reader": "Course reader",
     "td_tp_reader": "TD/TP reader",
     "exam_reader": "Exam reader",
     "difficult_scan": "Difficult scan reader",
+    "planner": "Fresh planner",
     "reviewer": "Independent reviewer",
     "final_checker": "Final checker",
 }
@@ -39,6 +41,10 @@ ROLE_DESCRIPTIONS: dict[str, str] = {
     "difficult_scan": (
         "Reads difficult, scanned, handwritten, or diagram-heavy sources "
         "(course, TD, TP, exam, correction) that need visual support."
+    ),
+    "planner": (
+        "Drafts the study plan in a fresh context from the compact planning brief; "
+        "matches the main agent's exact model and thinking effort by default unless explicitly overridden."
     ),
     "reviewer": "Independently reviews the draft study plan, priorities, recurrence, and references.",
     "final_checker": "Runs the final verification check on staged deliverables.",
@@ -365,6 +371,7 @@ def _build_model_catalog(capabilities: dict[str, Any]) -> list[dict[str, Any]]:
             "price": raw.get("price"),
             "available": bool(raw.get("available", True)),
             "requires_sharing_consent": bool(main_provider and provider != main_provider),
+            "new_spending_required": bool(raw.get("new_spending_required") or raw.get("requires_new_spending")),
             "supports_cancellation": raw.get("supports_cancellation"),
         })
     return catalog
@@ -600,6 +607,46 @@ def _suggest_roles(
     return (suggestions, extra_limits, disclosures)
 
 
+def _planner_matches_main_agent(pair: dict[str, Any], main_agent: dict[str, Any] | None) -> bool:
+    if not isinstance(main_agent, dict):
+        return False
+    main_prov = str(main_agent.get("provider") or "").strip()
+    main_model = str(main_agent.get("model_id") or "").strip()
+    main_effort = main_agent.get("effort") if "effort" in main_agent else main_agent.get("requested_effort")
+    if not main_prov or not main_model:
+        return False
+    if str(pair.get("provider") or "").strip() != main_prov:
+        return False
+    if str(pair.get("model_id") or "").strip() != main_model:
+        return False
+    pair_effort = pair.get("effort")
+    if pair_effort is None and main_effort is None:
+        return True
+    if pair_effort is None or main_effort is None:
+        return False
+    return _normalize_effort_label(str(pair_effort)) == _normalize_effort_label(str(main_effort))
+
+
+def _default_planner_suggestion(capabilities: dict[str, Any]) -> dict[str, Any] | None:
+    """Mirror the main orchestrator's exact model and thinking effort without downgrading."""
+    main = capabilities.get("main_agent") if isinstance(capabilities.get("main_agent"), dict) else {}
+    provider = str(main.get("provider") or "").strip()
+    model_id = str(main.get("model_id") or "").strip()
+    if not provider or not model_id:
+        return None
+    display_name = str(main.get("display_name") or model_id)
+    effort = main.get("effort")
+    return {
+        "provider": provider,
+        "model_id": model_id,
+        "display_name": display_name,
+        "effort": effort,
+        "requires_sharing_consent": False,
+        "matches_main_agent": True,
+        "overridden": False,
+    }
+
+
 def _format_pair_display(pair: dict[str, Any] | None) -> str:
     if not isinstance(pair, dict):
         return "none available"
@@ -810,6 +857,8 @@ def build_intake_form(
     promised_future_exams = bool(prof.get("promised_future_exams", False))
     catalog = _build_model_catalog(capabilities)
     suggested_roles, sugg_limits, sugg_disclosures = _suggest_roles(catalog, applicable_roles)
+    planner_suggestion = _default_planner_suggestion(capabilities)
+    suggested_roles[PLANNER_ROLE] = planner_suggestion
     read_only_roles, base_limits = _build_read_only_roles(capabilities)
     limitations = _host_limitations(capabilities, [*base_limits, *sugg_limits])
 
@@ -978,6 +1027,22 @@ def build_intake_form(
             required=(sugg is None),
             role=role,
             description=ROLE_DESCRIPTIONS[role],
+        ))
+
+    if isinstance(settled_roles.get(PLANNER_ROLE), dict):
+        record_reused(f"role_{PLANNER_ROLE}")
+    elif settled_roles:
+        record_suppressed(f"role_{PLANNER_ROLE}", "defaults_to_main_agent")
+    elif planner_suggestion is not None:
+        questions.append(_make_question(
+            key=f"role_{PLANNER_ROLE}",
+            section="Agent roles",
+            prompt=f"{ROLE_LABELS[PLANNER_ROLE]} (optional override) — {ROLE_DESCRIPTIONS[PLANNER_ROLE]}",
+            kind="model_effort",
+            default=_format_pair_display(planner_suggestion),
+            required=False,
+            role=PLANNER_ROLE,
+            description=ROLE_DESCRIPTIONS[PLANNER_ROLE],
         ))
 
     if effective_cap >= 1:
@@ -1224,9 +1289,15 @@ def render_intake_form(form: dict[str, Any]) -> str:
                 f"**{role['label']}** — {role['display_name']} (effort: {effort}, {role['status_label']})"
             )
         else:
-            lines.append(
-                f"**{role['label']}** — {role['display_name']} ({role['status_label']})"
-            )
+            effort = role.get("requested_effort") or role.get("observed_effort")
+            if effort:
+                lines.append(
+                    f"**{role['label']}** — {role['display_name']} (effort: {effort}, {role['status_label']})"
+                )
+            else:
+                lines.append(
+                    f"**{role['label']}** — {role['display_name']} ({role['status_label']})"
+                )
             if role.get("disclosed_limitation"):
                 lines.append(f"  Limitation: {role['disclosed_limitation']}")
 
@@ -1309,6 +1380,9 @@ _ROLE_NAME_ALIASES: dict[str, str] = {
     "difficult scan": "difficult_scan",
     "scan reader": "difficult_scan",
     "scan": "difficult_scan",
+    "planner": "planner",
+    "fresh_planner": "planner",
+    "fresh planner": "planner",
     "reviewer": "reviewer",
     "independent reviewer": "reviewer",
     "final_checker": "final_checker",
@@ -1328,7 +1402,7 @@ _CLAUSE_PREFIX_RE = (
     r"mastered(?:\s+topics?)?|(?:i\s+)?already\s+(?:know|mastered|understand|learned|covered)|"
     r"override\s+|"
     r"course[_\s]reader|td[/_\s]?tp[_\s]reader|td[/\s]tp|td[_\s]reader|tp[_\s]reader|"
-    r"exam[_\s]reader|difficult[_\s]scan|scan[_\s]reader|independent\s+reviewer|reviewer|final[_\s]checker|checker|"
+    r"exam[_\s]reader|difficult[_\s]scan|scan[_\s]reader|fresh[_\s]planner|planner|independent\s+reviewer|reviewer|final[_\s]checker|checker|"
     r"fallbacks?|retries|retry\s+limit|workers?|max[_\s]workers|final\s+check(?:\s+policy)?|spending(?:\s+limit)?"
     r")"
 )
@@ -1526,7 +1600,7 @@ def _match_natural_language(clause: str, catalog: list[dict[str, Any]]) -> list[
 
     m_role = re.match(
         r"^(?:override\s+)?(course[_\s]reader|td[/_\s]?tp[_\s]reader|td[/\s]tp|td[_\s]reader|tp[_\s]reader|"
-        r"exam[_\s]reader|difficult[_\s]scan|scan[_\s]reader|independent\s+reviewer|reviewer|final[_\s]checker|checker)"
+        r"exam[_\s]reader|difficult[_\s]scan|scan[_\s]reader|fresh[_\s]planner|planner|independent\s+reviewer|reviewer|final[_\s]checker|checker)"
         r"(?:\s*[:=]\s*|\s+)(?:to\s+)?(.+)$",
         clause,
         re.I,
@@ -1776,7 +1850,7 @@ def parse_intake_reply(
     if not isinstance(settled_roles, dict):
         settled_roles = prof.get("roles") if isinstance(prof.get("roles"), dict) else {}
     for rname, rcfg in settled_roles.items():
-        if rname in ROLES and isinstance(rcfg, dict):
+        if (rname in ROLES or rname == PLANNER_ROLE) and isinstance(rcfg, dict):
             role_selections[rname] = copy.deepcopy(rcfg)
             if f"role_{rname}" not in reused_keys:
                 reused_keys.append(f"role_{rname}")
@@ -1790,12 +1864,17 @@ def parse_intake_reply(
                     defaulted_keys.append(f"role_{rname}")
 
     ignored_stale_roles: list[str] = []
-    for rname in ROLES:
+    for rname in (*ROLES, PLANNER_ROLE):
         rkey = f"role_{rname}"
         if rkey in explicit_keys:
             val = answers[rkey]
             if val is not None:
-                role_selections[rname] = copy.deepcopy(val)
+                selected_copy = copy.deepcopy(val)
+                if rname == PLANNER_ROLE and isinstance(selected_copy, dict):
+                    selected_copy["overridden"] = True
+                role_selections[rname] = selected_copy
+            elif rname == PLANNER_ROLE and isinstance(suggested_roles.get(PLANNER_ROLE), dict):
+                role_selections[rname] = copy.deepcopy(suggested_roles[PLANNER_ROLE])
             else:
                 role_selections.pop(rname, None)
 
@@ -1814,7 +1893,22 @@ def parse_intake_reply(
             if target_role in role_selections and isinstance(role_selections[target_role], dict):
                 resolved_copy = copy.deepcopy(role_selections[target_role])
                 resolved_copy["reuse_from"] = target_role
+                if rname == PLANNER_ROLE:
+                    resolved_copy["overridden"] = True
                 role_selections[rname] = resolved_copy
+
+    if isinstance(role_selections.get(PLANNER_ROLE), dict):
+        main_for_match: dict[str, Any] | None = None
+        if isinstance(capabilities, dict) and isinstance(capabilities.get("main_agent"), dict):
+            main_for_match = capabilities["main_agent"]
+        else:
+            main_for_match = next(
+                (r for r in (form.get("read_only_roles") or []) if r.get("role") == "main_agent"),
+                None,
+            )
+        p_entry = role_selections[PLANNER_ROLE]
+        p_entry["overridden"] = bool(p_entry.get("overridden", False))
+        p_entry["matches_main_agent"] = _planner_matches_main_agent(p_entry, main_for_match)
 
     # Track unresolved required questions.
     unresolved_required: list[dict[str, Any]] = []
@@ -2143,8 +2237,17 @@ def validate_model_and_consent(
             seen_clarifications.add(dedup_key)
             clarifications.append(item)
 
+    roles_input = dict(selections.get("roles") or {})
+    main_obj = capabilities.get("main_agent") if isinstance(capabilities.get("main_agent"), dict) else {}
+    raw_planner_input = roles_input.get(PLANNER_ROLE)
+    planner_explicit_override = isinstance(raw_planner_input, dict) and raw_planner_input.get("overridden") is True
+    planner_is_override = isinstance(raw_planner_input, dict) and (
+        planner_explicit_override
+        or not _planner_matches_main_agent(raw_planner_input, main_obj)
+    )
+
     planner_row = next(r for r in read_only_roles if r["role"] == "fresh_planner")
-    if planner_row["inheritance_mode"] == "unavailable":
+    if planner_row["inheritance_mode"] == "unavailable" and not planner_explicit_override:
         offer_manual_workflow = True
         blockers.append({
             "code": "session_inheritance_unavailable",
@@ -2191,7 +2294,6 @@ def validate_model_and_consent(
             "alternatives": ["abort_destructive_action"],
         })
 
-    roles_input = dict(selections.get("roles") or {})
     needs_visual = has_exams if needs_visual_escalation is None else bool(needs_visual_escalation)
     active_roles = _applicable_roles(
         has_courses=has_courses,
@@ -2239,6 +2341,94 @@ def validate_model_and_consent(
             add_clarification(item)
         if r_info is not None:
             resolved_roles[role] = r_info
+
+    if planner_is_override and isinstance(raw_planner_input, dict):
+        planner_pair = copy.deepcopy(raw_planner_input)
+        if planner_pair.get("reuse_from"):
+            target = planner_pair["reuse_from"]
+            if target in roles_input and isinstance(roles_input[target], dict):
+                planner_pair = copy.deepcopy(roles_input[target])
+        p_blockers, p_clars, p_info = _check_pair(
+            PLANNER_ROLE,
+            planner_pair,
+            catalog_by_key,
+            catalog,
+            main_provider=resolved_main_provider,
+            grants=norm_grants,
+            is_fallback=False,
+        )
+        blockers.extend(p_blockers)
+        for item in p_clars:
+            add_clarification(item)
+        p_entry = catalog_by_key.get(
+            (str(planner_pair.get("provider") or ""), str(planner_pair.get("model_id") or ""))
+        )
+        planner_needs_spending = bool(
+            planner_pair.get("new_spending_required")
+            or planner_pair.get("requires_new_spending")
+            or (p_entry and p_entry.get("new_spending_required"))
+        )
+        if planner_needs_spending and consent_map.get("new_spending") is not True:
+            if not any(b.get("code") == "missing_spending_consent" for b in blockers):
+                blockers.append({
+                    "code": "missing_spending_consent",
+                    "role": PLANNER_ROLE,
+                    "provider": planner_pair.get("provider"),
+                    "model_id": planner_pair.get("model_id"),
+                    "effort": planner_pair.get("effort"),
+                    "detail": "New spending for the planner override requires explicit student approval.",
+                    "alternatives": ["existing_authorized_access_only"],
+                })
+        if p_info is not None:
+            is_overridden = bool(planner_pair.get("overridden") is True)
+            p_info["overridden"] = is_overridden
+            p_info["matches_main_agent"] = _planner_matches_main_agent(p_info["resolved"], main_obj)
+            if planner_needs_spending:
+                p_info["resolved"]["new_spending_required"] = True
+            resolved_roles[PLANNER_ROLE] = p_info
+            if is_overridden and not p_blockers and not (
+                planner_needs_spending and consent_map.get("new_spending") is not True
+            ):
+                planner_row["provider"] = p_info["resolved"]["provider"]
+                planner_row["model_id"] = p_info["resolved"]["model_id"]
+                planner_row["display_name"] = p_info["resolved"]["display_name"]
+                planner_row["requested_effort"] = p_info["resolved"]["effort"]
+                planner_row["observed_effort"] = None
+                planner_row["inheritance_mode"] = "explicit_override"
+                planner_row["status_label"] = "overridden"
+                planner_row["disclosed_limitation"] = None
+                planner_row["manual_route_offered"] = False
+                planner_row["overridden"] = True
+
+    if PLANNER_ROLE not in resolved_roles and not planner_is_override:
+        default_planner = _default_planner_suggestion(capabilities)
+        if default_planner is not None:
+            obs_eff = (
+                main_obj.get("observed_effort")
+                if planner_row["inheritance_mode"] == "guaranteed_with_effort"
+                else None
+            )
+            resolved_roles[PLANNER_ROLE] = {
+                "requested": {
+                    "provider": default_planner["provider"],
+                    "model_id": default_planner["model_id"],
+                    "effort": default_planner["effort"],
+                },
+                "resolved": {
+                    "provider": default_planner["provider"],
+                    "model_id": default_planner["model_id"],
+                    "display_name": default_planner["display_name"],
+                    "effort": default_planner["effort"],
+                    "vision": None,
+                },
+                "observed": {
+                    "provider": default_planner["provider"],
+                    "model_id": default_planner["model_id"],
+                    "effort": obs_eff,
+                },
+                "overridden": False,
+                "matches_main_agent": True,
+            }
 
     fb_map = role_fallbacks if role_fallbacks is not None else (selections.get("fallbacks") or {})
     for role, entries in fb_map.items():
