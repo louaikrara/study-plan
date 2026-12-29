@@ -9,7 +9,7 @@ import sys
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 try:
     from scripts import checkpoints, intake, subject_state, synthesis
@@ -221,9 +221,16 @@ _VAGUE_EVIDENCE_TOKENS: frozenset[str] = frozenset({
     "checked",
     "all checked",
     "looks good",
+    "lgtm",
+    "no issues",
+    "nothing found",
+    "tbd",
+})
+_AUDIT_VAGUE_TOKENS: frozenset[str] = _VAGUE_EVIDENCE_TOKENS | frozenset({
     "looks fine",
     "looks ok",
     "looks okay",
+    "looks good to me",
     "all good",
     "fine",
     "good",
@@ -241,15 +248,32 @@ _VAGUE_EVIDENCE_TOKENS: frozenset[str] = frozenset({
     "placeholder",
     "todo",
     "xxx",
-    "...",
-    "---",
     "same as above",
     "ditto",
-    "lgtm",
-    "no issues",
-    "nothing found",
-    "tbd",
 })
+_AUDIT_FILLER_WORDS: frozenset[str] = frozenset({
+    "ok", "okay", "good", "fine", "pass", "passed", "clean", "checked",
+    "verified", "done", "yes", "none", "na", "nil", "lgtm", "tbd", "todo", "xxx",
+})
+_AUDIT_PLACEHOLDER_PREFIX_RE = re.compile(r"(?i)^(?:todo|tbd|placeholder|xxx)(?:\s*[:\-]|\s+check\b|\s*$)")
+
+
+class _AuditValidationResult(NamedTuple):
+    audits: dict[str, Any]
+    missing_audits: list[str]
+    missing_subchecks: dict[str, list[str]]
+    failing_audits: list[str]
+    all_passed: bool | None
+
+
+def _load_json_dict(path: Path) -> dict[str, Any] | None:
+    if not path.is_file():
+        return None
+    try:
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, json.JSONDecodeError):
+        return None
+    return loaded if isinstance(loaded, dict) else None
 
 GateBlockedError = intake.GateBlockedError
 
@@ -923,16 +947,11 @@ def _check_planning_artifact_gate(
 
     saved_study_plan: dict[str, Any] | None = None
     for rel in ("planning/study-plan.json", "state.json"):
-        p = canonical_root / subject_state.STATE_DIR_NAME / rel
-        if p.is_file():
-            try:
-                loaded = json.loads(p.read_text(encoding="utf-8"))
-            except (OSError, ValueError, json.JSONDecodeError):
-                loaded = None
-            if isinstance(loaded, dict):
-                sources.append(loaded)
-                if rel == "planning/study-plan.json":
-                    saved_study_plan = loaded
+        loaded = _load_json_dict(canonical_root / subject_state.STATE_DIR_NAME / rel)
+        if loaded is not None:
+            sources.append(loaded)
+            if rel == "planning/study-plan.json":
+                saved_study_plan = loaded
 
     has_marker = any(
         src.get(require_key) is True
@@ -1158,9 +1177,26 @@ def _is_concrete_text(value: Any) -> bool:
     if not isinstance(value, str):
         return False
     cleaned = " ".join(value.strip().split())
-    if not cleaned:
+    if not cleaned or not any(ch.isalnum() for ch in cleaned):
         return False
-    if cleaned.casefold().rstrip(".!") in _VAGUE_EVIDENCE_TOKENS:
+    if cleaned.casefold().rstrip(".!?") in _VAGUE_EVIDENCE_TOKENS:
+        return False
+    return True
+
+
+def _is_concrete_audit_text(value: Any, *, min_len: int = 8, require_alpha: bool = True) -> bool:
+    if not _is_concrete_text(value):
+        return False
+    cleaned = " ".join(value.strip().split())
+    if len(cleaned) < min_len:
+        return False
+    if require_alpha and not any(ch.isalpha() for ch in cleaned):
+        return False
+    normalized = cleaned.casefold().rstrip(".!?")
+    if normalized in _AUDIT_VAGUE_TOKENS or _AUDIT_PLACEHOLDER_PREFIX_RE.match(cleaned):
+        return False
+    words = [w.strip(".!?,;:") for w in normalized.split() if w.strip(".!?,;:")]
+    if words and all(w in _AUDIT_FILLER_WORDS for w in words):
         return False
     return True
 
@@ -1181,10 +1217,26 @@ def _validate_evidence_item(item: Any) -> bool:
     return False
 
 
+def _validate_audit_evidence_item(item: Any) -> bool:
+    if isinstance(item, str):
+        return _is_concrete_audit_text(item, min_len=8, require_alpha=True)
+    if isinstance(item, dict):
+        has_target = any(
+            _is_concrete_audit_text(item.get(k), min_len=2, require_alpha=False)
+            for k in ("target", "ref", "locator", "source_id", "question_type_id", "family_id", "item", "id")
+        )
+        has_detail = any(
+            _is_concrete_audit_text(item.get(k), min_len=8, require_alpha=True)
+            for k in ("check", "result", "note", "evidence", "observation", "detail")
+        )
+        return has_target and has_detail
+    return False
+
+
 def _validate_audit_evidence(value: Any) -> bool:
     if isinstance(value, list):
-        return bool(value) and all(_validate_evidence_item(item) for item in value)
-    return _validate_evidence_item(value)
+        return bool(value) and all(_validate_audit_evidence_item(item) for item in value)
+    return _validate_audit_evidence_item(value)
 
 
 def _normalize_audit_status(raw_status: Any) -> str | None:
@@ -1194,12 +1246,23 @@ def _normalize_audit_status(raw_status: Any) -> str | None:
     return norm if norm in AUDIT_STATUSES else None
 
 
+def _validate_audit_status_and_evidence(label: str, entry: dict[str, Any], errors: list[str]) -> str | None:
+    status = _normalize_audit_status(entry.get("status"))
+    if status is None:
+        errors.append(f"{label}.status must be 'pass' or 'fail' (got {entry.get('status')!r}).")
+    if not _validate_audit_evidence(entry.get("evidence")):
+        errors.append(
+            f"{label}.evidence must contain concrete checked evidence (not empty or vague filler)."
+        )
+    return status
+
+
 def _validate_five_audits(
     raw_audits: Any,
     *,
     required: bool,
     errors: list[str],
-) -> tuple[dict[str, Any], list[str], dict[str, list[str]], list[str], bool | None]:
+) -> _AuditValidationResult:
     """Validate the unified five mandatory top-level audits and folded sub-checks (ADR-0005)."""
     all_missing_subchecks = {name: list(checks) for name, checks in AUDIT_SUBCHECKS.items()}
     if raw_audits is None:
@@ -1207,15 +1270,15 @@ def _validate_five_audits(
             errors.append(
                 "Missing required top-level 'audits' object containing: " + ", ".join(REVIEW_AUDITS) + "."
             )
-            return ({}, list(REVIEW_AUDITS), all_missing_subchecks, [], False)
-        return ({}, list(REVIEW_AUDITS), all_missing_subchecks, [], None)
+            return _AuditValidationResult({}, list(REVIEW_AUDITS), all_missing_subchecks, [], False)
+        return _AuditValidationResult({}, list(REVIEW_AUDITS), all_missing_subchecks, [], None)
 
     if not isinstance(raw_audits, dict):
         errors.append(
             "'audits' must be an object mapping the five mandatory audits "
             f"({', '.join(REVIEW_AUDITS)}) to {{status, evidence, checks}}."
         )
-        return ({}, list(REVIEW_AUDITS), all_missing_subchecks, [], False)
+        return _AuditValidationResult({}, list(REVIEW_AUDITS), all_missing_subchecks, [], False)
 
     schema_error_start = len(errors)
     unknown = sorted(str(k) for k in raw_audits if k not in REVIEW_AUDITS)
@@ -1243,17 +1306,7 @@ def _validate_five_audits(
             errors.append(f"audits.{audit_name} must be an object with 'status', 'evidence', and 'checks'.")
             continue
 
-        status = _normalize_audit_status(entry.get("status"))
-        if status is None:
-            errors.append(
-                f"audits.{audit_name}.status must be 'pass' or 'fail' (got {entry.get('status')!r})."
-            )
-        evidence = entry.get("evidence")
-        if not _validate_audit_evidence(evidence):
-            errors.append(
-                f"audits.{audit_name}.evidence must contain concrete checked evidence (not empty or vague filler)."
-            )
-
+        status = _validate_audit_status_and_evidence(f"audits.{audit_name}", entry, errors)
         raw_checks = entry.get("checks")
         norm_checks: dict[str, Any] = {}
         sub_missing: list[str] = []
@@ -1276,18 +1329,9 @@ def _validate_five_audits(
                         f"audits.{audit_name}.checks.{check_name} must be an object with 'status' and 'evidence'."
                     )
                     continue
-                sub_status = _normalize_audit_status(sub_entry.get("status"))
-                if sub_status is None:
-                    errors.append(
-                        f"audits.{audit_name}.checks.{check_name}.status must be 'pass' or 'fail' "
-                        f"(got {sub_entry.get('status')!r})."
-                    )
-                sub_ev = sub_entry.get("evidence")
-                if not _validate_audit_evidence(sub_ev):
-                    errors.append(
-                        f"audits.{audit_name}.checks.{check_name}.evidence must contain concrete checked evidence "
-                        "(not empty or vague filler)."
-                    )
+                sub_status = _validate_audit_status_and_evidence(
+                    f"audits.{audit_name}.checks.{check_name}", sub_entry, errors
+                )
                 if sub_status == "fail":
                     sub_fails.append(str(check_name))
                 norm_checks[str(check_name)] = {
@@ -1312,7 +1356,7 @@ def _validate_five_audits(
 
     has_schema_errors = len(errors) > schema_error_start
     all_passed = not has_schema_errors and not missing_audits and not failing_audits
-    return (normalized, missing_audits, missing_subchecks, failing_audits, all_passed)
+    return _AuditValidationResult(normalized, missing_audits, missing_subchecks, failing_audits, all_passed)
 
 
 def _fold_minimality_evidence(audits: dict[str, Any]) -> dict[str, Any] | None:
@@ -1352,14 +1396,8 @@ def _requires_five_audits(
     if include_decisions:
         rels.append("planning/decisions.json")
     for rel in rels:
-        path = state_dir / rel
-        if not path.is_file():
-            continue
-        try:
-            loaded = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError, json.JSONDecodeError):
-            continue
-        if isinstance(loaded, dict) and loaded.get("requires_five_audits") is True:
+        loaded = _load_json_dict(state_dir / rel)
+        if loaded is not None and loaded.get("requires_five_audits") is True:
             return True
     return False
 
@@ -1386,7 +1424,15 @@ def _require_reading_evidence(draft: dict[str, Any]) -> None:
         ])
 
 
-def _audit_checks(name: str, raw: Any, checks: tuple[str, ...], required: bool, errors: list[str]) -> list[str]:
+def _audit_checks(
+    name: str,
+    raw: Any,
+    checks: tuple[str, ...],
+    required: bool,
+    errors: list[str],
+    *,
+    strict_audit: bool = False,
+) -> list[str]:
     if raw is None:
         if required:
             errors.append(f"Missing required {name} checks: " + ", ".join(checks))
@@ -1394,9 +1440,10 @@ def _audit_checks(name: str, raw: Any, checks: tuple[str, ...], required: bool, 
     if not isinstance(raw, dict):
         errors.append(f"'{name}' must be an object mapping audit checks to concrete notes.")
         return list(checks)
+    validator = _validate_audit_evidence if strict_audit else _validate_evidence_item
     missing = []
     for check in checks:
-        if not _validate_evidence_item(raw.get(check)):
+        if not validator(raw.get(check)):
             missing.append(check)
             if required or check in raw:
                 errors.append(f"{name}.{check} must contain concrete evidence.")
@@ -1419,9 +1466,12 @@ def _review_draft(root: Path, draft: dict[str, Any] | None) -> dict[str, Any]:
                 context = doc.get("draft")
                 if not isinstance(context, dict):
                     raise ValueError("Saved reviewer bundle lacks a draft")
+                merged = dict(context)
                 if doc.get("planning_mode") == "simplified":
-                    return {**context, "planning_mode": "simplified"}
-                return context
+                    merged["planning_mode"] = "simplified"
+                if doc.get("requires_five_audits") is True:
+                    merged["requires_five_audits"] = True
+                return merged
             return doc
     return {}
 
@@ -1518,25 +1568,29 @@ def validate_reviewer_output(
     raw_fa = output.get("family_audit")
     missing_family_checks = _audit_checks("family_audit", raw_fa, checks_to_verify, require_family_audit, errors)
 
-    raw_audits = output.get("audits")
-    norm_audits, missing_audits, missing_audit_subchecks, failing_audits, all_audits_passed = _validate_five_audits(
-        raw_audits,
+    audit_res = _validate_five_audits(
+        output.get("audits"),
         required=five_audits_required,
         errors=errors,
     )
+    norm_audits = audit_res.audits
+    missing_audits = audit_res.missing_audits
+    missing_audit_subchecks = audit_res.missing_subchecks
+    failing_audits = audit_res.failing_audits
+    all_audits_passed = audit_res.all_passed
+
     raw_rm = output.get("reading_minimality_audit")
     folded_rm = _fold_minimality_evidence(norm_audits) if raw_rm is None else None
-    if raw_rm is None and folded_rm is not None and not missing_audit_subchecks.get("minimality"):
-        effective_rm = folded_rm
-        missing_rm_checks = [
-            check_name for check_name in READING_MINIMALITY_CHECKS
-            if not _validate_audit_evidence(effective_rm.get(check_name))
-        ]
-    else:
-        effective_rm = raw_rm
-        missing_rm_checks = _audit_checks(
-            "reading_minimality_audit", raw_rm, READING_MINIMALITY_CHECKS, require_reading_minimality, errors
-        )
+    use_folded = raw_rm is None and folded_rm is not None and not missing_audit_subchecks.get("minimality")
+    effective_rm = folded_rm if use_folded else raw_rm
+    missing_rm_checks = _audit_checks(
+        "reading_minimality_audit",
+        effective_rm,
+        READING_MINIMALITY_CHECKS,
+        False if use_folded else require_reading_minimality,
+        errors,
+        strict_audit=bool(five_audits_required or norm_audits),
+    )
 
     if draft and require_reading_minimality and not raw_findings:
         try:
@@ -1762,8 +1816,8 @@ def record_adjudication(
         canonical_root,
         context,
         explicit=require_five_audits,
-        include_planning_files=draft is None,
-        include_bundle=draft is None,
+        include_planning_files=True,
+        include_bundle=True,
         include_decisions=False,
     )
     validated = validate_reviewer_output(
@@ -1887,7 +1941,6 @@ def record_adjudication(
         "traceability": traceability,
         "requires_planner_rewrite": requires_planner_rewrite,
         "requires_rereview": requires_rereview,
-        "approval_blocked": approval_blocked,
         "next_action": next_action,
         "target_role": target_role,
         "recorded_at": _utc_now(),
@@ -1896,6 +1949,7 @@ def record_adjudication(
         record["audits"] = validated["audits"]
         record["all_audits_passed"] = validated["all_audits_passed"]
         record["failing_audits"] = validated["failing_audits"]
+        record["approval_blocked"] = approval_blocked
     if five_audits_required:
         record["requires_five_audits"] = True
 
@@ -2160,16 +2214,16 @@ def require_verified_publication(base: Path, state: dict, profile: dict, plan: d
     )
     if five_audits_required or review.get("audits") is not None:
         audit_errors: list[str] = []
-        _, _, _, failing_audits, all_passed = _validate_five_audits(
+        audit_res = _validate_five_audits(
             review.get("audits"),
             required=five_audits_required,
             errors=audit_errors,
         )
         if audit_errors:
             raise ValueError("Publication blocked: " + "; ".join(audit_errors))
-        if all_passed is not True:
+        if audit_res.all_passed is not True:
             raise ValueError(
-                "Publication blocked by non-pass audit(s): " + ", ".join(failing_audits or REVIEW_AUDITS)
+                "Publication blocked by non-pass audit(s): " + ", ".join(audit_res.failing_audits or REVIEW_AUDITS)
             )
         if review.get("approval_blocked") is True:
             raise ValueError("Publication blocked: adjudication approval is blocked.")
@@ -2178,12 +2232,14 @@ def require_verified_publication(base: Path, state: dict, profile: dict, plan: d
         if raw_rm is None and isinstance(review.get("audits"), dict):
             raw_rm = _fold_minimality_evidence(review["audits"])
         errors: list[str] = []
-        if not isinstance(raw_rm, dict):
-            errors.append("Missing required reading_minimality_audit checks: " + ", ".join(READING_MINIMALITY_CHECKS))
-        else:
-            for check_name in READING_MINIMALITY_CHECKS:
-                if not _validate_audit_evidence(raw_rm.get(check_name)):
-                    errors.append(f"reading_minimality_audit.{check_name} must contain concrete evidence.")
+        _audit_checks(
+            "reading_minimality_audit",
+            raw_rm,
+            READING_MINIMALITY_CHECKS,
+            True,
+            errors,
+            strict_audit=bool(five_audits_required or review.get("audits") is not None),
+        )
         if errors:
             raise ValueError("Publication blocked: " + "; ".join(errors))
         _require_reading_evidence(plan)
@@ -2509,11 +2565,20 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if args.command == "validate-review":
+            resolved_draft = _review_draft(root, _load_json_arg(args.draft))
+            five_audits_required = _requires_five_audits(
+                root,
+                resolved_draft,
+                explicit=bool(args.require_five_audits),
+                include_planning_files=args.draft is None,
+                include_bundle=args.draft is None,
+                include_decisions=False,
+            )
             res = validate_reviewer_output(
                 _load_json_arg(args.review),
-                draft=_review_draft(root, _load_json_arg(args.draft)),
+                draft=resolved_draft,
                 require_family_audit=bool(args.require_family_audit),
-                require_five_audits=bool(args.require_five_audits),
+                require_five_audits=five_audits_required,
                 budget_free=bool(args.budget_free),
             )
             _emit(res, as_json=args.as_json)

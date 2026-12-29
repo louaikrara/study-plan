@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 
 from scripts import curriculum, evidence, intake, review_flow, subject_state, synthesis
-from tests.publication_fixture import READING_AUDIT
+from tests.publication_fixture import FIVE_AUDITS, READING_AUDIT
 from tests.sim_host import FakeClock, SimulatedHost
 
 
@@ -1115,8 +1115,6 @@ class TestBudgetFreePlanningAndReviewFlow(unittest.TestCase):
             self.assertTrue((root / ".exam-prep" / "planning" / "study-plan.json").is_file())
 
             # Major rewrite adjudication routes back to fresh matching planner
-            from tests.publication_fixture import FIVE_AUDITS
-            import copy
             intake.init_approval_gates(root, execution="autonomous", revision=1)
             maj_audits = copy.deepcopy(FIVE_AUDITS)
             maj_audits["progression"]["status"] = "fail"
