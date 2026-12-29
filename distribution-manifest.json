@@ -102,6 +102,12 @@
       "web": false,
       "release": true
     },
+    "scripts/doc_prep.py": {
+      "disposition": "runtime_helper",
+      "local": true,
+      "web": false,
+      "release": true
+    },
     "scripts/evidence.py": {
       "disposition": "runtime_helper",
       "local": true,
