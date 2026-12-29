@@ -3020,7 +3020,6 @@ _REPORT_TEXT: dict[str, dict[str, str]] = {
         "title": "{module} Exam Patterns",
         "intro1": "Detailed question-type recurrence, variants, and linked past-exam evidence.",
         "intro2": "Historical recurrence counts are reported separately from upcoming exam guidance.",
-        "mix_note": "Language mix: {instructions}",
         "h_guidance": "Upcoming exam guidance",
         "format": "Format: {value}",
         "emphasized": "Emphasized: {value}",
@@ -3066,7 +3065,6 @@ _REPORT_TEXT: dict[str, dict[str, str]] = {
         "title": "Motifs d'examen {module}",
         "intro1": "Récurrence détaillée par type de question, variantes et preuves d'examens antérieurs liées.",
         "intro2": "Les comptages historiques de récurrence sont présentés séparément des consignes pour le prochain examen.",
-        "mix_note": "Mélange linguistique : {instructions}",
         "h_guidance": "Consignes pour le prochain examen",
         "format": "Format : {value}",
         "emphasized": "Mis en avant : {value}",
@@ -3112,7 +3110,6 @@ _REPORT_TEXT: dict[str, dict[str, str]] = {
         "title": "أنماط امتحانات {module}",
         "intro1": "تكرار مفصل لأنواع الأسئلة وتنويعاتها والأدلة المرتبطة من الامتحانات السابقة.",
         "intro2": "تُعرض إحصاءات التكرار التاريخي بشكل منفصل عن توجيهات الامتحان القادم.",
-        "mix_note": "مزيج اللغة: {instructions}",
         "h_guidance": "توجيهات الامتحان القادم",
         "format": "الصيغة: {value}",
         "emphasized": "الموضوعات المؤكَّد عليها: {value}",
@@ -3296,31 +3293,18 @@ def render_module_exam_patterns_md(
     if is_no_exam:
         raise ValueError("Cannot render exam patterns report when no past papers are available.")
 
+    del language_mix_instructions  # Retired custom mixed-language mode.
     lang_cfg = markdown_lint.resolve_language_config(
         output_language if output_language is not None else tp.get("output_language"),
-        language_mix_instructions if language_mix_instructions is not None else tp.get("language_mix_instructions"),
     )
     base_lang = lang_cfg["base"]
-    head_lang = lang_cfg["headings"]
-    sum_lang = lang_cfg["summaries"]
-    base_rtl = base_lang == "arabic"
-    head_rtl = head_lang == "arabic"
-    sum_rtl = sum_lang == "arabic"
     tx = _REPORT_TEXT[base_lang]
-    tx_h = _REPORT_TEXT[head_lang]
-    tx_s = _REPORT_TEXT[sum_lang]
 
-    def _tok(val: str, *, rtl: bool = base_rtl) -> str:
-        return markdown_lint.bidi_format_mixed(val, rtl=rtl)
+    def _heading(level: str, text: str) -> str:
+        return f"{level} {text}"
 
-    def _line(text: str, *, rtl: bool = base_rtl) -> str:
-        return markdown_lint.bidi_rtl_line(text) if rtl else text
-
-    def _heading(level: str, text: str, *, rtl: bool = head_rtl) -> str:
-        return f"{level} {_line(text, rtl=rtl)}"
-
-    def _bullet(text: str, *, rtl: bool = base_rtl) -> str:
-        return f"- {_line(text, rtl=rtl)}"
+    def _bullet(text: str) -> str:
+        return f"- {text}"
 
     canonical_root = Path(root).resolve() if root is not None else None
     norm_guidance = _normalize_exam_guidance(
@@ -3353,38 +3337,36 @@ def render_module_exam_patterns_md(
         or bool(a.get("indeterminate"))
     ]
 
-    mod_disp = _tok(_sanitize_md_inline(module_name), rtl=head_rtl)
+    mod_disp = _sanitize_md_inline(module_name)
     lines: list[str] = [
-        _heading("#", tx_h["title"].format(module=mod_disp)),
+        _heading("#", tx["title"].format(module=mod_disp)),
         "",
-        _line(tx["intro1"]),
-        _line(tx["intro2"]),
+        tx["intro1"],
+        tx["intro2"],
+        "",
     ]
-    if lang_cfg["mode"] == "custom" and lang_cfg["mix_instructions"]:
-        lines.append(_line(tx["mix_note"].format(instructions=_tok(_sanitize_md_inline(lang_cfg["mix_instructions"])))))
-    lines.append("")
 
     # Upcoming exam guidance section (distinct from historical evidence)
-    lines.extend([_heading("##", tx_h["h_guidance"]), ""])
+    lines.extend([_heading("##", tx["h_guidance"]), ""])
     has_guidance = False
     if norm_guidance["exam_format"].casefold() not in {"", "unknown"}:
-        lines.append(_bullet(tx["format"].format(value=_tok(_sanitize_md_inline(norm_guidance["exam_format"])))))
+        lines.append(_bullet(tx["format"].format(value=_sanitize_md_inline(norm_guidance["exam_format"]))))
         has_guidance = True
     if g_emph_topics or g_emph_fams:
         labels = sorted(g_emph_topics | g_emph_fams)
-        lines.append(_bullet(tx["emphasized"].format(value=tx["sep"].join(_tok(_sanitize_md_inline(x)) for x in labels))))
+        lines.append(_bullet(tx["emphasized"].format(value=tx["sep"].join(_sanitize_md_inline(x) for x in labels))))
         has_guidance = True
     if g_excl_topics or g_excl_fams:
         labels = sorted(g_excl_topics | g_excl_fams)
-        lines.append(_bullet(tx["excluded_req"].format(value=tx["sep"].join(_tok(_sanitize_md_inline(x)) for x in labels))))
+        lines.append(_bullet(tx["excluded_req"].format(value=tx["sep"].join(_sanitize_md_inline(x) for x in labels))))
         has_guidance = True
     for field in ("scope_topics", "hints"):
         if norm_guidance[field]:
-            value = tx["sep"].join(_tok(_sanitize_md_inline(x)) for x in norm_guidance[field])
+            value = tx["sep"].join(_sanitize_md_inline(x) for x in norm_guidance[field])
             lines.append(_bullet(tx[field].format(value=value)))
             has_guidance = True
     if norm_guidance["professor_messages"]:
-        message = _tok(_sanitize_md_inline(norm_guidance["professor_messages"]))
+        message = _sanitize_md_inline(norm_guidance["professor_messages"])
         lines.append(_bullet(tx["instructor_guidance"].format(value=message)))
         has_guidance = True
     if not has_guidance:
@@ -3401,11 +3383,10 @@ def render_module_exam_patterns_md(
 
     # Unusable papers / evidence gap disclosure (no fabricated ratios)
     if not any_readable:
-        cnt_tok = markdown_lint.bidi_isolate_ltr(str(len(assessments))) if base_rtl else str(len(assessments))
         lines.extend([
-            _heading("##", tx_h["h_gap"]),
+            _heading("##", tx["h_gap"]),
             "",
-            _bullet(tx["unusable_notice"].format(count=cnt_tok)),
+            _bullet(tx["unusable_notice"].format(count=str(len(assessments)))),
             _bullet(tx["no_ratio_notice"]),
         ])
         for a in unreadable_assessments:
@@ -3437,34 +3418,31 @@ def render_module_exam_patterns_md(
         return md
 
     def _ratios(entry: dict[str, Any], *, topic: bool):
-        rtl, labels = (sum_rtl, tx_s) if topic else (base_rtl, tx)
         for row in _recurrence_rows(entry):
-            prefix = _tok(_sanitize_md_inline(row["cohort"]) + ":", rtl=rtl) + " " if "cohort" in row else ""
+            prefix = _sanitize_md_inline(row["cohort"]) + ": " if "cohort" in row else ""
             if not row["readable_sittings"]:
-                ratio = labels["ratio_insufficient"]
-            elif rtl:
-                ratio = f"{markdown_lint.bidi_isolate_ltr(row['ratio'])} امتحانات"
+                ratio = tx["ratio_insufficient"]
             else:
-                ratio = labels["ratio"].format(pres=row["present_sittings"], read=row["readable_sittings"])
+                ratio = tx["ratio"].format(pres=row["present_sittings"], read=row["readable_sittings"])
             indet = row["indeterminate_sittings"]
-            suffix = labels["indet_excl" if topic else "indet_paren"].format(indet=_tok(str(indet), rtl=rtl)) if indet else ""
+            suffix = tx["indet_excl" if topic else "indet_paren"].format(indet=str(indet)) if indet else ""
             yield prefix + (f"**{ratio}**" if topic else ratio) + suffix
 
     if note := comparability_note(freq, base_lang):
-        lines.extend([_line(note), ""])
+        lines.extend([note, ""])
 
     # Topic historical recurrence summary (union of distinct comparable sittings)
     if by_topic_freq:
-        lines.extend([_heading("##", tx_h["h_hist_by_topic"]), ""])
+        lines.extend([_heading("##", tx["h_hist_by_topic"]), ""])
         for tid in sorted(by_topic_freq.keys()):
             te = by_topic_freq[tid] or {}
-            title = _tok(_sanitize_md_inline(str(te.get("title") or tid)), rtl=sum_rtl)
+            title = _sanitize_md_inline(str(te.get("title") or tid))
             for ratio in _ratios(te, topic=True):
-                lines.append(_bullet(f"{title}: {ratio}", rtl=sum_rtl))
+                lines.append(_bullet(f"{title}: {ratio}"))
         lines.append("")
 
     # Question types (including excluded ones so history stays truthful)
-    lines.extend([_heading("##", tx_h["h_question_types"]), ""])
+    lines.extend([_heading("##", tx["h_question_types"]), ""])
     priorities_list = [p for p in (tp.get("priorities") or ()) if isinstance(p, dict)]
     seen_fids: set[str] = set()
     ordered_entries: list[tuple[dict[str, Any], str]] = []
@@ -3542,28 +3520,28 @@ def render_module_exam_patterns_md(
             or any(tid in g_emph_topics for tid in topic_ids)
         )
 
-        lines.append(_heading("###", markdown_lint.bidi_numbered_heading(rank, raw_label, rtl=head_rtl)))
+        lines.append(_heading("###", f"{rank}. {raw_label}"))
         lines.append("")
         if topic_ids:
-            lines.append(_bullet(tx["topic"].format(value=tx["sep"].join(_tok(_sanitize_md_inline(t)) for t in topic_ids))))
-        lines.append(_bullet(tx["priority"].format(tier=_tok(tier), reason=_tok(tier_reason))))
+            lines.append(_bullet(tx["topic"].format(value=tx["sep"].join(_sanitize_md_inline(t) for t in topic_ids))))
+        lines.append(_bullet(tx["priority"].format(tier=tier, reason=tier_reason)))
         for ratio in _ratios(f_entry, topic=False):
             lines.append(_bullet(tx["hist_evidence"].format(ratio=ratio)))
         if years_set:
             yrs_val = ", ".join(str(y) for y in sorted(years_set))
-            lines.append(_bullet(tx["years"].format(value=_tok(yrs_val))))
+            lines.append(_bullet(tx["years"].format(value=yrs_val)))
         if sittings_set:
             sit_val = ", ".join(sorted(sittings_set))
-            lines.append(_bullet(tx["sittings"].format(value=_tok(sit_val))))
+            lines.append(_bullet(tx["sittings"].format(value=sit_val)))
         if is_excl:
-            lines.append(_bullet(tx["guidance_excl"].format(reason=_tok(_sanitize_md_inline(exclusion_detail(excl_reason, base_lang))))))
+            lines.append(_bullet(tx["guidance_excl"].format(reason=_sanitize_md_inline(exclusion_detail(excl_reason, base_lang)))))
         elif is_emph:
             lines.append(_bullet(tx["guidance_emph"]))
         else:
             lines.append(_bullet(tx["guidance_none"]))
-        lines.append(_bullet(tx["formulation"].format(value=_tok(formulation))))
+        lines.append(_bullet(tx["formulation"].format(value=formulation)))
         if variants_list:
-            vars_fmt = tx["var_sep"].join(_tok(_sanitize_md_inline(v)) for v in variants_list)
+            vars_fmt = tx["var_sep"].join(_sanitize_md_inline(v) for v in variants_list)
             lines.append(_bullet(tx["variants"].format(value=vars_fmt)))
         else:
             lines.append(_bullet(tx["variants"].format(value=tx["single_variant"])))
@@ -3572,8 +3550,7 @@ def render_module_exam_patterns_md(
             lines.append(_bullet(tx["linked_evidence"]))
             for q in sorted(qs, key=lambda x: (str(x.get("year") or ""), str(x.get("canonical_id") or ""))):
                 if q.get("year"):
-                    yr_tok = markdown_lint.bidi_isolate_ltr(str(q["year"])) if base_rtl else str(q["year"])
-                    yr_label = tx["year_exam"].format(year=yr_tok)
+                    yr_label = tx["year_exam"].format(year=str(q["year"]))
                 else:
                     yr_label = str(q.get("sitting_id") or "exam")
                 ref_md = markdown_lint.format_source_ref_md(
@@ -3592,7 +3569,7 @@ def render_module_exam_patterns_md(
 
     # Unreadable / indeterminate evidence gaps
     if unreadable_assessments or unattr_indet:
-        lines.extend([_heading("##", tx_h["h_gaps"]), ""])
+        lines.extend([_heading("##", tx["h_gaps"]), ""])
         for a in unreadable_assessments:
             ref_str = _statement_refs(a)
             lines.append(_bullet(tx["unreadable_paper_excl"].format(ref=ref_str)))
@@ -4853,7 +4830,6 @@ def build_study_plan(
 
     lang_cfg = markdown_lint.resolve_language_config(
         (profile or {}).get("output_language"),
-        (profile or {}).get("language_mix_instructions"),
     )
     for gap in gaps:
         localized = gap_detail(gap, lang_cfg["base"])
@@ -4897,8 +4873,6 @@ def build_study_plan(
             else "Historical recurrence counts are preserved separately from upcoming exam guidance."
         ),
     }
-    if lang_cfg["mix_instructions"]:
-        plan["language_mix_instructions"] = lang_cfg["mix_instructions"]
     if mastered_raw:
         plan["mastered_topics"] = mastered_raw
     if skipped_mastered_topics:

@@ -1539,7 +1539,6 @@ def _sanitize_module_text(text: Any) -> str:
 _MODULE_TEXT: dict[str, dict[str, str]] = {
     "english": {
         "title": "{module} Study Plan",
-        "mix_note": "Language mix: {instructions}",
         "no_exam_notice": "No past exams available; recurrence is unavailable and priorities follow curriculum emphasis.",
         "unusable_notice": "Past papers were found ({count} assessment(s)), but none are readable and comparable enough to establish a denominator; recurrence is unavailable.",
         "rec_no_exam": "Recurrence unavailable (no past exams)",
@@ -1560,7 +1559,6 @@ _MODULE_TEXT: dict[str, dict[str, str]] = {
     },
     "french": {
         "title": "Plan d'étude {module}",
-        "mix_note": "Mélange linguistique : {instructions}",
         "no_exam_notice": "Aucun examen antérieur disponible ; la récurrence est indisponible et les priorités suivent l'accent du programme.",
         "unusable_notice": "Des sujets antérieurs ont été trouvés ({count} épreuve(s)), mais aucun n'est suffisamment lisible et comparable pour établir un dénominateur ; la récurrence est indisponible.",
         "rec_no_exam": "Récurrence indisponible (aucun examen antérieur)",
@@ -1581,12 +1579,11 @@ _MODULE_TEXT: dict[str, dict[str, str]] = {
     },
     "arabic": {
         "title": "خطة دراسة {module}",
-        "mix_note": "مزيج اللغة: {instructions}",
         "no_exam_notice": "لا توجد امتحانات سابقة متاحة؛ التكرار غير متاح والأولويات تتبع تركيز المنهج.",
         "unusable_notice": "تم العثور على أوراق امتحانات سابقة ({count})، لكن لا توجد أوراق مقروءة وقابلة للمقارنة بما يكفي لتحديد مقام؛ التكرار غير متاح.",
         "rec_no_exam": "التكرار غير متاح (لا توجد امتحانات سابقة)",
         "rec_unusable": "التكرار غير متاح (أوراق غير مقروءة؛ لا يوجد مقام قابل للمقارنة)",
-        "rec_exams": "{present}/{readable} امتحانات",
+        "rec_exams": "التكرار: {present}/{readable} امتحانات",
         "verb_read": "اقرأ",
         "verb_solve": "حلّ",
         "year_exam": "امتحان {year}",
@@ -1603,27 +1600,18 @@ _MODULE_TEXT: dict[str, dict[str, str]] = {
 }
 
 
-def _has_unbalanced_bidi(text: str) -> str | None:
-    for lineno, line in enumerate(text.splitlines(), start=1):
-        depth = 0
-        for ch in line:
-            if ch in (markdown_lint.LRI, markdown_lint.RLI, markdown_lint.FSI):
-                depth += 1
-            elif ch == markdown_lint.PDI:
-                depth -= 1
-                if depth < 0:
-                    return f"line {lineno}: unexpected bidi isolate close (U+2069)"
-        if depth != 0:
-            return f"line {lineno}: unclosed bidi isolate control"
-    return None
+def _has_bidi_control(text: str) -> str | None:
+    hit = markdown_lint.find_bidi_control(text)
+    if hit is None:
+        return None
+    lineno, ch = hit
+    return f"line {lineno}: disallowed Unicode bidi control U+{ord(ch):04X}"
 
 
 def _friendly_source_label(task: dict[str, Any], locator: str, *, lang: str = "english") -> str:
     tx = _MODULE_TEXT.get(lang, _MODULE_TEXT["english"])
     if task.get("kind") == "exam_practice" and task.get("year"):
-        yr_str = str(task["year"])
-        yr_tok = markdown_lint.bidi_isolate_ltr(yr_str) if lang == "arabic" else yr_str
-        return tx["year_exam"].format(year=yr_tok)
+        return tx["year_exam"].format(year=str(task["year"]))
     if locator:
         return Path(locator).stem
     return _sanitize_module_text(task.get("title") or "source")
@@ -1638,32 +1626,24 @@ def _format_topic_recurrence_line(
     lang: str = "english",
 ) -> str:
     tx = _MODULE_TEXT.get(lang, _MODULE_TEXT["english"])
-    rtl = lang == "arabic"
     if is_no_exam:
-        line = tx["rec_no_exam"]
-        return markdown_lint.bidi_rtl_line(line) if rtl else line
+        return tx["rec_no_exam"]
     rec = topic_block.get("recurrence")
     if isinstance(rec, dict) and rec.get("cohorts"):
         lines = []
         for row in rec["cohorts"]:
-            label = markdown_lint.bidi_format_mixed(_sanitize_module_text(row["cohort"]) + ":", rtl=rtl)
+            label = _sanitize_module_text(row["cohort"]) + ":"
             detail = _format_topic_recurrence_line(
                 {"recurrence": row, "question_types": row["question_types"]},
                 is_no_exam=False, is_unusable=is_unusable, bold=bold, lang=lang,
             )
-            line = f"{label} {detail}"
-            lines.append(markdown_lint.bidi_rtl_line(line) if rtl else line)
+            lines.append(f"{label} {detail}")
         return ("\n\n" if bold else "\n").join(lines)
     if is_unusable or not isinstance(rec, dict) or int(rec.get("readable_sittings", 0)) <= 0:
-        line = tx["rec_unusable"]
-        return markdown_lint.bidi_rtl_line(line) if rtl else line
+        return tx["rec_unusable"]
     present = int(rec.get("present_sittings", 0))
     readable = int(rec.get("readable_sittings", 0))
-    if rtl:
-        ratio_tok = markdown_lint.bidi_isolate_ltr(f"{present}/{readable}")
-        core = f"{ratio_tok} امتحانات"
-    else:
-        core = tx["rec_exams"].format(present=present, readable=readable)
+    core = tx["rec_exams"].format(present=present, readable=readable)
     head = f"**{core}**" if bold else core
     parts = [head]
     for qt in (topic_block.get("question_types") or ()):
@@ -1671,14 +1651,11 @@ def _format_topic_recurrence_line(
             q_label = _sanitize_module_text(qt.get("label") or qt.get("family_id") or "")
             q_pres = int(qt.get("present_sittings", 0))
             if q_label:
-                if rtl:
-                    label = markdown_lint.bidi_format_mixed(q_label, rtl=True)
-                    count = markdown_lint.bidi_isolate_ltr(f"{q_pres}\u2060×")
-                    parts.append(f"{label} {count}")
+                if lang == "arabic":
+                    parts.append(f"{q_label} ({q_pres}×)")
                 else:
                     parts.append(f"{q_label} {q_pres}×")
-    joined = " · ".join(parts)
-    return markdown_lint.bidi_rtl_line(joined) if rtl else joined
+    return " · ".join(parts)
 
 
 def _append_verbatim_ref_details(ref: str, details: list[str], *, lang: str = "english") -> str:
@@ -1739,7 +1716,6 @@ def _format_module_task_row(
     tid = str(task.get("id") or "").strip()
     require(re.fullmatch(ID, tid), f"invalid task ID {tid!r}")
     tx = _MODULE_TEXT.get(lang, _MODULE_TEXT["english"])
-    rtl = lang == "arabic"
     mark = "x" if checked else " "
     verb = tx["verb_read"] if task.get("kind") == "read" else tx["verb_solve"]
     locator = str(task.get("source_locator") or "").strip()
@@ -1770,9 +1746,6 @@ def _format_module_task_row(
     if details:
         md_ref = _append_verbatim_ref_details(md_ref, details, lang=lang)
         txt_ref = _append_verbatim_ref_details(txt_ref, details, lang=lang)
-    if rtl:
-        tid_disp = f"{markdown_lint.RLM}{markdown_lint.bidi_isolate_ltr(tid)}"
-        return (f"- [{mark}] {tid_disp} {verb} {md_ref}", f"[{mark}] {tid_disp} {verb} {txt_ref}")
     return (f"- [{mark}] {tid} {verb} {md_ref}", f"[{mark}] {tid} {verb} {txt_ref}")
 
 
@@ -1913,9 +1886,9 @@ def validate_module_parity(
             violations.append(f"{name} output must not expose internal .exam-prep/ paths")
         if "needed_by_task_ids" in body or "without_it" in body:
             violations.append(f"{name} output must not leak private reading justification fields")
-        bidi_err = _has_unbalanced_bidi(body)
+        bidi_err = _has_bidi_control(body)
         if bidi_err:
-            violations.append(f"{name} unbalanced bidi isolate ({bidi_err})")
+            violations.append(f"{name} contains disallowed Unicode bidi control ({bidi_err})")
 
     md_title, md_rev, md_sections, md_headings, md_milestones, md_tasks, md_orphans, md_callouts = _extract_module_structure(plan_md, is_md=True)
     txt_title, txt_rev, _txt_sections, txt_headings, txt_milestones, txt_tasks, _txt_orphans, txt_callouts = _extract_module_structure(mobile_txt, is_md=False)
@@ -2149,25 +2122,10 @@ def render_module_outputs(
     include_report = not is_no_exam
 
     eff_lang_raw = output_language if output_language is not None else study_plan.get("output_language")
-    eff_mix_raw = (
-        language_mix_instructions
-        if language_mix_instructions is not None
-        else study_plan.get("language_mix_instructions")
-    )
-    lang_cfg = markdown_lint.resolve_language_config(eff_lang_raw, eff_mix_raw)
+    del language_mix_instructions  # Retired custom mixed-language mode.
+    lang_cfg = markdown_lint.resolve_language_config(eff_lang_raw)
     base_lang = lang_cfg["base"]
-    head_lang = lang_cfg["headings"]
-    sum_lang = lang_cfg["summaries"]
-    base_rtl = base_lang == "arabic"
-    head_rtl = head_lang == "arabic"
     tx = _MODULE_TEXT[base_lang]
-    tx_h = _MODULE_TEXT[head_lang]
-
-    def _base_line(text: str) -> str:
-        return markdown_lint.bidi_rtl_line(text) if base_rtl else text
-
-    def _head_line(text: str) -> str:
-        return markdown_lint.bidi_rtl_line(text) if head_rtl else text
 
     names = subject_state.module_output_names(module_name, include_report=include_report)
     clean_module = " ".join(module_name.split()).strip()
@@ -2192,14 +2150,13 @@ def render_module_outputs(
             clean_detail = _sanitize_module_text(stripped_detail or detail_raw)
             if not clean_detail:
                 continue
-            detail_disp = markdown_lint.bidi_format_mixed(clean_detail, rtl=base_rtl)
             if plan_lines and plan_lines[-1].strip():
                 plan_lines.append("")
             if mobile_lines and mobile_lines[-1].strip():
                 mobile_lines.append("")
-            plan_lines.append(_base_line(f"**{prefix}** {detail_disp}"))
+            plan_lines.append(f"**{prefix}** {clean_detail}")
             plan_lines.append("")
-            mobile_lines.append(_base_line(f"{prefix} {detail_disp}"))
+            mobile_lines.append(f"{prefix} {clean_detail}")
             mobile_lines.append("")
 
     def _append_task_with_notes(task: dict[str, Any], *, extra_foundations: list[Any] | None = None) -> None:
@@ -2221,45 +2178,36 @@ def render_module_outputs(
             if clean_note and clean_note not in task_notes:
                 task_notes.append(clean_note)
         for note in task_notes:
-            note_disp = markdown_lint.bidi_format_mixed(note, rtl=base_rtl)
-            note_body = _base_line(f"{tx['note']} — {note_disp}")
+            note_body = f"{tx['note']} — {note}"
             plan_lines.append(f"  - {note_body}")
             mobile_lines.append(f"  {note_body}")
-    mod_disp = markdown_lint.bidi_format_mixed(clean_module, rtl=base_rtl)
-    title = _base_line(tx["title"].format(module=mod_disp))
 
-    revision_line = _base_line(markdown_lint.bidi_format_mixed(f"Revision: {revision}", rtl=base_rtl))
+    title = tx["title"].format(module=clean_module)
+    revision_line = f"Revision: {revision}"
     plan_lines: list[str] = [f"# {title}", revision_line, ""]
     mobile_lines: list[str] = [title, revision_line, ""]
 
-    if lang_cfg["mode"] == "custom" and lang_cfg["mix_instructions"]:
-        mix_disp = markdown_lint.bidi_format_mixed(_sanitize_module_text(lang_cfg["mix_instructions"]), rtl=base_rtl)
-        mix_line = _base_line(tx["mix_note"].format(instructions=mix_disp))
-        plan_lines.extend([mix_line, ""])
-        mobile_lines.extend([mix_line, ""])
-
     if is_no_exam:
-        notice = _base_line(tx["no_exam_notice"])
+        notice = tx["no_exam_notice"]
         plan_lines.extend([notice, ""])
         mobile_lines.extend([notice, ""])
     elif is_unusable:
-        cnt_tok = markdown_lint.bidi_isolate_ltr(str(len(assessments))) if base_rtl else str(len(assessments))
-        notice = _base_line(tx["unusable_notice"].format(count=cnt_tok))
+        notice = tx["unusable_notice"].format(count=str(len(assessments)))
         plan_lines.extend([notice, ""])
         mobile_lines.extend([notice, ""])
     elif note := synthesis.comparability_note(freq, base_lang):
-        plan_lines.extend([_base_line(note), ""])
-        mobile_lines.extend([_base_line(note), ""])
+        plan_lines.extend([note, ""])
+        mobile_lines.extend([note, ""])
 
     def _emit_topics(topics: list[dict[str, Any]], *, start_index: int = 1) -> None:
         for idx, block in enumerate(topics, start=start_index):
             t_title = _sanitize_module_text(block.get("title") or block.get("topic_id") or f"Topic {idx}")
-            heading_text = _head_line(markdown_lint.bidi_numbered_heading(idx, t_title, rtl=head_rtl))
+            heading_text = f"{idx}. {t_title}"
             rec_md = _format_topic_recurrence_line(
-                block, is_no_exam=is_no_exam, is_unusable=is_unusable, bold=True, lang=sum_lang
+                block, is_no_exam=is_no_exam, is_unusable=is_unusable, bold=True, lang=base_lang
             )
             rec_txt = _format_topic_recurrence_line(
-                block, is_no_exam=is_no_exam, is_unusable=is_unusable, bold=False, lang=sum_lang
+                block, is_no_exam=is_no_exam, is_unusable=is_unusable, bold=False, lang=base_lang
             )
             plan_lines.extend([f"### {heading_text}", "", rec_md, ""])
             mobile_lines.extend([heading_text, rec_txt, ""])
@@ -2274,13 +2222,13 @@ def render_module_outputs(
     core_topics = [t for t in (study_plan.get("core_topics") or ()) if isinstance(t, dict)]
     opt_topics = [t for t in (study_plan.get("optional_topics") or ()) if isinstance(t, dict)]
 
-    h_essential = _head_line(markdown_lint.bidi_format_mixed(tx_h["h_essential"], rtl=head_rtl))
+    h_essential = tx["h_essential"]
     plan_lines.extend([f"## {h_essential}", ""])
     mobile_lines.extend([h_essential, ""])
     _emit_topics(core_topics, start_index=1)
 
     ms_mark = "x" if essential_milestone_checked else " "
-    ms_body = _base_line(markdown_lint.bidi_format_mixed(tx["milestone"], rtl=base_rtl))
+    ms_body = tx["milestone"]
     plan_lines.extend(["---", "", f"- [{ms_mark}] {ms_body}", "", "---", ""])
     mobile_lines.extend(["---", "", f"[{ms_mark}] {ms_body}", "", "---", ""])
 
@@ -2311,7 +2259,7 @@ def render_module_outputs(
             src_block = core_by_tid.get(tid) or {}
             new_block = {
                 "topic_id": tid,
-                "title": src_block.get("title") or tid or tx_h["h_excellence"],
+                "title": src_block.get("title") or tid or tx["h_excellence"],
                 "section": "optional",
                 "is_followup": True,
                 "prerequisites": [],
@@ -2323,30 +2271,24 @@ def render_module_outputs(
             if tid:
                 opt_by_tid[tid] = new_block
 
-    h_excellence = _head_line(markdown_lint.bidi_format_mixed(tx_h["h_excellence"], rtl=head_rtl))
+    h_excellence = tx["h_excellence"]
     plan_lines.extend([f"## {h_excellence}", ""])
     mobile_lines.extend([h_excellence, ""])
     if opt_blocks_to_emit:
         _emit_topics(opt_blocks_to_emit, start_index=len(core_topics) + 1)
     else:
-        empty_note = _base_line(markdown_lint.bidi_format_mixed(tx["no_extra_work"], rtl=base_rtl))
+        empty_note = tx["no_extra_work"]
         plan_lines.extend([empty_note, ""])
         mobile_lines.extend([empty_note, ""])
 
     excluded = [e for e in (study_plan.get("excluded") or ()) if isinstance(e, dict)]
     if excluded:
-        h_excl = _head_line(tx_h["h_excluded"])
+        h_excl = tx["h_excluded"]
         plan_lines.extend([f"## {h_excl}", ""])
         mobile_lines.extend([h_excl, ""])
         for ex in excluded:
-            ex_title = markdown_lint.bidi_format_mixed(
-                _sanitize_module_text(ex.get("title") or ex.get("topic_id") or ""),
-                rtl=base_rtl,
-            )
-            ex_reason = markdown_lint.bidi_format_mixed(
-                _sanitize_module_text(synthesis.exclusion_detail(str(ex.get("reason") or ""), base_lang)),
-                rtl=base_rtl,
-            )
+            ex_title = _sanitize_module_text(ex.get("title") or ex.get("topic_id") or "")
+            ex_reason = _sanitize_module_text(synthesis.exclusion_detail(str(ex.get("reason") or ""), base_lang))
             hist = ex.get("historical_recurrence")
             hist_txt = ""
             if isinstance(hist, dict):
@@ -2354,13 +2296,9 @@ def render_module_outputs(
                     if not row.get("readable_sittings"):
                         continue
                     if "cohort" in row:
-                        hist_txt += " " + markdown_lint.bidi_format_mixed(_sanitize_module_text(row["cohort"]), rtl=base_rtl)
-                    if base_rtl:
-                        ratio_tok = markdown_lint.bidi_isolate_ltr(f"{row['present_sittings']}/{row['readable_sittings']}")
-                        hist_txt += f" (تاريخيًا: {ratio_tok} امتحانات)"
-                    else:
-                        hist_txt += tx["hist_suffix"].format(present=row["present_sittings"], readable=row["readable_sittings"])
-            body = _base_line(f"{ex_title}: {ex_reason}{hist_txt}")
+                        hist_txt += " " + _sanitize_module_text(row["cohort"])
+                    hist_txt += tx["hist_suffix"].format(present=row["present_sittings"], readable=row["readable_sittings"])
+            body = f"{ex_title}: {ex_reason}{hist_txt}"
             plan_lines.append(f"- {body}")
             mobile_lines.append(f"- {body}")
         plan_lines.append("")
@@ -2368,17 +2306,13 @@ def render_module_outputs(
 
     gaps = [g for g in (study_plan.get("gaps") or ()) if isinstance(g, dict)]
     if gaps:
-        h_gaps = _head_line(tx_h["h_gaps"])
+        h_gaps = tx["h_gaps"]
         plan_lines.extend([f"## {h_gaps}", ""])
         mobile_lines.extend([h_gaps, ""])
         for g in gaps:
-            detail = markdown_lint.bidi_format_mixed(
-                _sanitize_module_text(synthesis.gap_detail(g, base_lang)),
-                rtl=base_rtl,
-            )
-            body = _base_line(detail)
-            plan_lines.append(f"- {body}")
-            mobile_lines.append(f"- {body}")
+            detail = _sanitize_module_text(synthesis.gap_detail(g, base_lang))
+            plan_lines.append(f"- {detail}")
+            mobile_lines.append(f"- {detail}")
         plan_lines.append("")
         mobile_lines.append("")
 
@@ -2399,7 +2333,6 @@ def render_module_outputs(
             exam_guidance=exam_guidance if exam_guidance is not None else study_plan.get("exam_guidance"),
             root=canonical_root,
             output_language=lang_cfg["mode"],
-            language_mix_instructions=lang_cfg["mix_instructions"] or None,
             write=False,
         )
         require(".exam-prep/" not in report_md, "exam patterns report must not expose internal .exam-prep/ paths")
@@ -2411,7 +2344,6 @@ def render_module_outputs(
         "module_name": clean_module,
         "output_names": names,
         "output_language": lang_cfg["mode"],
-        "language_mix_instructions": lang_cfg["mix_instructions"],
         "include_report": include_report,
         "is_no_exam": is_no_exam,
         "is_unusable_papers": is_unusable,
@@ -2460,15 +2392,11 @@ def publish_module_outputs(
         review_flow.assert_gate_approved(canonical_root, stage="checklists")
     profile_doc = _read_optional("student-profile.json", base=base) or {}
     review_flow.require_verified_publication(base, state_doc, profile_doc, study_plan)
+    del language_mix_instructions  # Retired custom mixed-language mode.
     eff_lang = (
         output_language
         if output_language is not None
         else (study_plan.get("output_language") or profile_doc.get("output_language"))
-    )
-    eff_mix = (
-        language_mix_instructions
-        if language_mix_instructions is not None
-        else (study_plan.get("language_mix_instructions") or profile_doc.get("language_mix_instructions"))
     )
     eff_rev = revision
     if eff_rev is None:
@@ -2502,7 +2430,6 @@ def publish_module_outputs(
         essential_milestone_checked=milestone_checked,
         revision=eff_rev,
         output_language=eff_lang,
-        language_mix_instructions=eff_mix,
     )
 
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
@@ -2599,8 +2526,6 @@ def publish_module_outputs(
         "retired_outputs": retired_outputs,
         "protected_unowned_files": protected_unowned,
     }
-    if meta["language_mix_instructions"]:
-        result["language_mix_instructions"] = meta["language_mix_instructions"]
     subject_state.atomic_write_json(base / "validation.json", result)
     return result
 
@@ -2621,7 +2546,6 @@ def load_module_inputs(base: Path, module_name: str | None) -> dict[str, Any]:
         "synthesis_products": products,
         "exam_guidance": profile.get("exam_guidance"),
         "output_language": profile.get("output_language"),
-        "language_mix_instructions": profile.get("language_mix_instructions"),
     }
 
 

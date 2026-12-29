@@ -581,12 +581,8 @@ def build_intake_form(
 
     def is_settled(key: str) -> bool:
         if key == "output_language":
-            val = prof.get("output_language")
-            if val is None or val == "":
-                return False
-            if val == "custom" and not _clean_text(prof.get("language_mix_instructions")):
-                return False
-            return True
+            val = _clean_text(prof.get("output_language"))
+            return bool(val and _parse_language(val) is not None)
         if key in prof and prof[key] is not None:
             if isinstance(prof[key], str) and not prof[key].strip():
                 return False
@@ -832,13 +828,12 @@ def build_intake_form(
         questions.append(_make_question(
             key="output_language",
             section="Study preferences and exam guidance",
-            prompt="Output language? (If D, include mixing instructions.)",
+            prompt="Output language?",
             kind="single_choice",
             options=_choice_options([
                 ("A", "Arabic", "arabic"),
                 ("B", "English", "english"),
                 ("C", "French", "french"),
-                ("D", "Custom mix", "custom"),
             ]),
             default=None,
             required=True,
@@ -1151,22 +1146,16 @@ def _parse_model_effort(raw: str, catalog: list[dict[str, Any]]) -> Any:
     return {"model_id": model_tok, "effort": effort}
 
 
-def _parse_language(raw: str) -> tuple[str, str | None]:
+def _parse_language(raw: str) -> str | None:
     text = raw.strip()
     low = text.casefold()
-    if low in {"a", "arabic", "ar", "العربية"}:
-        return ("arabic", None)
-    if low in {"b", "english", "en"}:
-        return ("english", None)
-    if low in {"c", "french", "fr", "français", "francais"}:
-        return ("french", None)
-    if low in {"d", "custom", "custom mix", "mix", "mixed"}:
-        return ("custom", None)
-    m_custom = re.match(r"^(?:d|custom(?:\s+mix)?|mix(?:ed)?)\s*[:\-]?\s+(.+)$", text, re.I)
-    if m_custom:
-        instr = m_custom.group(1).strip()
-        return ("custom", instr or None)
-    return ("custom", text or None)
+    if low in {"a", "arabic", "ar", "العربية", "عربي"}:
+        return "arabic"
+    if low in {"b", "english", "en", "الإنجليزية"}:
+        return "english"
+    if low in {"c", "french", "fr", "français", "francais", "الفرنسية"}:
+        return "french"
+    return None
 
 
 def _parse_option_value(q: dict[str, Any], raw: str) -> Any:
@@ -1283,15 +1272,9 @@ def _match_natural_language(clause: str, catalog: list[dict[str, Any]]) -> list[
 
     m_lang = re.match(r"^(?:output\s+)?language\s*[:=]?\s*(.+)$", clause, re.I)
     if m_lang:
-        lang_code, mix_instr = _parse_language(m_lang.group(1))
-        pairs.append(("output_language", lang_code))
-        if mix_instr is not None:
-            pairs.append(("language_mix_instructions", mix_instr))
-        return pairs
-
-    m_mix = re.match(r"^(?:language\s+)?mix(?:ing)?(?:\s+instructions?)?\s*[:=]?\s*(.+)$", clause, re.I)
-    if m_mix:
-        pairs.append(("language_mix_instructions", m_mix.group(1).strip()))
+        lang_code = _parse_language(m_lang.group(1))
+        if lang_code is not None:
+            pairs.append(("output_language", lang_code))
         return pairs
 
     m_cont = re.match(r"^(?:instructor\s+)?continuity\s*[:=]?\s*(.+)$", clause, re.I)
@@ -1425,11 +1408,9 @@ def parse_intake_reply(
             key = num_to_key[num_match.group(1)]
             q = q_by_key[key]
             val = _parse_value_for_question(q, num_match.group(2), catalog)
-            if key == "output_language" and isinstance(val, tuple):
-                lang_code, mix_instr = val
-                record_explicit("output_language", lang_code)
-                if mix_instr is not None:
-                    record_explicit("language_mix_instructions", mix_instr)
+            if key == "output_language":
+                if val is not None:
+                    record_explicit("output_language", val)
             else:
                 record_explicit(key, val)
             continue
@@ -1548,7 +1529,7 @@ def parse_intake_reply(
                 resolved_copy["reuse_from"] = target_role
                 role_selections[rname] = resolved_copy
 
-    # Track unresolved required questions (including missing custom language mix instructions).
+    # Track unresolved required questions.
     unresolved_required: list[dict[str, Any]] = []
     for q in questions:
         key = q["key"]
@@ -1566,17 +1547,6 @@ def parse_intake_reply(
             "key": key,
             "number": q["number"],
             "prompt": q["prompt"],
-        })
-
-    if (
-        answers.get("output_language") == "custom"
-        and not _clean_text(answers.get("language_mix_instructions"))
-        and "language_mix_instructions" not in conflict_keys
-    ):
-        unresolved_required.append({
-            "key": "language_mix_instructions",
-            "number": key_to_num.get("output_language"),
-            "prompt": "Provide custom language mixing instructions.",
         })
 
     follow_ups_needed = [item["key"] for item in unresolved_required]
@@ -2027,7 +1997,6 @@ def validate_model_and_consent(
         "module_name": selections.get("module_name") or selections.get("subject"),
         "execution": selections.get("execution"),
         "output_language": selections.get("output_language"),
-        "language_mix_instructions": selections.get("language_mix_instructions"),
         "professor_messages": selections.get("professor_messages", "none"),
         "scope_topics": selections.get("scope_topics", "confirmed_syllabus"),
         "exclusions": selections.get("exclusions", "none"),
