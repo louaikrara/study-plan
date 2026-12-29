@@ -9,7 +9,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from scripts import checklist, progress, review_flow, subject_state, synthesis
+from scripts import checklist, curriculum, progress, review_flow, subject_state, synthesis
 from tests.publication_fixture import review_for_publication
 
 
@@ -158,6 +158,24 @@ def _make_disjoint_fixture(root: Path, *, reverse_passages: bool = False) -> tup
 
 
 class TestDisjointReadingPassagesAndKeys(unittest.TestCase):
+    def test_reconciled_passages_reach_planner(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            course, products, profile = _make_disjoint_fixture(root)
+            topic = course["topics"][0]
+            first, second, third = topic["passages"]
+            chunks = [
+                {"topics": [dict(topic, passages=[first, second])]},
+                {"topics": [dict(topic, passages=[second, third], missing_foundations=["place value"])]},
+            ]
+            reconciled = curriculum.reconcile_material_findings(root, material_chunks=chunks)
+            plan = synthesis.build_study_plan(products, course_map=reconciled, profile=profile)
+            reads = [t for t in plan["tasks"] if t["kind"] == "read"]
+            self.assertEqual([t["pages"] for t in reads], [[9, 12], [18, 20], [3, 4]])
+            self.assertEqual([t["justification"]["without_it"] for t in reads],
+                             [p["justification"]["without_it"] for p in topic["passages"]])
+            self.assertTrue(any(t.get("missing_foundations") for t in plan["tasks"]))
+
     def test_task_identity_key_distinguishes_passages_and_keeps_legacy_form(self) -> None:
         self.assertEqual(
             synthesis.task_identity_key({"kind": "read", "topic_id": "Binary"}),

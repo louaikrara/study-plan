@@ -97,6 +97,7 @@ class TestStudyPlanWorkflow(unittest.TestCase):
                          "span": {"kind": "page", "start": 1, "end": 2}}
                 if role == "course_reader":
                     payload["topics"] = [dict(entry, topic_id="rank", title="Rank", prerequisites=[],
+                                              without_it="Without row reduction the student cannot count pivots to compute rank in TD 1.",
                                               required_methods=["gaussian_elimination"])]
                     payload["coverage"] = {"span_count": 1, "topic_count": 1}
                 else:
@@ -124,8 +125,7 @@ class TestStudyPlanWorkflow(unittest.TestCase):
         self.assertEqual(host.peak_concurrency, 2)
         self.assertEqual(len(returns), int(mixed))
         course = curriculum.reconcile_material_findings(root, inventory=inv, write=True)
-        course["topics"][0]["without_it"] = "Without row reduction the student cannot count pivots to compute rank in TD 1."
-        subject_state.atomic_write_json(state / "course-map.json", course)
+        self.assertIn("count pivots", course["topics"][0]["without_it"])
         approve("course_map")
         reconciled = evidence.reconcile_stage2(returns, inventory=inv, course_map=course, root=root, write=True)
         products = synthesis.synthesize_evidence(reconciled, course_map=course, profile=profile, root=root, write=True)
