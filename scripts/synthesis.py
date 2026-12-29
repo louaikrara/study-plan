@@ -3692,6 +3692,68 @@ def _select_distinct_exam_questions(
     return [pair[1] for pair in chosen]
 
 
+def _normalize_page_span_token(pages: Any = None, span: Any = None) -> str:
+    """Normalize a page int/range or span dict/string into a deterministic identity token."""
+    if isinstance(pages, int) and not isinstance(pages, bool) and pages >= 1:
+        return str(pages)
+    if isinstance(pages, (list, tuple)) and len(pages) == 2:
+        a, b = pages
+        if type(a) is int and type(b) is int and 1 <= a <= b:
+            return f"{a}" if a == b else f"{a}-{b}"
+    if isinstance(pages, dict):
+        a, b = pages.get("start"), pages.get("end")
+        if type(a) is int and type(b) is int and 1 <= a <= b:
+            return f"{a}" if a == b else f"{a}-{b}"
+    if isinstance(span, dict):
+        a, b = span.get("start"), span.get("end")
+        if type(a) is int and type(b) is int and 1 <= a <= b:
+            kind = str(span.get("kind") or "").strip().casefold()
+            rng = f"{a}" if a == b else f"{a}-{b}"
+            return f"{kind}:{rng}" if kind and kind != "page" else rng
+        if span.get("label"):
+            return " ".join(str(span["label"]).replace("–", "-").replace("—", "-").split()).strip().casefold()
+    if isinstance(span, str) and span.strip():
+        return " ".join(span.replace("–", "-").replace("—", "-").split()).strip().casefold()
+    return ""
+
+
+def _extract_passage_label(item: dict[str, Any], fallback: str = "") -> str:
+    """Extract verbatim section heading, passage title, or worked-example identifier."""
+    for key in ("passage_label", "section_heading", "passage_title", "reading_label", "heading", "worked_example", "label", "title"):
+        raw = item.get(key)
+        if isinstance(raw, str) and raw.strip():
+            return " ".join(raw.split()).strip()
+        if isinstance(raw, dict):
+            nested = raw.get("title") or raw.get("label") or raw.get("id")
+            if isinstance(nested, str) and nested.strip():
+                return " ".join(nested.split()).strip()
+    return " ".join(fallback.split()).strip() if fallback else ""
+
+
+def _extract_raw_justification(item: dict[str, Any]) -> dict[str, Any]:
+    """Read optional private reading justification fields from a passage or topic dict."""
+    raw = item.get("justification") if isinstance(item.get("justification"), dict) else {}
+    raw_needed = raw.get("needed_by_task_ids")
+    if raw_needed is None:
+        raw_needed = item.get("needed_by_task_ids")
+    needed: list[str] = []
+    if isinstance(raw_needed, (list, tuple)):
+        for entry in raw_needed:
+            tok = str(entry).strip()
+            if tok and tok not in needed:
+                needed.append(tok)
+    raw_without = raw.get("without_it")
+    if raw_without is None:
+        raw_without = item.get("without_it")
+    without_it = " ".join(str(raw_without).split()).strip() if isinstance(raw_without, str) else ""
+    out: dict[str, Any] = {}
+    if needed:
+        out["needed_by_task_ids"] = needed
+    if without_it:
+        out["without_it"] = without_it
+    return out
+
+
 def task_identity_key(task: dict[str, Any]) -> str:
     """Return a deterministic semantic identity key independent of display order or source renames."""
     existing = str(task.get("task_key") or "").strip()
@@ -3700,7 +3762,22 @@ def task_identity_key(task: dict[str, Any]) -> str:
     kind = str(task.get("kind") or "task").strip().casefold()
     topic_id = str(task.get("topic_id") or "").strip().casefold()
     if kind == "read":
-        return f"read:{topic_id}"
+        src_ref = str(task.get("source_id") or task.get("source_locator") or "").strip().casefold()
+        pid_tok = str(task.get("passage_id") or "").strip().casefold()
+        span_tok = _normalize_page_span_token(task.get("pages"), task.get("span"))
+        lbl_tok = str(task.get("passage_label") or "").strip().casefold()
+        if not any((src_ref, pid_tok, span_tok, lbl_tok)):
+            return f"read:{topic_id}"
+        parts = ["read", topic_id, src_ref]
+        if pid_tok:
+            parts.append(pid_tok)
+        elif span_tok:
+            parts.append(span_tok)
+            if lbl_tok:
+                parts.append(lbl_tok)
+        elif lbl_tok:
+            parts.append(lbl_tok)
+        return ":".join(parts)
     if kind == "td_tp":
         src_ref = str(task.get("source_id") or task.get("source_kind") or "td").strip().casefold()
         item = str(task.get("item_id") or task.get("exercise") or "").strip().casefold()
@@ -4039,6 +4116,7 @@ def build_study_plan(
             )
 
     known_id_map: dict[str, str] = {}
+    legacy_read_spans: dict[tuple[str, str, str], str] = {}
     eff_prev_plan = previous_plan
     if eff_prev_plan is None and root is not None:
         try:
@@ -4081,6 +4159,13 @@ def build_study_plan(
             if pid:
                 pkey = task_identity_key(pt)
                 known_id_map.setdefault(pkey, pid)
+                if str(pt.get("kind") or "").strip().casefold() == "read":
+                    pt_tid = str(pt.get("topic_id") or "").strip().casefold()
+                    if pt_tid and pkey == f"read:{pt_tid}":
+                        pt_src = str(pt.get("source_id") or pt.get("source_locator") or "").strip().casefold()
+                        pt_span = _normalize_page_span_token(pt.get("pages"), pt.get("span"))
+                        if pt_src and pt_span:
+                            legacy_read_spans.setdefault((pt_tid, pt_src, pt_span), pid)
     if isinstance(task_id_map, dict):
         for k, v in task_id_map.items():
             if isinstance(k, str) and isinstance(v, str) and k.strip() and v.strip():
@@ -4093,10 +4178,18 @@ def build_study_plan(
     scheduled_questions: set[str] = set()
     updated_id_map: dict[str, str] = dict(known_id_map)
 
-    def _assign_task_id(task_obj: dict[str, Any]) -> dict[str, Any]:
+    def _assign_task_id(task_obj: dict[str, Any], *, is_sole_read: bool = False) -> dict[str, Any]:
         nonlocal task_counter
         tkey = task_identity_key(task_obj)
         existing_id = known_id_map.get(tkey)
+        if existing_id is None and str(task_obj.get("kind") or "").strip().casefold() == "read":
+            r_tid = str(task_obj.get("topic_id") or "").strip().casefold()
+            r_src = str(task_obj.get("source_id") or task_obj.get("source_locator") or "").strip().casefold()
+            r_span = _normalize_page_span_token(task_obj.get("pages"), task_obj.get("span"))
+            if r_tid and r_src and r_span:
+                existing_id = legacy_read_spans.get((r_tid, r_src, r_span))
+            if existing_id is None and is_sole_read and r_tid:
+                existing_id = known_id_map.get(f"read:{r_tid}")
         if existing_id and existing_id not in assigned_this_plan:
             tid_val = existing_id
         else:
@@ -4123,22 +4216,93 @@ def build_study_plan(
         topic_tasks: list[dict[str, Any]] = []
         extra_opt_tasks: list[dict[str, Any]] = []
 
-        # 1. Precise reading from course_map
-        reading_loc = str(cm_t.get("locator") or "").strip()
-        if reading_loc:
-            topic_tasks.append(_assign_task_id({
-                "kind": "read",
-                "section": section,
-                "topic_id": tid,
-                "title": f"Read {title}",
-                "source_id": cm_t.get("source_id"),
-                "source_locator": reading_loc,
-                "pages": copy.deepcopy(cm_t.get("pages")),
-                "span": str(cm_t.get("span") or "").strip() or None,
-                "worked_examples": copy.deepcopy(cm_t.get("worked_examples") or []),
-            }))
+        # 1. Precise reading from course_map (multiple disjoint passages or legacy single reading)
+        raw_passages = [p for p in (cm_t.get("passages") or ()) if isinstance(p, dict)]
+        if raw_passages:
+            seen_read_keys: dict[str, int] = {}
+            emitted_any_read = False
+            for p_idx, passage in enumerate(raw_passages, start=1):
+                if "locator" in passage:
+                    p_loc = str(passage.get("locator") or "").strip()
+                elif "source_locator" in passage:
+                    p_loc = str(passage.get("source_locator") or "").strip()
+                else:
+                    p_loc = str(cm_t.get("locator") or "").strip()
+                p_id = str(passage.get("passage_id") or "").strip() or None
+                p_label = _extract_passage_label(passage, fallback=title)
+                if not p_loc:
+                    gap_target = f"{tid}:{p_id}" if p_id else f"{tid}:passage-{p_idx}"
+                    _add_gap(
+                        "missing_reading_evidence",
+                        gap_target,
+                        f"No course reading locator found for passage {p_label or gap_target} in topic {tid} ({title}).",
+                        title=p_label or title,
+                    )
+                    continue
+                p_pages = copy.deepcopy(passage.get("pages")) if "pages" in passage else None
+                raw_span = passage.get("span")
+                p_span = (
+                    copy.deepcopy(raw_span)
+                    if isinstance(raw_span, dict)
+                    else (str(raw_span or "").strip() or None)
+                )
+                read_obj: dict[str, Any] = {
+                    "kind": "read",
+                    "section": section,
+                    "topic_id": tid,
+                    "title": f"Read {p_label}" if p_label else f"Read {title}",
+                    "source_id": passage.get("source_id") if passage.get("source_id") is not None else cm_t.get("source_id"),
+                    "source_locator": p_loc,
+                    "pages": p_pages,
+                    "span": p_span,
+                    "worked_examples": copy.deepcopy(passage.get("worked_examples") or []),
+                }
+                if p_id:
+                    read_obj["passage_id"] = p_id
+                if p_label:
+                    read_obj["passage_label"] = p_label
+                raw_just = _extract_raw_justification(passage)
+                if raw_just:
+                    read_obj["justification"] = raw_just
+                base_key = task_identity_key(read_obj)
+                count = seen_read_keys.get(base_key, 0) + 1
+                seen_read_keys[base_key] = count
+                if count > 1:
+                    span_tok = _normalize_page_span_token(p_pages, p_span)
+                    read_obj["task_key"] = f"{base_key}:{span_tok}" if span_tok and span_tok not in base_key else f"{base_key}:{count}"
+                topic_tasks.append(_assign_task_id(read_obj, is_sole_read=(len(raw_passages) == 1)))
+                emitted_any_read = True
+            if not emitted_any_read and not any(g.get("kind") == "missing_reading_evidence" and str(g.get("target") or "").startswith(tid) for g in gaps):
+                _add_gap("missing_reading_evidence", tid, f"No course reading locator found for topic {tid} ({title}).", title=title)
         else:
-            _add_gap("missing_reading_evidence", tid, f"No course reading locator found for topic {tid} ({title}).", title=title)
+            reading_loc = str(cm_t.get("locator") or "").strip()
+            if reading_loc:
+                raw_span = cm_t.get("span")
+                p_span = (
+                    copy.deepcopy(raw_span)
+                    if isinstance(raw_span, dict)
+                    else (str(raw_span or "").strip() or None)
+                )
+                single_label = _extract_passage_label(cm_t, fallback=title)
+                read_obj = {
+                    "kind": "read",
+                    "section": section,
+                    "topic_id": tid,
+                    "title": f"Read {title}",
+                    "source_id": cm_t.get("source_id"),
+                    "source_locator": reading_loc,
+                    "pages": copy.deepcopy(cm_t.get("pages")),
+                    "span": p_span,
+                    "worked_examples": copy.deepcopy(cm_t.get("worked_examples") or []),
+                }
+                if single_label:
+                    read_obj["passage_label"] = single_label
+                raw_just = _extract_raw_justification(cm_t)
+                if raw_just:
+                    read_obj["justification"] = raw_just
+                topic_tasks.append(_assign_task_id(read_obj, is_sole_read=True))
+            else:
+                _add_gap("missing_reading_evidence", tid, f"No course reading locator found for topic {tid} ({title}).", title=title)
 
         prerequisite_only = bool(scope and tid not in scope)
         if prerequisite_only:
@@ -4155,6 +4319,7 @@ def build_study_plan(
             if (loc, ex_id, part) not in seen_td and (loc or ex_id):
                 seen_td.add((loc, ex_id, part))
                 seen_td.add((loc, str(link.get("td_id") or link.get("tp_id") or ex_id), part))
+                ex_label = str(link.get("label") or link.get("title") or "").strip() or None
                 td_candidates.append({
                     "source_kind": "tp" if link.get("tp_id") else "td",
                     "source_id": link.get("source_id"),
@@ -4163,6 +4328,7 @@ def build_study_plan(
                     "span": str(link.get("span") or "").strip() or None,
                     "exercise": str(link.get("exercise") or link.get("td_id") or link.get("tp_id") or "").strip() or None,
                     "subpart": str(link.get("subpart") or "").strip() or None,
+                    "exercise_label": ex_label,
                     "item_id": link.get("td_id") or link.get("tp_id"),
                 })
         for p in t_fams:
@@ -4173,6 +4339,7 @@ def build_study_plan(
                 part = _exercise_part(br)
                 if (loc, ex_id, part) not in seen_td and (loc or ex_id):
                     seen_td.add((loc, ex_id, part))
+                    ex_label = str(br.get("label") or br.get("title") or "").strip() or None
                     td_candidates.append({
                         "source_kind": str(br.get("source_kind") or "td"),
                         "source_id": br.get("source_id"),
@@ -4181,6 +4348,7 @@ def build_study_plan(
                         "span": str(br.get("span") or "").strip() or None,
                         "exercise": br.get("exercise") or ex_id or None,
                         "subpart": str(br.get("subpart") or "").strip() or None,
+                        "exercise_label": ex_label,
                         "item_id": ex_id or None,
                     })
 
@@ -4193,6 +4361,7 @@ def build_study_plan(
                     "kind": "td_tp",
                     "section": section,
                     "topic_id": tid,
+                    "topic_label": title,
                     "title": f"Solve {cand['exercise'] or cand['source_kind'].upper()} for {title}",
                     **cand,
                 }))
@@ -4201,6 +4370,7 @@ def build_study_plan(
                     "kind": "td_tp",
                     "section": "optional",
                     "topic_id": tid,
+                    "topic_label": title,
                     "title": f"Solve {cand['exercise'] or cand['source_kind'].upper()} for {title}",
                     **cand,
                 }))
@@ -4228,7 +4398,9 @@ def build_study_plan(
                         "kind": "exam_practice",
                         "section": section if (full_variants or idx == 0 or (idx == 1 and bool(p.get("is_combined")))) else "optional",
                         "topic_id": tid,
+                        "topic_label": title,
                         "family_id": fid,
+                        "family_label": f_label,
                         "title": f"Solve {f_label} ({q.get('year') or 'exam'} {q.get('exercise') or q.get('canonical_id')})",
                         "question_id": q.get("canonical_id"),
                         "assessment_id": q.get("canonical_assessment_id"),
@@ -4348,6 +4520,52 @@ def build_study_plan(
             if key in matches and key not in known_id_map and matches[key] not in assigned_this_plan:
                 task["id"] = updated_id_map[key] = matches[key]
 
+    # Populate private reading justifications after all final task IDs are locked.
+    all_plan_tasks = all_active_tasks + all_optional_tasks
+    non_read_ids_by_tid: dict[str, list[str]] = {}
+    all_ids_by_tid: dict[str, list[str]] = {}
+    dependents_by_tid: dict[str, list[str]] = {}
+    for dep_tid, prs in prereqs_by_tid.items():
+        for pr in prs:
+            dependents_by_tid.setdefault(pr, []).append(dep_tid)
+    for t_obj in all_plan_tasks:
+        t_tid = str(t_obj.get("topic_id") or "").strip()
+        t_id = str(t_obj.get("id") or "").strip()
+        if not t_tid or not t_id:
+            continue
+        all_ids_by_tid.setdefault(t_tid, []).append(t_id)
+        if str(t_obj.get("kind") or "").strip().casefold() != "read":
+            non_read_ids_by_tid.setdefault(t_tid, []).append(t_id)
+    reading_justifications: dict[str, dict[str, Any]] = {}
+    for t_obj in all_plan_tasks:
+        if str(t_obj.get("kind") or "").strip().casefold() != "read":
+            continue
+        t_id = str(t_obj.get("id") or "").strip()
+        t_tid = str(t_obj.get("topic_id") or "").strip()
+        existing_just = _extract_raw_justification(t_obj)
+        needed = list(existing_just.get("needed_by_task_ids") or ())
+        if not needed:
+            needed = list(non_read_ids_by_tid.get(t_tid) or ())
+        if not needed:
+            for dep_tid in dependents_by_tid.get(t_tid, ()):
+                for dep_id in all_ids_by_tid.get(dep_tid, ()):
+                    if dep_id != t_id and dep_id not in needed:
+                        needed.append(dep_id)
+        without_it = existing_just.get("without_it") or ""
+        if not without_it:
+            lbl = str(t_obj.get("passage_label") or t_obj.get("title") or t_tid).strip()
+            if needed:
+                without_it = f"Required by {', '.join(needed)} to teach the steps in {lbl} before attempting dependent tasks."
+            else:
+                without_it = f"No dependent task identified for {lbl}; reviewer should verify whether this reading can be removed."
+        just_entry: dict[str, Any] = {
+            "needed_by_task_ids": needed,
+            "without_it": without_it,
+        }
+        t_obj["justification"] = just_entry
+        if t_id:
+            reading_justifications[t_id] = copy.deepcopy(just_entry)
+
     # Propagate synthesis & course_map gaps
     for cg in (tp.get("coverage_gaps") or ()):
         if isinstance(cg, dict):
@@ -4387,6 +4605,7 @@ def build_study_plan(
         "tasks": all_active_tasks,
         "optional_tasks": all_optional_tasks,
         "task_id_map": updated_id_map,
+        "reading_justifications": reading_justifications,
         "excluded": excluded,
         "gaps": gaps,
         "evidence_disclosure": (

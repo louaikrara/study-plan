@@ -1678,6 +1678,54 @@ def _format_topic_recurrence_line(
     return markdown_lint.bidi_rtl_line(joined) if rtl else joined
 
 
+def _append_verbatim_ref_details(ref: str, details: list[str], *, lang: str = "english") -> str:
+    """Append verbatim passage/exercise/topic labels after the page/exercise descriptor without duplication."""
+    sep = "، " if lang == "arabic" else ", "
+    if " — " in ref:
+        head, tail = ref.split(" — ", 1)
+        existing_low = tail.casefold()
+        additions: list[str] = []
+        for raw in details:
+            cleaned = _sanitize_module_text(raw)
+            if not cleaned or cleaned.casefold() in existing_low:
+                continue
+            additions.append(cleaned)
+            existing_low = f"{existing_low} {cleaned.casefold()}"
+        if not additions:
+            return ref
+        return f"{head} — {tail}{sep}{sep.join(additions)}"
+    additions = []
+    seen_low: set[str] = set()
+    for raw in details:
+        cleaned = _sanitize_module_text(raw)
+        if not cleaned or cleaned.casefold() in seen_low:
+            continue
+        additions.append(cleaned)
+        seen_low.add(cleaned.casefold())
+    if not additions:
+        return ref
+    return f"{ref} — {sep.join(additions)}"
+
+
+def _task_verbatim_details(task: dict[str, Any]) -> list[str]:
+    kind = str(task.get("kind") or "").strip().casefold()
+    if kind == "read":
+        for key in ("passage_label", "section_heading", "passage_title", "reading_label", "worked_example"):
+            val = task.get(key)
+            if isinstance(val, str) and val.strip():
+                return [val.strip()]
+            if isinstance(val, dict):
+                nested = val.get("title") or val.get("label") or val.get("id")
+                if isinstance(nested, str) and nested.strip():
+                    return [nested.strip()]
+        return []
+    if kind == "td_tp":
+        return [str(task.get(k) or "").strip() for k in ("exercise_label", "topic_label") if str(task.get(k) or "").strip()]
+    if kind == "exam_practice":
+        return [str(task.get(k) or "").strip() for k in ("family_label", "topic_label") if str(task.get(k) or "").strip()]
+    return []
+
+
 def _format_module_task_row(
     task: dict[str, Any],
     *,
@@ -1715,6 +1763,10 @@ def _format_module_task_row(
         root=root,
         lang=lang,
     )
+    details = _task_verbatim_details(task)
+    if details:
+        md_ref = _append_verbatim_ref_details(md_ref, details, lang=lang)
+        txt_ref = _append_verbatim_ref_details(txt_ref, details, lang=lang)
     if rtl:
         tid_disp = f"{markdown_lint.RLM}{markdown_lint.bidi_isolate_ltr(tid)}"
         return (f"- [{mark}] {tid_disp} {verb} {md_ref}", f"[{mark}] {tid_disp} {verb} {txt_ref}")
@@ -1790,6 +1842,54 @@ def _extract_module_structure(
     return title, revision, sections, headings, milestones, tasks, orphan_tasks
 
 
+def _collect_private_justification_strings(study_plan: dict[str, Any]) -> list[str]:
+    """Collect private reading rationale strings that must never appear in student-facing outputs."""
+    collected: list[str] = []
+    seen: set[str] = set()
+
+    def _add(val: Any) -> None:
+        if not isinstance(val, str):
+            return
+        norm = " ".join(val.split()).strip()
+        if len(norm) >= 8 and norm.casefold() not in seen:
+            seen.add(norm.casefold())
+            collected.append(norm)
+
+    raw_map = study_plan.get("reading_justifications")
+    if isinstance(raw_map, dict):
+        for entry in raw_map.values():
+            if isinstance(entry, dict):
+                _add(entry.get("without_it"))
+    for list_key in ("tasks", "optional_tasks"):
+        for task in study_plan.get(list_key) or ():
+            if isinstance(task, dict):
+                _add(task.get("without_it"))
+                just = task.get("justification")
+                if isinstance(just, dict):
+                    _add(just.get("without_it"))
+    for blk_key in ("core_topics", "optional_topics"):
+        for blk in study_plan.get(blk_key) or ():
+            if isinstance(blk, dict):
+                for task in blk.get("tasks") or ():
+                    if isinstance(task, dict):
+                        _add(task.get("without_it"))
+                        just = task.get("justification")
+                        if isinstance(just, dict):
+                            _add(just.get("without_it"))
+    return collected
+
+
+def _assert_no_private_justifications_leaked(study_plan: dict[str, Any], outputs: dict[str, str]) -> None:
+    rationales = _collect_private_justification_strings(study_plan)
+    for fname, body in outputs.items():
+        if "needed_by_task_ids" in body or "without_it" in body:
+            raise ValueError(f"Private reading justification field leaked into {fname}")
+        norm_body = " ".join(body.split()).casefold()
+        for rationale in rationales:
+            if rationale.casefold() in norm_body:
+                raise ValueError(f"Private reading justification leaked into {fname}")
+
+
 def validate_module_parity(
     plan_md: str,
     mobile_txt: str,
@@ -1803,6 +1903,8 @@ def validate_module_parity(
     for name, body in (("plan", plan_md), ("mobile", mobile_txt)):
         if ".exam-prep/" in body:
             violations.append(f"{name} output must not expose internal .exam-prep/ paths")
+        if "needed_by_task_ids" in body or "without_it" in body:
+            violations.append(f"{name} output must not leak private reading justification fields")
         bidi_err = _has_unbalanced_bidi(body)
         if bidi_err:
             violations.append(f"{name} unbalanced bidi isolate ({bidi_err})")
@@ -1881,7 +1983,22 @@ def _collect_module_progress(
     def legacy_id(tid: str) -> str:
         return f"legacy-{tid}" if tid in ambiguous else tid
 
-    matched_ids = {task["id"] for task in active if previous.get(task.get("task_key")) == task["id"]}
+    read_counts_by_tid: dict[str, int] = {}
+    for task in active:
+        if str(task.get("kind") or "").strip().casefold() == "read" and task.get("topic_id"):
+            r_tid = str(task["topic_id"]).strip().casefold()
+            read_counts_by_tid[r_tid] = read_counts_by_tid.get(r_tid, 0) + 1
+
+    matched_ids = {
+        task["id"]
+        for task in active
+        if previous.get(task.get("task_key")) == task["id"]
+        or (
+            str(task.get("kind") or "").strip().casefold() == "read"
+            and read_counts_by_tid.get(str(task.get("topic_id") or "").strip().casefold()) == 1
+            and previous.get(f"read:{str(task.get('topic_id') or '').strip().casefold()}") == task["id"]
+        )
+    }
 
     def saved_id(tid: str) -> str:
         return tid if tid in matched_ids else legacy_id(tid)
@@ -2250,6 +2367,8 @@ def render_module_outputs(
         )
         require(".exam-prep/" not in report_md, "exam patterns report must not expose internal .exam-prep/ paths")
         outputs[names["report"]] = report_md
+
+    _assert_no_private_justifications_leaked(study_plan, outputs)
 
     meta = {
         "module_name": clean_module,
