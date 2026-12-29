@@ -49,6 +49,14 @@ DEFAULT_MAX_SLICE_PAGES = 12
 DEFAULT_MAX_SLICE_UNITS = float(queue_manager.MAX_BATCH_UNITS)
 DEFAULT_RENDER_DPI = 150
 RENDER_RETENTIONS: tuple[str, ...] = ("remove", "keep")
+RENDER_STATUSES: tuple[str, ...] = (
+    "not_needed",
+    "skipped",
+    "skipped_no_write",
+    "unavailable_no_renderer",
+    "rendered",
+    "render_failed",
+)
 PAGE_BOUNDARY_TEMPLATE = "=== PAGE {page} / {total} ==="
 
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -340,6 +348,21 @@ def classify_document(pages: list[dict[str, Any]]) -> dict[str, Any]:
     return _classification_fields(cls, "auto")
 
 
+def _require_int(value: Any, name: str, *, minimum: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
+        raise ValueError(f"{name} must be an integer >= {minimum} (got {value!r})")
+    return value
+
+
+def _require_positive_finite_float(value: Any, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a finite number > 0 (got {value!r})")
+    result = float(value)
+    if not math.isfinite(result) or result <= 0:
+        raise ValueError(f"{name} must be a finite number > 0 (got {value!r})")
+    return result
+
+
 def _page_unit_weight(page: dict[str, Any]) -> float:
     cls = str(page.get("classification") or "searchable")
     if cls == "scanned":
@@ -349,6 +372,29 @@ def _page_unit_weight(page: dict[str, Any]) -> float:
     return float(queue_manager.TEXT_UNIT_RATE)
 
 
+def _greedy_partition(
+    page_units: list[float],
+    *,
+    max_pages: int,
+    max_units: float,
+) -> list[tuple[int, int, float]]:
+    ranges: list[tuple[int, int, float]] = []
+    start = 0
+    total_pages = len(page_units)
+    while start < total_pages:
+        end = start
+        chunk_units = 0.0
+        while end < total_pages and (end - start) < max_pages:
+            next_units = round(chunk_units + page_units[end], 6)
+            if end > start and next_units > max_units:
+                break
+            chunk_units = next_units
+            end += 1
+        ranges.append((start + 1, end, chunk_units))
+        start = end
+    return ranges
+
+
 def _partition_ranges(
     page_units: list[float],
     *,
@@ -356,43 +402,30 @@ def _partition_ranges(
     max_units: float,
 ) -> list[tuple[int, int, float]]:
     """Partition page_units into minimum balanced contiguous slices within page and unit caps."""
-    n = len(page_units)
+    total_pages = len(page_units)
     total_units = sum(page_units)
-    min_k = max(2, math.ceil(n / max_pages), math.ceil(total_units / max_units))
+    min_slices = max(2, math.ceil(total_pages / max_pages), math.ceil(total_units / max_units))
+    greedy_ranges = _greedy_partition(page_units, max_pages=max_pages, max_units=max_units)
 
-    for k in range(min_k, n + 1):
-        base, rem = divmod(n, k)
-        sizes = [base + (1 if i < rem else 0) for i in range(k)]
-        slices: list[tuple[int, int, float]] = []
-        pos = 0
-        ok = True
-        for sz in sizes:
-            chunk_u = round(sum(page_units[pos : pos + sz]), 6)
-            if sz > max_pages or (sz > 1 and chunk_u > max_units):
-                ok = False
+    for slice_count in range(min_slices, total_pages + 1):
+        base_size, remainder = divmod(total_pages, slice_count)
+        sizes = [base_size + (1 if idx < remainder else 0) for idx in range(slice_count)]
+        balanced: list[tuple[int, int, float]] = []
+        offset = 0
+        fits = True
+        for size in sizes:
+            chunk_units = round(sum(page_units[offset : offset + size]), 6)
+            if size > max_pages or (size > 1 and chunk_units > max_units):
+                fits = False
                 break
-            slices.append((pos + 1, pos + sz, chunk_u))
-            pos += sz
-        if ok:
-            return slices
+            balanced.append((offset + 1, offset + size, chunk_units))
+            offset += size
+        if fits:
+            return balanced
+        if len(greedy_ranges) == slice_count:
+            return greedy_ranges
 
-        greedy: list[tuple[int, int, float]] = []
-        start = 0
-        while start < n:
-            end = start
-            acc = 0.0
-            while end < n and (end - start) < max_pages:
-                next_u = round(acc + page_units[end], 6)
-                if end > start and next_u > max_units:
-                    break
-                acc = next_u
-                end += 1
-            greedy.append((start + 1, end, acc))
-            start = end
-        if len(greedy) == k:
-            return greedy
-
-    return [(i + 1, i + 1, round(u, 6)) for i, u in enumerate(page_units)]
+    return [(idx + 1, idx + 1, round(units, 6)) for idx, units in enumerate(page_units)]
 
 
 def plan_page_slices(
@@ -404,20 +437,16 @@ def plan_page_slices(
     max_slice_units: float = DEFAULT_MAX_SLICE_UNITS,
 ) -> dict[str, Any]:
     """Partition PDFs exceeding split_threshold into deterministic, non-overlapping page-range slices."""
-    if isinstance(page_count, bool) or not isinstance(page_count, int) or page_count < 0:
-        raise ValueError(f"page_count must be a non-negative integer (got {page_count!r})")
-    if isinstance(split_threshold, bool) or not isinstance(split_threshold, int) or split_threshold < 1:
-        raise ValueError(f"split_threshold must be an integer >= 1 (got {split_threshold!r})")
-    if max_slice_pages is not None and (
-        isinstance(max_slice_pages, bool) or not isinstance(max_slice_pages, int) or max_slice_pages < 1
-    ):
-        raise ValueError(f"max_slice_pages must be an integer >= 1 (got {max_slice_pages!r})")
-    if isinstance(max_slice_units, bool) or not isinstance(max_slice_units, (int, float)) or float(max_slice_units) <= 0:
-        raise ValueError(f"max_slice_units must be > 0 (got {max_slice_units!r})")
+    _require_int(page_count, "page_count", minimum=0)
+    _require_int(split_threshold, "split_threshold", minimum=1)
+    if max_slice_pages is not None:
+        _require_int(max_slice_pages, "max_slice_pages", minimum=1)
+    eff_max_units = _require_positive_finite_float(max_slice_units, "max_slice_units")
 
     eff_max_pages = max_slice_pages if max_slice_pages is not None else min(DEFAULT_MAX_SLICE_PAGES, split_threshold)
-    eff_max_units = float(max_slice_units)
-    if pages is not None and len(pages) == page_count:
+    if pages is not None:
+        if len(pages) != page_count:
+            raise ValueError(f"len(pages) ({len(pages)}) must equal page_count ({page_count})")
         page_units = [_page_unit_weight(p) for p in pages]
     else:
         page_units = [float(queue_manager.TEXT_UNIT_RATE)] * page_count
@@ -694,12 +723,13 @@ def _status_entry(
     classification: str,
     disclosures: list[str],
     extractor: str | None = None,
+    page_count: int | None = None,
 ) -> dict[str, Any]:
     return {
         "schema_version": DOC_PREP_SCHEMA_VERSION,
         "sha256": sha256,
         "status": status,
-        "page_count": None,
+        "page_count": page_count,
         **_classification_fields(classification, "unavailable"),
         "extractor": extractor,
         "image_detector": None,
@@ -756,6 +786,7 @@ def _extract_and_cache_pdf(
             status="fallback_no_tools",
             classification="unknown",
             disclosures=list(tools["disclosures"]),
+            page_count=pdfinfo["pages"],
         )
 
     expected_pages = pdfinfo["pages"]
@@ -939,25 +970,153 @@ def _render_page_pdftoppm(
         return (None, f"Poppler pdftoppm failed for page {page_num}: {exc}")
 
 
-def _load_active_renders(root: Path) -> dict[str, dict[str, Any]]:
-    """Return currently active disposable render entries keyed by render_id."""
-    if updates._find_symlink_component(root, updates.RENDERS_MANIFEST_REL) is not None:
-        return {}
-    manifest = updates._load_renders_manifest(root)
-    raw = manifest.get("renders")
-    if not isinstance(raw, dict):
-        return {}
-    active: dict[str, dict[str, Any]] = {}
-    for rid, entry in raw.items():
-        if not isinstance(entry, dict) or entry.get("status") != "disposable":
+def _set_render_state(
+    page: dict[str, Any],
+    *,
+    status: str,
+    render_id: str | None = None,
+    locator: str | None = None,
+    retention: str | None = None,
+    disclosure: str | None = None,
+) -> None:
+    page["render_status"] = status
+    page["render_id"] = render_id
+    page["render_locator"] = locator
+    if retention is not None:
+        page["render_retention"] = retention
+    if disclosure is not None:
+        page["render_disclosure"] = disclosure
+
+
+def _attach_page_renders(
+    root: Path,
+    pdf_path: Path,
+    pages: list[dict[str, Any]],
+    *,
+    sha256: str,
+    pdftoppm_bin: str | None,
+    active_renders: dict[str, dict[str, Any]],
+    render_cache: dict[tuple[str, int, int], dict[str, Any]],
+    render_pages: bool,
+    render_dpi: int,
+    render_retention: str,
+    force: bool,
+    write: bool,
+) -> tuple[list[dict[str, Any]], int, int, list[str], list[str]]:
+    """Render scanned/diagram-heavy pages under the disposable-render lifecycle."""
+    rendered_new = 0
+    rendered_reused = 0
+    registered_ids: list[str] = []
+    new_disclosures: list[str] = []
+    missing_no_renderer: list[int] = []
+    updated_pages: list[dict[str, Any]] = []
+
+    for raw_page in pages:
+        page = dict(raw_page)
+        pnum = int(page["page"])
+        cls = str(page.get("classification") or "")
+        if not page.get("needs_vision"):
+            page["visual_reader"] = None
+            _set_render_state(page, status="not_needed")
+            updated_pages.append(page)
             continue
-        loc = entry.get("locator")
-        parts = updates._parse_safe_render_locator(loc)
-        if parts is None or updates._find_symlink_component(root, loc) is not None:
+
+        page["visual_reader"] = "difficult_scan" if cls == "scanned" else None
+        if not render_pages:
+            _set_render_state(page, status="skipped")
+            updated_pages.append(page)
             continue
-        if root.joinpath(*parts).is_file():
-            active[rid] = entry
-    return active
+        if not write:
+            _set_render_state(page, status="skipped_no_write")
+            updated_pages.append(page)
+            continue
+        if not pdftoppm_bin:
+            _set_render_state(
+                page,
+                status="unavailable_no_renderer",
+                disclosure=(
+                    f"Poppler pdftoppm is not installed; page {pnum} requires visual reading "
+                    "but PNG rendering is unavailable."
+                ),
+            )
+            missing_no_renderer.append(pnum)
+            updated_pages.append(page)
+            continue
+
+        cache_key = (sha256, pnum, render_dpi)
+        if cache_key in render_cache:
+            cached = render_cache[cache_key]
+            _set_render_state(
+                page,
+                status="rendered",
+                render_id=cached["render_id"],
+                locator=cached["locator"],
+                retention=render_retention,
+            )
+            rendered_reused += 1
+            registered_ids.append(cached["render_id"])
+            updated_pages.append(page)
+            continue
+
+        render_id = _render_id_for(sha256, pnum)
+        filename = _render_filename_for(pnum, render_dpi)
+        expected_locator = updates.render_locator_for(render_id, filename)
+        existing = active_renders.get(render_id)
+        if not force and existing is not None and existing.get("locator") == expected_locator:
+            render_cache[cache_key] = {"render_id": render_id, "locator": expected_locator}
+            _set_render_state(
+                page,
+                status="rendered",
+                render_id=render_id,
+                locator=expected_locator,
+                retention=render_retention,
+            )
+            rendered_reused += 1
+            registered_ids.append(render_id)
+            updated_pages.append(page)
+            continue
+
+        png_bytes, render_err = _render_page_pdftoppm(pdf_path, pdftoppm_bin, pnum, dpi=render_dpi)
+        if png_bytes is None:
+            detail = render_err or f"Failed to render page {pnum}."
+            _set_render_state(page, status="render_failed", disclosure=detail)
+            new_disclosures.append(detail)
+            updated_pages.append(page)
+            continue
+
+        reg = updates.register_disposable_render(
+            root,
+            render_id=render_id,
+            filename=filename,
+            content=png_bytes,
+        )
+        if not reg.get("ok"):
+            detail = str(reg.get("failure") or f"Could not register disposable render for page {pnum}.")
+            _set_render_state(page, status="render_failed", disclosure=detail)
+            new_disclosures.append(detail)
+            updated_pages.append(page)
+            continue
+
+        locator = str(reg["locator"])
+        active_renders[render_id] = {"locator": locator, "sha256": reg["sha256"], "status": "disposable"}
+        render_cache[cache_key] = {"render_id": render_id, "locator": locator}
+        _set_render_state(
+            page,
+            status="rendered",
+            render_id=render_id,
+            locator=locator,
+            retention=render_retention,
+        )
+        rendered_new += 1
+        registered_ids.append(render_id)
+        updated_pages.append(page)
+
+    if missing_no_renderer:
+        new_disclosures.append(
+            f"{len(missing_no_renderer)} page(s) require visual reading but could not be rendered "
+            f"because Poppler pdftoppm is absent (pages: {', '.join(str(n) for n in missing_no_renderer)})."
+        )
+    return (updated_pages, rendered_new, rendered_reused, registered_ids, new_disclosures)
 
 
 def _enrich_slices(
@@ -999,156 +1158,42 @@ def _enrich_slices(
     return enriched
 
 
-def _attach_renders_and_slices(
-    root: Path,
-    pdf_path: Path,
+def _attach_page_slices(
     meta: dict[str, Any],
+    pages: list[dict[str, Any]],
     *,
-    sha256: str,
-    tools: dict[str, Any],
-    active_renders: dict[str, dict[str, Any]],
-    render_cache: dict[tuple[str, int, int], dict[str, Any]],
     split_threshold: int,
     max_slice_pages: int | None,
     max_slice_units: float,
-    render_pages: bool,
-    render_dpi: int,
-    render_retention: str,
-    force: bool,
-    write: bool,
-) -> tuple[dict[str, Any], int, int, list[str]]:
-    """Render scanned/diagram-heavy pages under disposable cleanup and attach page-range slices."""
+) -> dict[str, Any]:
+    """Attach deterministic page-range slices using extracted pages or pdfinfo page_count."""
     updated = dict(meta)
-    disclosures = list(meta.get("disclosures") or [])
-    raw_pages = list(meta.get("pages") or [])
-    pdftoppm_bin = tools["cli"].get("pdftoppm")
-    rendered_new = 0
-    rendered_reused = 0
-    registered_ids: list[str] = []
-    missing_no_renderer: list[int] = []
-    new_pages: list[dict[str, Any]] = []
-
-    for raw_page in raw_pages:
-        page = dict(raw_page)
-        pnum = int(page["page"])
-        needs_vision = bool(page.get("needs_vision"))
-        cls = str(page.get("classification") or "")
-        visual_reader = "difficult_scan" if cls == "scanned" else None
-
-        if not needs_vision:
-            page["render_status"] = "not_needed"
-            page["render_id"] = None
-            page["render_locator"] = None
-            page["visual_reader"] = None
-            new_pages.append(page)
-            continue
-
-        page["visual_reader"] = visual_reader
-        page["render_retention"] = render_retention
-        if not render_pages:
-            page["render_status"] = "skipped"
-            page["render_id"] = None
-            page["render_locator"] = None
-            new_pages.append(page)
-            continue
-        if not write:
-            page["render_status"] = "skipped_no_write"
-            page["render_id"] = None
-            page["render_locator"] = None
-            new_pages.append(page)
-            continue
-        if not pdftoppm_bin:
-            page["render_status"] = "unavailable_no_renderer"
-            page["render_id"] = None
-            page["render_locator"] = None
-            page["render_disclosure"] = (
-                f"Poppler pdftoppm is not installed; page {pnum} requires visual reading "
-                "but PNG rendering is unavailable."
-            )
-            missing_no_renderer.append(pnum)
-            new_pages.append(page)
-            continue
-
-        cache_key = (sha256, pnum, render_dpi)
-        if cache_key in render_cache:
-            cached_render = render_cache[cache_key]
-            page["render_status"] = "rendered"
-            page["render_id"] = cached_render["render_id"]
-            page["render_locator"] = cached_render["locator"]
-            rendered_reused += 1
-            registered_ids.append(cached_render["render_id"])
-            new_pages.append(page)
-            continue
-
-        render_id = _render_id_for(sha256, pnum)
-        filename = _render_filename_for(pnum, render_dpi)
-        existing = active_renders.get(render_id)
-        expected_locator = f"{updates.RENDERS_DIR_REL}/{render_id}/{filename}"
-        if not force and existing is not None and existing.get("locator") == expected_locator:
-            page["render_status"] = "rendered"
-            page["render_id"] = render_id
-            page["render_locator"] = expected_locator
-            render_cache[cache_key] = {"render_id": render_id, "locator": expected_locator}
-            rendered_reused += 1
-            registered_ids.append(render_id)
-            new_pages.append(page)
-            continue
-
-        png_bytes, render_err = _render_page_pdftoppm(pdf_path, pdftoppm_bin, pnum, dpi=render_dpi)
-        if png_bytes is None:
-            page["render_status"] = "render_failed"
-            page["render_id"] = None
-            page["render_locator"] = None
-            page["render_disclosure"] = render_err or f"Failed to render page {pnum}."
-            disclosures.append(page["render_disclosure"])
-            new_pages.append(page)
-            continue
-
-        reg = updates.register_disposable_render(
-            root,
-            render_id=render_id,
-            filename=filename,
-            content=png_bytes,
+    if pages:
+        slice_plan = plan_page_slices(
+            len(pages),
+            pages=pages,
+            split_threshold=split_threshold,
+            max_slice_pages=max_slice_pages,
+            max_slice_units=max_slice_units,
         )
-        if not reg.get("ok"):
-            detail = str(reg.get("failure") or f"Could not register disposable render for page {pnum}.")
-            page["render_status"] = "render_failed"
-            page["render_id"] = None
-            page["render_locator"] = None
-            page["render_disclosure"] = detail
-            disclosures.append(detail)
-            new_pages.append(page)
-            continue
-
-        locator = str(reg["locator"])
-        active_renders[render_id] = {"locator": locator, "sha256": reg["sha256"], "status": "disposable"}
-        render_cache[cache_key] = {"render_id": render_id, "locator": locator}
-        page["render_status"] = "rendered"
-        page["render_id"] = render_id
-        page["render_locator"] = locator
-        rendered_new += 1
-        registered_ids.append(render_id)
-        new_pages.append(page)
-
-    if missing_no_renderer:
-        disclosures.append(
-            f"{len(missing_no_renderer)} page(s) require visual reading but could not be rendered "
-            f"because Poppler pdftoppm is absent (pages: {', '.join(str(n) for n in missing_no_renderer)})."
+    else:
+        raw_count = meta.get("page_count")
+        known_count = raw_count if isinstance(raw_count, int) and not isinstance(raw_count, bool) and raw_count > 0 else 0
+        slice_plan = plan_page_slices(
+            known_count,
+            split_threshold=split_threshold,
+            max_slice_pages=max_slice_pages,
+            max_slice_units=max_slice_units,
         )
-
-    slice_plan = plan_page_slices(
-        len(new_pages),
-        pages=new_pages,
-        split_threshold=split_threshold,
-        max_slice_pages=max_slice_pages,
-        max_slice_units=max_slice_units,
-    )
-    updated["pages"] = new_pages
-    updated["disclosures"] = disclosures
+    updated["pages"] = pages
     updated["is_split"] = slice_plan["is_split"]
     updated["split_threshold"] = slice_plan["split_threshold"]
-    updated["slices"] = _enrich_slices(slice_plan, new_pages)
-    return (updated, rendered_new, rendered_reused, registered_ids)
+    updated["slices"] = _enrich_slices(slice_plan, pages)
+    return updated
+
+
+def _empty_slice_fields(split_threshold: int) -> dict[str, Any]:
+    return {"is_split": False, "split_threshold": split_threshold, "slices": []}
 
 
 def prepare_documents(
@@ -1174,8 +1219,7 @@ def prepare_documents(
         raise subject_state.WriterOwnershipError(
             f"Only owner_role='parent' may mutate document preparation state (got {owner_role!r})"
         )
-    if isinstance(render_dpi, bool) or not isinstance(render_dpi, int) or render_dpi < 1:
-        raise ValueError(f"render_dpi must be an integer >= 1 (got {render_dpi!r})")
+    _require_int(render_dpi, "render_dpi", minimum=1)
     norm_retention = _normalize_render_retention(render_retention)
     # Validate split arguments upfront even when no PDFs are present.
     plan_page_slices(
@@ -1190,7 +1234,7 @@ def prepare_documents(
     raw_overrides = load_overrides(canonical, overrides_path) if overrides is None else overrides
     overrides_map = _normalize_overrides_map(raw_overrides)
     tools = detect_pdf_tools()
-    active_renders = _load_active_renders(canonical) if (write and render_pages) else {}
+    active_renders = updates.list_active_disposable_renders(canonical) if (write and render_pages) else {}
     render_cache: dict[tuple[str, int, int], dict[str, Any]] = {}
 
     files_out: dict[str, dict[str, Any]] = {}
@@ -1215,44 +1259,38 @@ def prepare_documents(
         try:
             norm_rel = subject_state.normalize_rel_posix(rel)
         except ValueError as exc:
-            files_out[rel] = _file_entry(
-                rel,
-                inv_entry,
-                _status_entry(
-                    sha256=None,
-                    status="skipped_unsafe_path",
-                    classification="unknown",
-                    disclosures=[f"Skipped unsafe PDF locator: {exc}"],
-                ),
+            unsafe_meta = _status_entry(
+                sha256=None,
+                status="skipped_unsafe_path",
+                classification="unknown",
+                disclosures=[f"Skipped unsafe PDF locator: {exc}"],
             )
+            unsafe_meta.update(_empty_slice_fields(split_threshold))
+            files_out[rel] = _file_entry(rel, inv_entry, unsafe_meta)
             continue
 
         symlink_part = _find_symlink_component(canonical, norm_rel)
         if symlink_part is not None:
-            files_out[norm_rel] = _file_entry(
-                norm_rel,
-                inv_entry,
-                _status_entry(
-                    sha256=None,
-                    status="skipped_unsafe_path",
-                    classification="unknown",
-                    disclosures=[f"Skipped symlinked PDF path component {symlink_part!r}; original left untouched."],
-                ),
+            sym_meta = _status_entry(
+                sha256=None,
+                status="skipped_unsafe_path",
+                classification="unknown",
+                disclosures=[f"Skipped symlinked PDF path component {symlink_part!r}; original left untouched."],
             )
+            sym_meta.update(_empty_slice_fields(split_threshold))
+            files_out[norm_rel] = _file_entry(norm_rel, inv_entry, sym_meta)
             continue
 
         pdf_path = canonical / norm_rel
         if not pdf_path.is_file():
-            files_out[norm_rel] = _file_entry(
-                norm_rel,
-                inv_entry,
-                _status_entry(
-                    sha256=None,
-                    status="unreadable",
-                    classification="unknown",
-                    disclosures=[f"PDF file is missing or not a regular file: {norm_rel}"],
-                ),
+            missing_meta = _status_entry(
+                sha256=None,
+                status="unreadable",
+                classification="unknown",
+                disclosures=[f"PDF file is missing or not a regular file: {norm_rel}"],
             )
+            missing_meta.update(_empty_slice_fields(split_threshold))
+            files_out[norm_rel] = _file_entry(norm_rel, inv_entry, missing_meta)
             continue
 
         digest = inv_entry.get("sha256")
@@ -1260,16 +1298,14 @@ def prepare_documents(
             try:
                 digest = subject_state.sha256_file(pdf_path)
             except OSError as exc:
-                files_out[norm_rel] = _file_entry(
-                    norm_rel,
-                    inv_entry,
-                    _status_entry(
-                        sha256=None,
-                        status="unreadable",
-                        classification="unknown",
-                        disclosures=[f"Could not read PDF file {norm_rel}: {exc}"],
-                    ),
+                unreadable_meta = _status_entry(
+                    sha256=None,
+                    status="unreadable",
+                    classification="unknown",
+                    disclosures=[f"Could not read PDF file {norm_rel}: {exc}"],
                 )
+                unreadable_meta.update(_empty_slice_fields(split_threshold))
+                files_out[norm_rel] = _file_entry(norm_rel, inv_entry, unreadable_meta)
                 continue
 
         duplicate_of: str | None = None
@@ -1319,26 +1355,32 @@ def prepare_documents(
             manifest_override=inv_entry.get("classification_override"),
             overrides_map=overrides_map,
         )
-        effective_meta, r_new, r_reused, r_ids = _attach_renders_and_slices(
+        rendered_pages, new_renders, reused_renders, render_ids, render_disclosures = _attach_page_renders(
             canonical,
             pdf_path,
-            effective_meta,
+            list(effective_meta.get("pages") or []),
             sha256=digest,
-            tools=tools,
+            pdftoppm_bin=tools["cli"].get("pdftoppm"),
             active_renders=active_renders,
             render_cache=render_cache,
-            split_threshold=split_threshold,
-            max_slice_pages=max_slice_pages,
-            max_slice_units=max_slice_units,
             render_pages=render_pages,
             render_dpi=render_dpi,
             render_retention=norm_retention,
             force=force,
             write=write,
         )
-        rendered_pages_count += r_new
-        reused_renders_count += r_reused
-        registered_render_ids.update(r_ids)
+        effective_meta = _attach_page_slices(
+            effective_meta,
+            rendered_pages,
+            split_threshold=split_threshold,
+            max_slice_pages=max_slice_pages,
+            max_slice_units=max_slice_units,
+        )
+        if render_disclosures:
+            effective_meta["disclosures"] = [*list(effective_meta.get("disclosures") or []), *render_disclosures]
+        rendered_pages_count += new_renders
+        reused_renders_count += reused_renders
+        registered_render_ids.update(render_ids)
         if effective_meta.get("is_split"):
             split_pdfs += 1
         total_slices += len(effective_meta.get("slices") or [])
@@ -1459,7 +1501,7 @@ def main(argv: list[str] | None = None) -> int:
     p_prep.add_argument("--split-threshold", type=int, default=DEFAULT_SPLIT_THRESHOLD, help="Split PDFs exceeding this page count into bounded page-range slices.")
     p_prep.add_argument("--max-slice-pages", type=int, default=None, help="Optional maximum pages per slice when splitting large PDFs.")
     p_prep.add_argument("--render-dpi", type=int, default=DEFAULT_RENDER_DPI, help="DPI for rendering scanned/diagram-heavy pages to PNG.")
-    p_prep.add_argument("--render-retention", choices=list(RENDER_RETENTIONS), default="remove", help="Disposable render retention policy after validation.")
+    p_prep.add_argument("--render-retention", choices=list(RENDER_RETENTIONS), default="remove", help="Disposable render retention policy recorded in prep manifest (forward to updates.py cleanup-renders --retention).")
     p_prep.add_argument("--no-render", action="store_true", help="Skip rendering scanned or diagram-heavy pages to PNG.")
     p_prep.add_argument("--force", action="store_true", help="Re-extract even when a valid sha256 cache exists.")
     p_prep.add_argument("--no-write", action="store_true", help="Do not persist .exam-prep/prep/ cache or manifest.")

@@ -891,6 +891,12 @@ class TestDocPrepSplittingAndRendering(unittest.TestCase):
             doc_prep.plan_page_slices(5, split_threshold=0)
         with self.assertRaises(ValueError):
             doc_prep.plan_page_slices(5, max_slice_pages=0)
+        with self.assertRaises(ValueError):
+            doc_prep.plan_page_slices(5, max_slice_units=float("nan"))
+        with self.assertRaises(ValueError):
+            doc_prep.plan_page_slices(5, max_slice_units=float("inf"))
+        with self.assertRaises(ValueError):
+            doc_prep.plan_page_slices(5, pages=[{"classification": "searchable"}])
 
     @unittest.skipUnless(_HAS_POPPLER_RENDER, "Requires Poppler pdfinfo, pdftotext, pdfimages, and pdftoppm")
     def test_prepare_splits_large_pdf_and_renders_scan_and_diagram_pages_only(self) -> None:
@@ -1130,6 +1136,7 @@ class TestDocPrepSplittingAndRendering(unittest.TestCase):
             self.assertEqual(res["rendered_pages_count"], 0)
             self.assertEqual(entry["pages"][0]["render_status"], "unavailable_no_renderer")
             self.assertIsNone(entry["pages"][0]["render_locator"])
+            self.assertNotIn("render_retention", entry["pages"][0])
             self.assertIn("pdftoppm", entry["pages"][0]["render_disclosure"].lower())
             self.assertEqual(entry["pages"][1]["render_status"], "unavailable_no_renderer")
             self.assertIn("pdftoppm", entry["pages"][1]["render_disclosure"].lower())
@@ -1190,13 +1197,15 @@ class TestDocPrepSplittingAndRendering(unittest.TestCase):
             )
             inventory.scan_inventory(root, write=True)
 
-            # Custom split threshold + keep retention + custom dpi
+            # Custom split threshold + max-slice-pages + keep retention + custom dpi
             res = run_doc_prep(
                 "prepare",
                 "--root",
                 str(root),
                 "--split-threshold",
                 "4",
+                "--max-slice-pages",
+                "3",
                 "--render-dpi",
                 "72",
                 "--render-retention",
@@ -1214,8 +1223,10 @@ class TestDocPrepSplittingAndRendering(unittest.TestCase):
             entry = out["files"]["cours/notes.pdf"]
             self.assertTrue(entry["is_split"])
             self._assert_slices_cover_all_pages(entry["slices"], 7)
+            for sl in entry["slices"]:
+                self.assertLessEqual(sl["page_count"], 3)
 
-            # --no-render skips rendering
+            # --no-render skips rendering and omits render_retention on skipped page
             nr = run_doc_prep(
                 "prepare",
                 "--root",
@@ -1230,6 +1241,47 @@ class TestDocPrepSplittingAndRendering(unittest.TestCase):
             nr_out = json.loads(nr.stdout)
             self.assertEqual(nr_out["rendered_pages_count"], 0)
             self.assertEqual(nr_out["files"]["cours/notes.pdf"]["pages"][6]["render_status"], "skipped")
+            self.assertNotIn("render_retention", nr_out["files"]["cours/notes.pdf"]["pages"][6])
+
+    def test_pdfinfo_only_fallback_still_splits_large_pdf_and_unsafe_entries_have_slice_fields(self) -> None:
+        from scripts import doc_prep, inventory
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve() / "pdfinfo_only"
+            (root / "cours").mkdir(parents=True)
+            pdf_path = root / "cours" / "huge.pdf"
+            pdf_path.write_bytes(build_synthetic_pdf([{"content": ""}]))
+            inv = inventory.scan_inventory(root, write=True)
+            inv["files"]["../escape.pdf"] = {
+                "locator": "../escape.pdf",
+                "file_type": "pdf",
+                "role": "course",
+                "source_id": "S999",
+            }
+
+            def only_pdfinfo(name: str) -> str | None:
+                return "/usr/bin/pdfinfo" if name == "pdfinfo" else None
+
+            def fake_pdfinfo_run(cmd, *args, **kwargs):
+                return subprocess.CompletedProcess(cmd, 0, b"Pages: 25\nEncrypted: no\n", b"")
+
+            with mock.patch("shutil.which", side_effect=only_pdfinfo), \
+                 mock.patch("importlib.util.find_spec", return_value=None), \
+                 mock.patch("subprocess.run", side_effect=fake_pdfinfo_run):
+                res = doc_prep.prepare_documents(root, inventory_doc=inv)
+
+            huge = res["files"]["cours/huge.pdf"]
+            self.assertEqual(huge["status"], "fallback_no_tools")
+            self.assertEqual(huge["page_count"], 25)
+            self.assertTrue(huge["is_split"])
+            self._assert_slices_cover_all_pages(huge["slices"], 25)
+            self.assertTrue(huge["disclosures"])
+
+            escaped = res["files"]["../escape.pdf"]
+            self.assertEqual(escaped["status"], "skipped_unsafe_path")
+            self.assertFalse(escaped["is_split"])
+            self.assertEqual(escaped["split_threshold"], 20)
+            self.assertEqual(escaped["slices"], [])
 
 
 if __name__ == "__main__":
