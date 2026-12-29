@@ -17,10 +17,11 @@ from pathlib import Path
 from typing import Any
 
 try:
-    from scripts import curriculum, evidence, review_flow, subject_state
+    from scripts import curriculum, evidence, queue_manager, review_flow, subject_state
 except ImportError:
     import curriculum
     import evidence
+    import queue_manager
     import review_flow
     import subject_state
 
@@ -1504,42 +1505,11 @@ def _attempt_duration(attempt: Any) -> float | None:
     return None
 
 
-_NON_REPORTED_USAGE_SOURCES: frozenset[str] = frozenset({
-    "estimated",
-    "inferred",
-    "synthetic",
-    "mock",
-    "approx",
-    "approximate",
-})
-
-
-def _sanitize_usage_entry(raw: Any) -> dict[str, Any] | None:
-    if not isinstance(raw, dict):
-        return None
-    if raw.get("estimated") is True or raw.get("inferred") is True:
-        return None
-    source = str(raw.get("source") or "").strip().casefold()
-    if source in _NON_REPORTED_USAGE_SOURCES:
-        return None
-    # Subscription percentages, quota resets, and estimated/approx values are never usage evidence (D16).
-    cleaned = {
-        k: v
-        for k, v in raw.items()
-        if not str(k).casefold().startswith(("subscription", "quota", "estimated", "inferred", "approx"))
-    }
-    return cleaned if cleaned else None
-
-
-def _is_valid_usage_number(value: Any) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and value >= 0
-
-
 def _usage_field(entries: list[dict[str, Any]], key: str, unit: str, *, total_attempts: int = 0) -> dict[str, Any]:
     values = [
         e[key]
         for e in entries
-        if _is_valid_usage_number(e.get(key))
+        if key in e
     ]
     reported_count = len(values)
     denom = max(total_attempts, len(entries), reported_count)
@@ -1589,7 +1559,7 @@ def build_run_report(
     user_wait_seconds: float | None = None,
     queue_delay_seconds: float | None = None,
     peak_concurrency: int | None = None,
-    retries: int = 0,
+    retries: int | None = None,
     slice_retries: int | None = None,
     skipped_duplicates: int | None = None,
     cache_hits: int | None = None,
@@ -1615,6 +1585,8 @@ def build_run_report(
         if attempts is not None
         else [a for a in (qr.get("attempts") or []) if isinstance(a, dict)]
     )
+    if retries is None:
+        retries = qr.get("retries", 0)
     eff_peak = peak_concurrency if peak_concurrency is not None else qr.get("peak_concurrency")
     if skipped_duplicates is not None:
         eff_skipped_duplicates = int(skipped_duplicates)
@@ -1632,6 +1604,8 @@ def build_run_report(
     else:
         eff_slice_retries = 0
 
+    retried_slices = qr.get("retried_slices")
+
     if cache_hits is not None:
         eff_cache_hits: int | None = int(cache_hits)
     elif isinstance(qr.get("cache_hits"), int) and not isinstance(qr.get("cache_hits"), bool):
@@ -1641,40 +1615,20 @@ def build_run_report(
     else:
         eff_cache_hits = None
 
-    if isinstance(escalations, list):
-        eff_escalations = _scrub_value(list(escalations))
-        eff_escalation_count = len(eff_escalations)
-    elif isinstance(escalations, int) and not isinstance(escalations, bool):
-        eff_escalations = []
-        eff_escalation_count = max(0, int(escalations))
-    elif isinstance(qr.get("escalations"), list):
-        eff_escalations = _scrub_value(list(qr["escalations"]))
-        raw_ec = qr.get("escalation_count")
-        eff_escalation_count = (
-            int(raw_ec) if isinstance(raw_ec, int) and not isinstance(raw_ec, bool) else len(eff_escalations)
-        )
-    elif isinstance(qr.get("escalation_count"), int) and not isinstance(qr.get("escalation_count"), bool):
-        eff_escalations = []
-        eff_escalation_count = max(0, int(qr["escalation_count"]))
-    else:
-        eff_escalations = []
-        eff_escalation_count = 0
+    def escalation_records(override: Any, key: str) -> tuple[list[dict[str, Any]], int]:
+        records = override if override is not None else qr.get(key + "s")
+        if isinstance(records, int) and not isinstance(records, bool):
+            return [], max(0, records)
+        details = _scrub_value(records) if isinstance(records, list) else []
+        count = qr.get(key + "_count") if override is None else None
+        if not isinstance(count, int) or isinstance(count, bool):
+            count = len(details)
+        return details, max(0, count)
 
-    if isinstance(rejected_escalations, list):
-        eff_rejected_escalations = _scrub_value(list(rejected_escalations))
-        eff_rejected_escalation_count = len(eff_rejected_escalations)
-    elif isinstance(qr.get("rejected_escalations"), list):
-        eff_rejected_escalations = _scrub_value(list(qr["rejected_escalations"]))
-        raw_rc = qr.get("rejected_escalation_count")
-        eff_rejected_escalation_count = (
-            int(raw_rc) if isinstance(raw_rc, int) and not isinstance(raw_rc, bool) else len(eff_rejected_escalations)
-        )
-    elif isinstance(qr.get("rejected_escalation_count"), int) and not isinstance(qr.get("rejected_escalation_count"), bool):
-        eff_rejected_escalations = []
-        eff_rejected_escalation_count = max(0, int(qr["rejected_escalation_count"]))
-    else:
-        eff_rejected_escalations = []
-        eff_rejected_escalation_count = 0
+    eff_escalations, eff_escalation_count = escalation_records(escalations, "escalation")
+    eff_rejected_escalations, eff_rejected_escalation_count = escalation_records(
+        rejected_escalations, "rejected_escalation",
+    )
 
     merged_gaps = _handoff_list(gaps)
     for msg in _extract_gap_messages(qr.get("evidence_gaps")):
@@ -1703,12 +1657,12 @@ def build_run_report(
             cand = att.get("usage") if isinstance(att.get("usage"), dict) else att.get("provider_usage")
             if isinstance(cand, dict):
                 raw_entries.append(cand)
-    entries = [cleaned for raw in raw_entries if (cleaned := _sanitize_usage_entry(raw)) is not None]
-    total_attempts = len(eff_attempts)
+    entries = [cleaned for raw in raw_entries if (cleaned := queue_manager.sanitize_provider_usage(raw)) is not None]
+    total_attempts = max(len(eff_attempts), len(raw_entries))
     cost_units = {
         str(e.get("cost_unit"))
         for e in entries
-        if _is_valid_usage_number(e.get("cost")) and e.get("cost_unit")
+        if "cost" in e
     }
     cost_field = _usage_field(
         entries,
@@ -1798,6 +1752,17 @@ def build_run_report(
     def _fmt(value: Any, suffix: str = "s") -> str:
         return f"{value}{suffix}" if isinstance(value, (int, float)) else "unavailable"
 
+    def format_usage(name: str) -> str:
+        field = usage[name]
+        if field["value"] is None:
+            return "unavailable"
+        unit = field["unit"]
+        if field["missing_count"]:
+            reported = field["reported_count"]
+            total = reported + field["missing_count"]
+            unit += f", {reported} of {total} attempts reported"
+        return f"{field['value']} ({unit})"
+
     summary_lines = [
         "# Run summary",
         "",
@@ -1809,16 +1774,17 @@ def build_run_report(
         f"- Peak concurrency: {eff_peak if eff_peak is not None else 'unavailable'}",
         f"- Cache hits: {eff_cache_hits if eff_cache_hits is not None else 'unavailable'}",
         f"- Retries: {retries}",
-        f"- Slice retries: {eff_slice_retries}",
+        f"- Slice retries: {eff_slice_retries} partial retry batches",
+        f"- Slices retried across attempts: {retried_slices if retried_slices is not None else 'unavailable'}",
         f"- Escalations: {eff_escalation_count}",
         f"- Rejected escalations: {eff_rejected_escalation_count}",
         f"- Skipped duplicates: {eff_skipped_duplicates}",
         f"- Validation status: {validation_label}",
         f"- Execution constraints: {constraints_label}",
-        f"- Input tokens: {usage['input_tokens']['value'] if usage['input_tokens']['value'] is not None else 'unavailable'} ({usage['input_tokens']['unit']})",
-        f"- Output tokens: {usage['output_tokens']['value'] if usage['output_tokens']['value'] is not None else 'unavailable'} ({usage['output_tokens']['unit']})",
-        f"- Cached tokens: {usage['cached_tokens']['value'] if usage['cached_tokens']['value'] is not None else 'unavailable'} ({usage['cached_tokens']['unit']})",
-        f"- Cost: {usage['cost']['value'] if usage['cost']['value'] is not None else 'unavailable'} ({usage['cost']['unit']})",
+        f"- Input tokens: {format_usage('input_tokens')}",
+        f"- Output tokens: {format_usage('output_tokens')}",
+        f"- Cached tokens: {format_usage('cached_tokens')}",
+        f"- Cost: {format_usage('cost')}",
         "",
         usage["note"],
         "",
@@ -1836,6 +1802,7 @@ def build_run_report(
         "cache_hits": eff_cache_hits,
         "retries": retries,
         "slice_retries": eff_slice_retries,
+        "retried_slices": retried_slices,
         "escalation_count": eff_escalation_count,
         "escalations": eff_escalations,
         "rejected_escalation_count": eff_rejected_escalation_count,

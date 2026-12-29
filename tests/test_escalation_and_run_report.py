@@ -5,6 +5,7 @@ import json
 import sys
 import tempfile
 import unittest
+from functools import partial
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -64,7 +65,40 @@ def _make_host_caps() -> dict[str, object]:
     }
 
 
+def _spawn_claim(host: SimulatedHost, claim: dict) -> None:
+    assignment = claim["assignment"]
+    host.spawn(
+        claim["attempt_id"], role=claim["role"], provider=assignment["provider"],
+        model_id=assignment["model_id"], effort=assignment["effort"],
+        batch_id=claim["batch_id"], idempotency_key=claim["idempotency_key"],
+    )
+
+
 class TestApprovedAdaptiveEscalation(unittest.TestCase):
+    def test_queue_rejects_an_override_supplied_outside_escalation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            batches = qm.plan_batches([{"id": "S1", "locator": "notes.pdf", "role": "course", "pages": 1}])
+            batches[0]["assignment_override"] = {"provider": "outside", "model_id": "paid"}
+            queue = qm.DispatchQueue(Path(tmp), batches=batches, role_assignments=_make_role_assignments())
+            with self.assertRaisesRegex(qm.QueueStateError, "unapproved"):
+                queue.claim_next_eligible(now=0)
+            self.assertEqual(queue.report()["attempts"], [])
+
+    def test_only_approved_capabilities_can_justify_a_promotion(self) -> None:
+        roles = _make_role_assignments()
+        roles["difficult_scan"]["approved"] = False
+        roles["exam_reader"] = dict(roles["course_reader"])
+        with tempfile.TemporaryDirectory() as tmp:
+            queue = qm.DispatchQueue(Path(tmp), role_assignments=roles, batches=qm.plan_batches([
+                {"id": "S1", "locator": "notes.pdf", "role": "course", "pages": 1},
+            ]))
+            for target in ({"target_role": "difficult_scan"}, {"target_role": "exam_reader"},
+                           {"target_assignment": dict(roles["course_reader"], effort="max")}, {}):
+                with self.subTest(target=target):
+                    result = queue.escalate_slice("B001", reason="repeated_failure", **target)
+                    self.assertFalse(result["escalated"])
+                    self.assertTrue(result["disclosure"])
+
     def test_escalates_failing_course_slice_to_approved_difficult_scan_and_persists(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -82,20 +116,7 @@ class TestApprovedAdaptiveEscalation(unittest.TestCase):
                 host_capacity=2,
             )
 
-            spawned: list[dict[str, object]] = []
-
-            def spawn_fn(claim: dict[str, object]) -> None:
-                spawned.append(claim)
-                asgn = claim["assignment"]
-                host.spawn(
-                    claim["attempt_id"],
-                    role=claim["role"],
-                    provider=asgn["provider"],
-                    model_id=asgn["model_id"],
-                    effort=asgn["effort"],
-                    batch_id=claim["batch_id"],
-                    idempotency_key=claim["idempotency_key"],
-                )
+            spawn_fn = partial(_spawn_claim, host)
 
             c1 = q.dispatch_available(spawn_fn=spawn_fn, now=clock.now)[0]
             self.assertEqual(c1["role"], "course_reader")
@@ -119,6 +140,9 @@ class TestApprovedAdaptiveEscalation(unittest.TestCase):
 
             reloaded = qm.DispatchQueue.load(root)
             self.assertEqual(reloaded.report()["escalation_count"], 1)
+            reloaded.set_blocker("missing_grants", ["alpha"])
+            self.assertEqual(reloaded.dispatch_available(spawn_fn=spawn_fn, now=clock.now), [])
+            reloaded.clear_blocker("missing_grants")
             c2 = reloaded.dispatch_available(spawn_fn=spawn_fn, now=clock.now)[0]
             self.assertEqual(c2["role"], "difficult_scan")
             self.assertEqual(c2["assignment"]["model_id"], "alpha-vision")
@@ -289,6 +313,38 @@ class TestApprovedAdaptiveEscalation(unittest.TestCase):
             self.assertEqual(attempts[1]["usage"], {"input_tokens": 210, "output_tokens": 60})
             self.assertNotIn("usage", attempts[2])
 
+    def test_mixed_failure_promotes_all_and_only_uncertain_slices(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            items = [{"id": f"S{i}", "locator": "notes.pdf", "role": "course",
+                      "pages": 1, "page_range": [i, i], "group_id": "g"} for i in range(1, 4)]
+            queue = qm.DispatchQueue(Path(tmp), batches=qm.plan_batches(items),
+                                     role_assignments=_make_role_assignments(), host_capacity=2)
+            first = queue.claim_next_eligible(now=0)
+            queue.on_terminal_event(first["attempt_id"], outcome="completed", now=1,
+                validate_fn=lambda _: {"uncertain_slices": ["S1", "S2"], "rejected_slices": ["S3"]})
+            claims = queue.dispatch_available(now=2, spawn_fn=lambda _: None)
+            self.assertEqual({claim["role"]: [item["id"] for item in claim["batch"]["items"]]
+                              for claim in claims}, {"difficult_scan": ["S1", "S2"], "course_reader": ["S3"]})
+            self.assertEqual(queue.report()["retried_slices"], 3)
+            for claim in claims:
+                queue.on_terminal_event(claim["attempt_id"], outcome="completed", now=3)
+            self.assertEqual([item["slice_id"] for item in queue.reconcile_lineage_slices("B001")["slices"]],
+                             ["S1", "S2", "S3"])
+
+    def test_a_sibling_failure_does_not_trigger_early_escalation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            items = [{"id": f"S{i}", "locator": "notes.pdf", "role": "course",
+                      "pages": 1, "page_range": [i, i], "group_id": "g"} for i in range(1, 4)]
+            queue = qm.DispatchQueue(Path(tmp), batches=qm.plan_batches(items),
+                                     role_assignments=_make_role_assignments(), host_capacity=2)
+            queue.escalate_slice("B001", slice_id="S2", reason="visual_uncertainty")
+            claims = queue.dispatch_available(now=2, spawn_fn=lambda _: None)
+            self.assertEqual(len(claims), 2)
+            for claim in claims:
+                queue.on_terminal_event(claim["attempt_id"], outcome="failed", now=3)
+            self.assertEqual(queue.report()["escalation_count"], 1)
+            self.assertEqual(queue.report()["rejected_escalation_count"], 0)
+
     def test_partial_validation_escalates_only_uncertain_slice_and_keeps_accepted_slice(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -440,6 +496,13 @@ class TestRunReportHonestMetrics(unittest.TestCase):
         self.assertIn("Escalations: 1", report["summary_text"])
         self.assertIn("Rejected escalations: 1", report["summary_text"])
 
+    def test_unlabelled_cost_is_never_assigned_another_attempts_currency(self) -> None:
+        report = updates.build_run_report(provider_usage=[
+            {"cost": 1, "cost_unit": "USD"}, {"cost": 2},
+        ])
+        self.assertEqual(report["usage"]["cost"]["value"], 1)
+        self.assertEqual(report["usage"]["cost"]["missing_count"], 1)
+
     def test_never_fabricates_estimates_and_rejects_negative_or_estimated_usage(self) -> None:
         report = updates.build_run_report(
             wall_seconds=12,
@@ -495,7 +558,10 @@ class TestRunReportHonestMetrics(unittest.TestCase):
                 needs_visual_escalation=True,
             )
             self.assertTrue(val["ok"], val["blockers"])
+            with self.assertRaisesRegex(ValueError, "blocked"):
+                qm.approved_escalation_config_from_intake(dict(val, ok=False, blockers=[{"code": "missing_grant"}]))
             esc_cfg = qm.approved_escalation_config_from_intake(val)
+            self.assertEqual(esc_cfg["role_assignments"]["difficult_scan"]["reasoning_tier"], "high")
             self.assertEqual(esc_cfg["approved_spending_tier"], "existing_only")
 
             prep_manifest = {
@@ -538,15 +604,7 @@ class TestRunReportHonestMetrics(unittest.TestCase):
             )
             clock = FakeClock()
             host = SimulatedHost(caps, clock=clock)
-            spawn_fn = lambda c: host.spawn(
-                c["attempt_id"],
-                role=c["role"],
-                provider=c["assignment"]["provider"],
-                model_id=c["assignment"]["model_id"],
-                effort=c["assignment"]["effort"],
-                batch_id=c["batch_id"],
-                idempotency_key=c["idempotency_key"],
-            )
+            spawn_fn = partial(_spawn_claim, host)
 
             # Attempt 1: S1 accepted (with reported usage), S2 marked uncertain -> approved escalation to difficult_scan.
             c1 = q.dispatch_available(spawn_fn=spawn_fn, now=clock.now)[0]
@@ -620,6 +678,8 @@ class TestRunReportHonestMetrics(unittest.TestCase):
             self.assertEqual(saved["usage"]["cost"]["value"], 0.1)
             self.assertEqual(saved["usage"]["cost"]["unit"], "USD")
             summary_md = (root / ".exam-prep" / "run-summary.md").read_text(encoding="utf-8")
+            self.assertIn("Input tokens: 800 (tokens, 1 of 2 attempts reported)", summary_md)
+            self.assertIn("Retries: 1", summary_md)
             self.assertIn("Cache hits: 2", summary_md)
             self.assertIn("Escalations: 1", summary_md)
             self.assertIn("Rejected escalations: 1", summary_md)

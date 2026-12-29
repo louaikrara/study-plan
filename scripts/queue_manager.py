@@ -9,6 +9,7 @@ import os
 import re
 import sys
 import uuid
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
@@ -38,7 +39,6 @@ _REASONING_TIER_ORDER: dict[str, int] = {
     "xhigh": 3,
     "max": 3,
 }
-_COST_TIER_ORDER: dict[str, int] = {"low": 0, "medium": 1, "high": 2}
 _EFFORT_RANK: dict[str, int] = {
     "minimal": 0,
     "low": 1,
@@ -46,15 +46,6 @@ _EFFORT_RANK: dict[str, int] = {
     "high": 3,
     "xhigh": 4,
     "max": 4,
-}
-_ROLE_STRENGTH_RANK: dict[str, int] = {
-    "course_reader": 0,
-    "td_tp_reader": 0,
-    "exam_reader": 1,
-    "final_checker": 1,
-    "difficult_scan": 2,
-    "reviewer": 2,
-    "planner": 3,
 }
 _VISUAL_ESCALATION_REASONS: frozenset[str] = frozenset({
     "visual_uncertainty",
@@ -300,17 +291,29 @@ def _normalize_effort_key(raw: Any) -> str:
     return cleaned
 
 
-def _model_strength_key(assignment: dict[str, Any] | None, *, role: str | None = None) -> tuple[int, int, int, int, int]:
-    cfg = assignment if isinstance(assignment, dict) else {}
-    vision_rank = 1 if cfg.get("vision") is True else 0
-    reasoning_rank = _REASONING_TIER_ORDER.get(str(cfg.get("reasoning_tier") or "").strip().casefold(), -1)
-    role_rank = _ROLE_STRENGTH_RANK.get(_normalize_worker_role_name(role), -1) if role else -1
-    cost_rank = _COST_TIER_ORDER.get(str(cfg.get("cost_tier") or "").strip().casefold(), -1)
-    effort_rank = _EFFORT_RANK.get(_normalize_effort_key(cfg.get("effort")), -1)
-    return (vision_rank, reasoning_rank, role_rank, cost_rank, effort_rank)
+@dataclass(frozen=True)
+class _EscalationDecision:
+    role: str | None = None
+    assignment: dict[str, Any] | None = None
+    reason_code: str | None = None
+    disclosure: str | None = None
 
 
-def _sanitize_usage_dict(raw: Any) -> dict[str, Any] | None:
+def _model_strength_key(cfg: dict[str, Any]) -> tuple[int, int, int]:
+    return (
+        int(cfg.get("vision") is True),
+        _REASONING_TIER_ORDER.get(str(cfg.get("reasoning_tier") or "").strip().casefold(), -1),
+        _EFFORT_RANK.get(_normalize_effort_key(cfg.get("effort")), -1),
+    )
+
+
+def _is_stronger(candidate: dict[str, Any], current: dict[str, Any] | None) -> bool:
+    return bool(current and
+                (candidate["provider"], candidate["model_id"]) != (current["provider"], current["model_id"])
+                and _model_strength_key(candidate) > _model_strength_key(current))
+
+
+def sanitize_provider_usage(raw: Any) -> dict[str, Any] | None:
     """Keep only provider-reported numeric usage counters; reject estimates/quotas."""
     if not isinstance(raw, dict):
         return None
@@ -325,10 +328,15 @@ def _sanitize_usage_dict(raw: Any) -> dict[str, Any] | None:
         if lk.startswith(("subscription", "quota", "estimated", "inferred", "approx")):
             continue
         if lk in {"input_tokens", "output_tokens", "cached_tokens", "cost"}:
-            if isinstance(v, (int, float)) and not isinstance(v, bool) and v >= 0:
+            if isinstance(v, (int, float)) and not isinstance(v, bool) and v >= 0 and math.isfinite(v):
                 cleaned[k] = v
         elif lk in {"provider", "model_id", "cost_unit", "source"} and v is not None:
             cleaned[k] = v
+    unit = cleaned.get("cost_unit")
+    if not isinstance(unit, str) or not unit.strip():
+        cleaned.pop("cost", None)
+    else:
+        cleaned["cost_unit"] = unit.strip()
     has_metric = any(k in cleaned for k in ("input_tokens", "output_tokens", "cached_tokens", "cost"))
     return cleaned if has_metric else None
 
@@ -337,6 +345,8 @@ def approved_escalation_config_from_intake(intake_validation: dict[str, Any]) ->
     """Extract queue role assignments, approved models, and spending tier from intake validation."""
     if not isinstance(intake_validation, dict):
         raise ValueError("intake_validation must be a dict")
+    if intake_validation.get("ok") is not True or intake_validation.get("blockers"):
+        raise ValueError("Cannot approve escalation from a blocked or incomplete intake")
     resolved_roles = intake_validation.get("resolved_roles") or {}
     effective_settings = intake_validation.get("effective_settings") or {}
     role_assignments: dict[str, dict[str, Any]] = {}
@@ -1571,7 +1581,7 @@ def _extract_event_usage(
         ev_result.get("usage") if isinstance(ev_result, dict) else None,
         ev_result.get("provider_usage") if isinstance(ev_result, dict) else None,
     ):
-        sanitized = _sanitize_usage_dict(candidate)
+        sanitized = sanitize_provider_usage(candidate)
         if sanitized is not None:
             return sanitized
     return None
@@ -1709,7 +1719,6 @@ class DispatchQueue:
         self.rejected_escalations: list[dict[str, Any]] = []
         self.evidence_gaps: list[dict[str, Any]] = []
         self.slice_escalation_counts: dict[str, int] = {}
-        self.lineage_failure_counts: dict[str, int] = {}
         self.idle_reasons: list[dict[str, Any]] = []
         self.blockers: dict[str, Any] = {
             "pending_approvals": [],
@@ -1799,9 +1808,6 @@ class DispatchQueue:
         self.slice_escalation_counts = {
             str(k): int(v) for k, v in (data.get("slice_escalation_counts") or {}).items()
         }
-        self.lineage_failure_counts = {
-            str(k): int(v) for k, v in (data.get("lineage_failure_counts") or {}).items()
-        }
         self.idle_reasons = list(data.get("idle_reasons") or [])
         loaded_blockers = data.get("blockers")
         if isinstance(loaded_blockers, dict):
@@ -1861,7 +1867,6 @@ class DispatchQueue:
             "rejected_escalations": copy.deepcopy(self.rejected_escalations),
             "evidence_gaps": copy.deepcopy(self.evidence_gaps),
             "slice_escalation_counts": copy.deepcopy(self.slice_escalation_counts),
-            "lineage_failure_counts": copy.deepcopy(self.lineage_failure_counts),
             "idle_reasons": copy.deepcopy(self.idle_reasons),
             "blockers": copy.deepcopy(self.blockers),
             "group_only_disclosed": self.group_only_disclosed,
@@ -1951,6 +1956,8 @@ class DispatchQueue:
         if not missing:
             return []
         needed: set[str] = set()
+        if batch.get("assignment_override"):
+            needed.add(batch["assignment_override"]["provider"])
         if batch.get("required_grant"):
             needed.add(str(batch["required_grant"]))
         for it in batch.get("items") or []:
@@ -2086,6 +2093,14 @@ class DispatchQueue:
         assignment: dict[str, Any] | None = None
         if isinstance(batch.get("assignment_override"), dict):
             assignment = copy.deepcopy(batch["assignment_override"])
+            lineage = batch.get("lineage_id") or chosen_id
+            recorded = any(
+                event["lineage_id"] == lineage and event["to_role"] == role
+                and event["to_assignment"] == assignment for event in self.escalations
+            )
+            _, _, catalog = self._build_approved_catalog()
+            if not recorded or not any(cfg == assignment for _, cfg in catalog) or self._spending_violation(assignment):
+                raise QueueStateError(f"Rejected unapproved assignment override for batch {chosen_id!r}")
         elif self.role_assignments:
             if role not in self.role_assignments:
                 raise QueueStateError(f"Missing configured assignment for worker role {role!r} (batch {chosen_id})")
@@ -2118,6 +2133,8 @@ class DispatchQueue:
         }
         if assignment is not None:
             attempt["assignment"] = assignment
+        if batch.get("is_retry") or attempt_num > 1 + batch.get("unlaunched_count", 0):
+            attempt["retried_slices"] = len(batch.get("items") or [])
         if batch.get("escalated"):
             attempt["escalated"] = True
             attempt["escalation_reason"] = batch.get("escalation_reason")
@@ -2455,6 +2472,7 @@ class DispatchQueue:
             "role": batch["role"],
             "status": "pending",
             "is_retry": True,
+            "failure_count": batch.get("failure_count", 0),
             "items": retry_items,
             "files": retry_files,
             "file_count": len(retry_files),
@@ -2470,6 +2488,8 @@ class DispatchQueue:
             "attempt_count": 0,
         }
         batch["status"] = "exhausted"
+        if "assignment_override" in batch:
+            retry_batch["assignment_override"] = copy.deepcopy(batch["assignment_override"])
         batch["partial_accepted"] = True
         batch["accepted_slice_ids"] = accepted_ids
         batch["rejected_slice_ids"] = partial_info["rejected_ids"]
@@ -2503,7 +2523,9 @@ class DispatchQueue:
                 "error": f"Unknown lineage_id: {lineage_id!r}",
             }
         expected_ids: list[str] = []
-        if root_batch is not None:
+        if root_batch and "original_slice_ids" in root_batch:
+            expected_ids = root_batch["original_slice_ids"]
+        elif root_batch is not None:
             for it in root_batch.get("items") or []:
                 if isinstance(it, dict):
                     expected_ids.append(self._slice_item_id(it))
@@ -2586,27 +2608,11 @@ class DispatchQueue:
                 )
         return None
 
-    def _effort_approved_for_entries(self, requested_effort: Any, matching_entries: list[dict[str, Any]]) -> bool:
-        if requested_effort is None:
-            return True
-        req_norm = _normalize_effort_key(requested_effort)
-        for entry in matching_entries:
-            supported = entry.get("supported_efforts")
-            if isinstance(supported, list) and supported:
-                if any(_normalize_effort_key(s) == req_norm for s in supported):
-                    return True
-            entry_eff = entry.get("effort")
-            if entry_eff is not None and _normalize_effort_key(entry_eff) == req_norm:
-                return True
-            if entry_eff is None and not supported:
-                return True
-        return False
-
     def _record_escalation_rejection(
         self,
         batch: dict[str, Any],
         *,
-        slice_id: str | None,
+        slice_id: str | list[str] | None,
         reason: str,
         reason_code: str,
         disclosure: str,
@@ -2669,18 +2675,11 @@ class DispatchQueue:
         reason: str,
     ) -> tuple[str | None, dict[str, Any] | None]:
         _, _, entries = self._build_approved_catalog()
-        current_key = _model_strength_key(current_assignment, role=current_role)
-        current_pair = (
-            str((current_assignment or {}).get("provider") or ""),
-            str((current_assignment or {}).get("model_id") or ""),
-            _normalize_effort_key((current_assignment or {}).get("effort")),
-        )
         visual_hint = _normalize_worker_role_name(reason) in _VISUAL_ESCALATION_REASONS
         missing_grants = set(self.blockers.get("missing_grants") or [])
-        candidates: list[tuple[tuple[int, int, int, int, int, int], str, dict[str, Any]]] = []
+        candidates: list[tuple[tuple[int, int, int], str, dict[str, Any]]] = []
         for role_hint, cfg in entries:
             prov = str(cfg.get("provider") or "").strip()
-            mid = str(cfg.get("model_id") or "").strip()
             if prov in missing_grants:
                 continue
             if self._spending_violation(cfg) is not None:
@@ -2692,14 +2691,8 @@ class DispatchQueue:
                 continue
             if eff_role in RETIRED_WORKER_ROLES:
                 continue
-            cand_pair = (prov, mid, _normalize_effort_key(cfg.get("effort")))
-            cand_key = _model_strength_key(cfg, role=eff_role)
-            if cand_pair == current_pair and eff_role == current_role:
-                continue
-            if cand_key <= current_key:
-                continue
-            pref_vision = 1 if (visual_hint and cfg.get("vision") is True) else 0
-            candidates.append(((pref_vision, *cand_key), eff_role, copy.deepcopy(cfg)))
+            if _is_stronger(cfg, current_assignment):
+                candidates.append((_model_strength_key(cfg), eff_role, cfg))
         if not candidates:
             return (None, None)
         candidates.sort(key=lambda item: item[0], reverse=True)
@@ -2714,181 +2707,69 @@ class DispatchQueue:
         reason: str,
         target_role: str | None,
         target_assignment: dict[str, Any] | None,
-    ) -> tuple[bool, str | None, dict[str, Any] | None, str | None, str | None]:
-        """Return (ok, eff_role, eff_assignment, reason_code, disclosure)."""
+    ) -> _EscalationDecision:
+        def reject(code: str, message: str) -> _EscalationDecision:
+            return _EscalationDecision(reason_code=code, disclosure=f"Escalation rejected: {message}")
+
         if self.blockers.get("spending_ceiling"):
-            return (
-                False,
-                None,
-                None,
-                "spending_ceiling",
-                "Escalation rejected: spending ceiling blocker is active.",
+            return reject("spending_ceiling", "spending ceiling blocker is active.")
+        if target_role is None and target_assignment is None:
+            role, cfg = self._select_approved_escalation_candidate(
+                current_role=current_role, current_assignment=current_assignment, reason=reason,
             )
-        by_key, providers, _ = self._build_approved_catalog()
-        missing_grants = set(self.blockers.get("missing_grants") or [])
+            if cfg is None:
+                return reject("no_approved_escalation_target", "no stronger student-approved model is available.")
+            return _EscalationDecision(role, cfg)
 
-        eff_role: str | None = None
-        if target_role is not None:
-            norm_role = _normalize_worker_role_name(target_role)
-            if norm_role in RETIRED_WORKER_ROLES:
-                return (
-                    False,
-                    None,
-                    None,
-                    "retired_role",
-                    f"Escalation rejected: target role {norm_role!r} is retired.",
-                )
-            if norm_role == "exam_reader" and self.has_exams is False:
-                return (
-                    False,
-                    None,
-                    None,
-                    "exam_role_disallowed",
-                    "Escalation rejected: exam_reader cannot run when past papers are absent.",
-                )
-            if norm_role not in WORKER_ROLES:
-                return (
-                    False,
-                    None,
-                    None,
-                    "unsupported_role",
-                    f"Escalation rejected: unsupported target role {target_role!r}.",
-                )
-            eff_role = norm_role
-
-        if target_assignment is not None:
+        by_key, providers, entries = self._build_approved_catalog()
+        role = _normalize_worker_role_name(target_role) if target_role is not None else None
+        if role is not None:
+            if role in RETIRED_WORKER_ROLES:
+                return reject("retired_role", f"target role {role!r} is retired.")
+            if role == "exam_reader" and self.has_exams is False:
+                return reject("exam_role_disallowed", "exam_reader cannot run without past papers.")
+            if role not in WORKER_ROLES:
+                return reject("unsupported_role", f"unsupported target role {role!r}.")
+        if target_assignment is None:
+            cfg = next((entry for hint, entry in entries if hint == role
+                        and entry is self.role_assignments.get(role)), None)
+            if cfg is None:
+                return reject("unapproved_role_target", f"role {role!r} has no student-approved assignment.")
+        else:
             if not isinstance(target_assignment, dict):
-                return (
-                    False,
-                    None,
-                    None,
-                    "invalid_target",
-                    "Escalation rejected: target_assignment must be a dict.",
-                )
-            prov = str(target_assignment.get("provider") or "").strip()
-            mid = str(target_assignment.get("model_id") or "").strip()
-            if not prov or not mid:
-                return (
-                    False,
-                    None,
-                    None,
-                    "invalid_target",
-                    "Escalation rejected: target_assignment requires non-empty provider and model_id.",
-                )
-            spend_err = self._spending_violation(target_assignment)
-            if spend_err is not None:
-                return (False, None, None, "unapproved_spending_tier", f"Escalation rejected: {spend_err}")
-            if prov in missing_grants:
-                return (
-                    False,
-                    None,
-                    None,
-                    "missing_sharing_grant",
-                    f"Escalation rejected: provider {prov!r} lacks an active data-sharing grant.",
-                )
-            if prov not in providers:
-                return (
-                    False,
-                    None,
-                    None,
-                    "unapproved_provider",
-                    f"Escalation rejected: provider {prov!r} is not approved in the student intake profile.",
-                )
-            matching_entries = by_key.get((prov, mid))
-            if not matching_entries:
-                return (
-                    False,
-                    None,
-                    None,
-                    "unapproved_model",
-                    f"Escalation rejected: model '{prov}/{mid}' is not approved in the student intake profile.",
-                )
-            for approved_entry in matching_entries:
-                entry_spend_err = self._spending_violation(approved_entry)
-                if entry_spend_err is not None:
-                    return (False, None, None, "unapproved_spending_tier", f"Escalation rejected: {entry_spend_err}")
-            req_effort = target_assignment.get("effort")
-            if not self._effort_approved_for_entries(req_effort, matching_entries):
-                return (
-                    False,
-                    None,
-                    None,
-                    "unapproved_effort",
-                    f"Escalation rejected: effort {req_effort!r} is not approved for '{prov}/{mid}'.",
-                )
-            base_cfg = copy.deepcopy(matching_entries[0])
-            for field in ("vision", "reasoning_tier", "cost_tier", "effort", "spending_tier"):
-                if target_assignment.get(field) is not None and base_cfg.get(field) is None:
-                    base_cfg[field] = target_assignment[field]
-            if req_effort is not None:
-                base_cfg["effort"] = req_effort
-            resolved_role = eff_role or (
-                "difficult_scan"
-                if (_normalize_worker_role_name(reason) in _VISUAL_ESCALATION_REASONS and base_cfg.get("vision") is True)
-                else current_role
-            )
-            if _model_strength_key(base_cfg, role=resolved_role) <= _model_strength_key(current_assignment, role=current_role):
-                return (
-                    False,
-                    None,
-                    None,
-                    "not_stronger_than_current",
-                    f"Escalation rejected: target '{prov}/{mid}' ({resolved_role}) is not stronger than current assignment.",
-                )
-            return (True, resolved_role, base_cfg, None, None)
-
-        if eff_role is not None:
-            if eff_role not in self.role_assignments:
-                return (
-                    False,
-                    None,
-                    None,
-                    "unapproved_role_target",
-                    f"Escalation rejected: role {eff_role!r} has no student-approved model assignment.",
-                )
-            cand_cfg = copy.deepcopy(self.role_assignments[eff_role])
-            spend_err = self._spending_violation(cand_cfg)
-            if spend_err is not None:
-                return (False, None, None, "unapproved_spending_tier", f"Escalation rejected: {spend_err}")
-            prov = str(cand_cfg.get("provider") or "").strip()
-            if prov in missing_grants:
-                return (
-                    False,
-                    None,
-                    None,
-                    "missing_sharing_grant",
-                    f"Escalation rejected: provider {prov!r} lacks an active data-sharing grant.",
-                )
-            if _model_strength_key(cand_cfg, role=eff_role) <= _model_strength_key(current_assignment, role=current_role):
-                return (
-                    False,
-                    None,
-                    None,
-                    "not_stronger_than_current",
-                    f"Escalation rejected: role {eff_role!r} is not stronger than current role {current_role!r}.",
-                )
-            return (True, eff_role, cand_cfg, None, None)
-
-        best_role, best_cfg = self._select_approved_escalation_candidate(
-            current_role=current_role,
-            current_assignment=current_assignment,
-            reason=reason,
-        )
-        if best_role is None or best_cfg is None:
-            return (
-                False,
-                None,
-                None,
-                "no_approved_escalation_target",
-                "Escalation rejected: no stronger student-approved model is available in the intake profile.",
-            )
-        return (True, best_role, best_cfg, None, None)
+                return reject("invalid_target", "target_assignment must be a dict.")
+            provider = str(target_assignment.get("provider") or "").strip()
+            model = str(target_assignment.get("model_id") or "").strip()
+            if not provider or not model:
+                return reject("invalid_target", "target_assignment requires provider and model_id.")
+            if error := self._spending_violation(target_assignment):
+                return reject("unapproved_spending_tier", error)
+            if provider not in providers:
+                return reject("unapproved_provider", f"provider {provider!r} is not approved in the intake profile.")
+            matches = by_key.get((provider, model))
+            if not matches:
+                return reject("unapproved_model", f"model '{provider}/{model}' is not approved in the intake profile.")
+            effort = target_assignment.get("effort")
+            cfg = next((entry for entry in matches if effort is None or
+                        _normalize_effort_key(entry.get("effort")) == _normalize_effort_key(effort)), None)
+            if cfg is None:
+                return reject("unapproved_effort", f"effort {effort!r} is not approved for '{provider}/{model}'.")
+        if error := self._spending_violation(cfg):
+            return reject("unapproved_spending_tier", error)
+        if cfg["provider"] in (self.blockers.get("missing_grants") or []):
+            return reject("missing_sharing_grant", f"provider {cfg['provider']!r} lacks a data-sharing grant.")
+        if not _is_stronger(cfg, current_assignment):
+            return reject("not_stronger_than_current", "the approved target is not stronger than the current model.")
+        if role is None:
+            visual = _normalize_worker_role_name(reason) in _VISUAL_ESCALATION_REASONS
+            role = "difficult_scan" if visual and cfg.get("vision") is True else current_role
+        return _EscalationDecision(role, cfg)
 
     def escalate_slice(
         self,
         batch_id: str,
         *,
-        slice_id: str | None = None,
+        slice_id: str | list[str] | None = None,
         reason: str = "repeated_failure",
         target_role: str | None = None,
         target_assignment: dict[str, Any] | None = None,
@@ -2906,7 +2787,7 @@ class DispatchQueue:
         target_items = batch_items
         remaining_items: list[dict[str, Any]] = []
         if slice_id is not None:
-            matched_ids = self._match_batch_slice_ids(batch_items, [slice_id])
+            matched_ids = self._match_batch_slice_ids(batch_items, slice_id if isinstance(slice_id, list) else [slice_id])
             if not matched_ids:
                 raise ValueError(f"Slice {slice_id!r} not found in batch {batch_id!r}")
             target_items = [it for it in batch_items if self._slice_item_id(it) in matched_ids]
@@ -2922,50 +2803,25 @@ class DispatchQueue:
             if isinstance(batch.get("assignment_override"), dict)
             else copy.deepcopy(self.role_assignments.get(current_role))
         )
-        # Validate explicit target approval before limit check so unapproved targets are always disclosed as such.
-        if target_assignment is None and target_role is None and current_esc_count >= self.max_escalations_per_slice:
-            return self._record_escalation_rejection(
-                batch,
-                slice_id=slice_id,
-                reason=reason,
-                reason_code="escalation_limit_reached",
-                disclosure=(
-                    f"Escalation rejected: slice reached bounded escalation limit "
-                    f"({self.max_escalations_per_slice}) for lineage {lineage_id!r}."
-                ),
-                requested_target=None,
-                now=now,
-            )
-        ok, eff_role, eff_assignment, reason_code, disclosure = self._validate_escalation_target(
-            current_role=current_role,
-            current_assignment=current_assignment,
-            reason=reason,
-            target_role=target_role,
-            target_assignment=target_assignment,
+        decision = self._validate_escalation_target(
+            current_role=current_role, current_assignment=current_assignment, reason=reason,
+            target_role=target_role, target_assignment=target_assignment,
         )
-        if not ok or eff_role is None or eff_assignment is None:
-            requested_target = target_assignment or ({"role": target_role} if target_role else None)
-            return self._record_escalation_rejection(
-                batch,
-                slice_id=slice_id,
-                reason=reason,
-                reason_code=reason_code or "escalation_rejected",
-                disclosure=disclosure or "Escalation rejected: target is not approved.",
-                requested_target=requested_target,
-                now=now,
-            )
-        if current_esc_count >= self.max_escalations_per_slice:
-            return self._record_escalation_rejection(
-                batch,
-                slice_id=slice_id,
-                reason=reason,
+        # Disclose explicit approval violations even when the slice is already at its limit.
+        if current_esc_count >= self.max_escalations_per_slice and (
+            decision.assignment is not None or (target_assignment is None and target_role is None)
+        ):
+            decision = _EscalationDecision(
                 reason_code="escalation_limit_reached",
-                disclosure=(
-                    f"Escalation rejected: slice reached bounded escalation limit "
-                    f"({self.max_escalations_per_slice}) for lineage {lineage_id!r}."
-                ),
+                disclosure=f"Escalation rejected: slice reached bounded escalation limit "
+                           f"({self.max_escalations_per_slice}) for lineage {lineage_id!r}.",
+            )
+        eff_role, eff_assignment = decision.role, decision.assignment
+        if eff_role is None or eff_assignment is None:
+            return self._record_escalation_rejection(
+                batch, slice_id=slice_id, reason=reason, now=now,
+                reason_code=decision.reason_code, disclosure=decision.disclosure,
                 requested_target=target_assignment or ({"role": target_role} if target_role else None),
-                now=now,
             )
 
         from_info = {
@@ -3008,7 +2864,8 @@ class DispatchQueue:
                 "escalation_from": from_info,
                 "escalation_count": int(batch.get("escalation_count", 0)) + 1,
                 "status": "pending",
-                "is_retry": True,
+                "is_retry": bool(batch.get("is_retry") or batch.get("attempt_count")),
+                "failure_count": batch.get("failure_count", 0),
                 "items": copy.deepcopy(target_items),
                 "files": esc_files,
                 "file_count": len(esc_files),
@@ -3024,6 +2881,8 @@ class DispatchQueue:
                 "attempt_count": 0,
             }
             if remaining_items:
+                batch["lineage_id"] = lineage_id
+                batch.setdefault("original_slice_ids", [self._slice_item_id(it) for it in batch_items])
                 batch["items"] = remaining_items
                 batch["units"] = round(sum(float(it.get("units", 0.0)) for it in remaining_items), 6)
                 rem_files: list[str] = []
@@ -3097,7 +2956,6 @@ class DispatchQueue:
         *,
         partial_info: dict[str, Any] | None,
         ev_outcome: str,
-        lineage_id: str,
         now: float | None,
         requester_role: str,
     ) -> dict[str, Any]:
@@ -3112,7 +2970,7 @@ class DispatchQueue:
         )
         failure_threshold_hit = (
             ev_outcome in {"failed", "timed_out"}
-            and self.lineage_failure_counts.get(lineage_id, 0) >= self.escalation_failure_threshold
+            and self.batches[target_batch_id].get("failure_count", 0) >= self.escalation_failure_threshold
             and bool(self.role_assignments or self.approved_models)
         )
         if not explicit_request and not failure_threshold_hit:
@@ -3126,11 +2984,9 @@ class DispatchQueue:
         esc_target_assignment = partial_info.get("escalate_to") if partial_info else None
         # For partial retries with mixed rejected + uncertain slices, isolate only uncertain slice(s) when needed.
         uncertain_ids = list(partial_info.get("uncertain_ids") or []) if partial_info else []
-        esc_slice_id: str | None = None
-        if ev_outcome == "partial" and uncertain_ids:
-            retry_items = [it for it in (self.batches[target_batch_id].get("items") or []) if isinstance(it, dict)]
-            if len(retry_items) > len(uncertain_ids):
-                esc_slice_id = uncertain_ids[0]
+        esc_slice_id = None
+        if uncertain_ids and len(uncertain_ids) < len(self.batches[target_batch_id].get("items") or []):
+            esc_slice_id = uncertain_ids[0] if len(uncertain_ids) == 1 else uncertain_ids
         esc_res = self.escalate_slice(
             target_batch_id,
             slice_id=esc_slice_id,
@@ -3238,7 +3094,6 @@ class DispatchQueue:
                     retry_bid,
                     partial_info=partial_info,
                     ev_outcome="partial",
-                    lineage_id=lineage_id,
                     now=now,
                     requester_role=requester_role,
                 )
@@ -3302,12 +3157,11 @@ class DispatchQueue:
         elif not attempt.get("user_abandoned"):
             batch["status"] = "retryable"
             if ev_outcome in {"failed", "timed_out"}:
-                self.lineage_failure_counts[lineage_id] = self.lineage_failure_counts.get(lineage_id, 0) + 1
+                batch["failure_count"] = batch.get("failure_count", 0) + 1
             esc_meta = self._apply_auto_escalation(
                 batch_id,
                 partial_info=partial_info,
                 ev_outcome=ev_outcome,
-                lineage_id=lineage_id,
                 now=now,
                 requester_role=requester_role,
             )
@@ -3410,6 +3264,7 @@ class DispatchQueue:
         attempt["outcome"] = "cancelled"
         attempt["finished_at"] = now
         attempt["reconcile_note"] = "crash_before_launch"
+        batch["unlaunched_count"] = batch.get("unlaunched_count", 0) + 1
         batch["status"] = "pending"
         batch["active_attempt_id"] = None
         # Keep idempotency_key spent so it can never be reused.
@@ -3557,6 +3412,8 @@ class DispatchQueue:
             "duplicate_count": len(self.skipped_duplicates),
             "cache_hits": self.cache_hits,
             "slice_retries": self.slice_retries,
+            "retries": sum("retried_slices" in a for a in launched_attempts),
+            "retried_slices": sum(a.get("retried_slices", 0) for a in launched_attempts),
             "approved_spending_tier": self.approved_spending_tier,
             "escalations": copy.deepcopy(self.escalations),
             "escalation_count": len(self.escalations),

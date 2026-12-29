@@ -2477,6 +2477,8 @@ def _check_pair(
             "display_name": entry["display_name"],
             "effort": resolved_effort,
             "vision": entry.get("vision"),
+            "reasoning_tier": entry.get("reasoning_tier"),
+            "new_spending_required": requires_new_spending(pair, entry),
         },
         "observed": {
             "provider": None,

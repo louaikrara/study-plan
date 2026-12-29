@@ -7,6 +7,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ## [Unreleased]
 
 ### Added
+- Retry uncertain or repeatedly failing slices with stronger student-approved models and disclose blocked escalations. Run summaries show provider usage and missing coverage, cache hits, skipped duplicates, retries, escalations and worker time alongside elapsed time (#69).
 - Optional per-user Linux + Zed + Okular native PDF page navigation (`scripts/native_pdf.py`, `#43`) using a dedicated `study-plan-pdf://` scheme with explicit `setup`, `register`/`relink`, `unregister`, `uninstall`, and `status` commands, strict subject/inventory/symlink/page-bound validation, direct `okular --page <N>` dispatch, `publish-module --native-pdf` / `--portable-only`, and `markdown_lint.py --allow-native-pdf-links` while keeping default output 100% portable and leaving `application/pdf` and pre-existing handlers untouched.
 
 ### Changed
