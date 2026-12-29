@@ -9,7 +9,14 @@ import unittest
 from pathlib import Path
 
 from scripts import intake, review_flow, subject_state
-from tests.publication_fixture import init_legacy_gates, record_review_baseline
+from tests.publication_fixture import (
+    FIVE_AUDITS,
+    READING_AUDIT,
+    init_legacy_gates,
+    record_review_baseline,
+    seed_legacy_study_plan,
+    seed_minimal_planning_artifacts,
+)
 from tests.sim_host import FakeClock, SimulatedHost
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -555,7 +562,7 @@ def make_complete_draft(**overrides: object) -> dict:
 
 class TestReviewerBundle(unittest.TestCase):
     def _init_approved_draft_gate(self, root: Path, *, execution: str = "interactive", revision: int = 1) -> None:
-        init_legacy_gates(root, execution=execution, revision=revision)
+        intake.init_approval_gates(root, execution=execution, revision=revision)
         if execution == "interactive":
             for stage in ("intake", "course_map", "evidence_synthesis", "draft"):
                 intake.approve_gate(root, stage, revision=revision)
@@ -564,12 +571,13 @@ class TestReviewerBundle(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "subj"
             root.mkdir()
-            init_legacy_gates(root, execution="interactive", revision=1)
+            intake.init_approval_gates(root, execution="interactive", revision=1)
             intake.approve_gate(root, "intake", revision=1)
             intake.approve_gate(root, "course_map", revision=1)
             intake.approve_gate(root, "evidence_synthesis", revision=1)
 
             draft = make_complete_draft()
+            seed_minimal_planning_artifacts(root, draft.get("study_plan"))
             reqs = {"strategy": "A", "execution": "interactive", "target": "pass"}
             course_map = {"topics": [{"id": "TOP01"}, {"id": "TOP02"}]}
             evidence_products = {"topic_priorities": {"priorities": []}, "frequency_matrix": {}}
@@ -677,20 +685,14 @@ class TestReviewerBundle(unittest.TestCase):
             self.assertEqual(bundle["mock"], mock)
             self.assertEqual(bundle["rubric"], rubric)
 
-            # Family-formation audit instructions cover all 5 required checks with same reviewer.
-            fa = bundle["review_instructions"]["family_formation_audit"]
-            self.assertTrue(fa["enabled"])
-            self.assertTrue(fa["same_reviewer"])
+            # Fresh Track 3 reviewer bundle emits the unified five mandatory audits on the same reviewer.
+            audits_inst = bundle["review_instructions"]["audits"]
+            self.assertTrue(audits_inst["same_reviewer"])
             self.assertEqual(
-                set(fa["required_checks"]),
-                {
-                    "false_merges",
-                    "missed_variants",
-                    "old_syllabus_weighting",
-                    "denominator_membership",
-                    "td_tp_transformations",
-                },
+                set(audits_inst["required_audits"]),
+                {"evidence", "foundations", "minimality", "coverage", "progression"},
             )
+            self.assertNotIn("family_formation_audit", bundle["review_instructions"])
             self.assertTrue((root / review_flow.REVIEWER_BUNDLE_REL).is_file())
 
 
@@ -794,15 +796,18 @@ class TestAdjudication(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "subj"
             root.mkdir()
-            init_legacy_gates(root, execution="interactive", revision=1)
+            intake.init_approval_gates(root, execution="interactive", revision=1)
             for stage in ("intake", "course_map", "evidence_synthesis", "draft"):
                 intake.approve_gate(root, stage, revision=1)
+            seed_minimal_planning_artifacts(root, {"planning_mode": "legacy", "tasks": []})
+            record_review_baseline(root, {"planning_mode": "legacy", "tasks": []}, 1)
 
             # Seed existing good deliverable to verify adjudication never overwrites it.
             plan_file = root / "STUDY_PLAN.md"
             plan_file.write_text("# Last known good plan\n", encoding="utf-8")
 
             review_out = {
+                "audits": FIVE_AUDITS,
                 "findings": [
                     {
                         "id": "F1",
@@ -920,9 +925,11 @@ class TestAdjudication(unittest.TestCase):
                 review_flow.assert_gate_approved(root, "adjudicated_plan", revision=2)
 
             # Major rewrite routes back to the matching fresh planner AND requires re-review.
+            record_review_baseline(root, {"planning_mode": "legacy", "tasks": []}, 2)
             major = review_flow.record_adjudication(
                 root,
                 review_output={
+                    "audits": FIVE_AUDITS,
                     "findings": [review_out["findings"][0]],
                     "checked_evidence": review_out["checked_evidence"],
                 },
@@ -967,7 +974,7 @@ class TestRevisionGatesAndFinalCheckRouting(unittest.TestCase):
             good_mob.write_text("Good rev 0 mobile\n", encoding="utf-8")
             snapshots = {p: p.read_bytes() for p in (good_plan, good_check, good_mob)}
 
-            init_legacy_gates(root, execution="interactive", revision=1)
+            intake.init_approval_gates(root, execution="interactive", revision=1)
             for stage in ("intake", "course_map", "evidence_synthesis", "draft"):
                 intake.approve_gate(root, stage, revision=1)
 
@@ -977,6 +984,8 @@ class TestRevisionGatesAndFinalCheckRouting(unittest.TestCase):
             for p, raw in snapshots.items():
                 self.assertEqual(p.read_bytes(), raw)
 
+            seed_minimal_planning_artifacts(root, {"planning_mode": "legacy", "tasks": []})
+            record_review_baseline(root, {"planning_mode": "legacy", "tasks": []}, 1)
             intake.approve_gate(root, "adjudicated_plan", revision=1)
             review_flow.assert_gate_approved(root, action="build_checklist", revision=1)
 
@@ -1006,6 +1015,7 @@ class TestRevisionGatesAndFinalCheckRouting(unittest.TestCase):
                 self.assertEqual(p.read_bytes(), raw)
 
             # Fresh rev 2 approvals unblock both transitions.
+            record_review_baseline(root, {"planning_mode": "legacy", "tasks": []}, 2)
             intake.approve_gate(root, "adjudicated_plan", revision=2)
             review_flow.assert_gate_approved(root, action="build_checklist", revision=2)
             intake.approve_gate(root, "checklists", revision=2)
@@ -1101,7 +1111,9 @@ class TestRevisionGatesAndFinalCheckRouting(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "subj"
             root.mkdir()
-            init_legacy_gates(root, execution="autonomous", revision=1)
+            intake.init_approval_gates(root, execution="autonomous", revision=1)
+            seed_minimal_planning_artifacts(root, {"planning_mode": "legacy", "tasks": []})
+            record_review_baseline(root, {"planning_mode": "legacy", "tasks": []}, 1)
             clock = FakeClock()
             host = SimulatedHost(make_capabilities(), clock=clock)
 
@@ -1212,7 +1224,7 @@ class TestRevisionGatesAndFinalCheckRouting(unittest.TestCase):
             # Parent adjudicates defect and re-verifies revision 2.
             adj = review_flow.record_adjudication(
                 root,
-                review_output=defect_review,
+                review_output={**defect_review, "audits": FIVE_AUDITS},
                 decisions=[
                     {
                         "finding_id": "FC1",
@@ -1474,7 +1486,7 @@ class TestFiveMandatoryAudits(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "subj"
             root.mkdir()
-            init_legacy_gates(root, execution="interactive", revision=1)
+            intake.init_approval_gates(root, execution="interactive", revision=1)
             for stage in ("intake", "course_map", "evidence_synthesis", "draft"):
                 intake.approve_gate(root, stage, revision=1)
 
@@ -1503,6 +1515,7 @@ class TestFiveMandatoryAudits(unittest.TestCase):
                 "omissions": [],
                 "tradeoffs": ["Kept reading minimal to two pages."],
             }
+            seed_minimal_planning_artifacts(root, draft.get("study_plan"))
 
             bundle = review_flow.prepare_reviewer_bundle(
                 root,
@@ -1535,9 +1548,15 @@ class TestFiveMandatoryAudits(unittest.TestCase):
             for canonical in ("question type", "evidence gap", "study task", "essential (80/20)", "road to excellence"):
                 self.assertIn(canonical, serialized_instructions)
 
-            # Legacy v2.0.0 bundle (no require_five_audits flag or marker) preserves legacy shape.
+            # Legacy v2.0.0 bundle (unmarked persisted study-plan.json, no Track 3 artifacts) preserves legacy shape.
+            lroot = Path(tmp) / "legacy-bundle"
+            lroot.mkdir()
+            init_legacy_gates(lroot, execution="interactive", revision=1)
+            for stage in ("intake", "course_map", "evidence_synthesis", "draft"):
+                intake.approve_gate(lroot, stage, revision=1)
+            seed_legacy_study_plan(lroot, draft["study_plan"])
             legacy_bundle = review_flow.prepare_reviewer_bundle(
-                root,
+                lroot,
                 draft=draft,
                 student_requirements={"execution": "interactive"},
                 course_map={"topics": [{"id": "TOP01", "title": "Binary"}]},
@@ -1554,7 +1573,7 @@ class TestFiveMandatoryAudits(unittest.TestCase):
             root = Path(tmp) / "subj"
             root.mkdir()
             state_dir = subject_state.ensure_state_dir(root)
-            init_legacy_gates(root, execution="interactive", revision=1)
+            intake.init_approval_gates(root, execution="interactive", revision=1)
             for stage in ("intake", "course_map", "evidence_synthesis", "draft", "adjudicated_plan", "checklists"):
                 intake.approve_gate(root, stage, revision=1)
 
@@ -1578,6 +1597,7 @@ class TestFiveMandatoryAudits(unittest.TestCase):
                     {"id": "T02", "kind": "td_tp", "title": "TD1 Q1", "topic_id": "TOP01"},
                 ],
             }
+            seed_minimal_planning_artifacts(root, plan)
             draft = {
                 "author_role": "fresh_planner",
                 "planning_mode": "simplified",
@@ -1772,6 +1792,7 @@ class TestFiveMandatoryAudits(unittest.TestCase):
                 "planning_mode": "simplified",
                 "tasks": [{"id": "T01", "kind": "td_tp", "title": "TD1 Q1", "topic_id": "TOP01"}],
             }
+            seed_legacy_study_plan(lroot, lplan)
             review_flow.record_adjudication(
                 lroot,
                 review_output={
@@ -1803,7 +1824,7 @@ class TestFiveMandatoryAudits(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "subj"
             root.mkdir()
-            init_legacy_gates(root, execution="interactive", revision=1)
+            intake.init_approval_gates(root, execution="interactive", revision=1)
             for stage in ("intake", "course_map", "evidence_synthesis", "draft"):
                 intake.approve_gate(root, stage, revision=1)
 
@@ -1811,10 +1832,11 @@ class TestFiveMandatoryAudits(unittest.TestCase):
                 "author_role": "fresh_planner",
                 "planning_mode": "simplified",
                 "complete": True,
-                "study_plan": {"planning_mode": "simplified", "tasks": [{"id": "T01", "kind": "td_tp", "title": "TD1"}]},
+                "study_plan": {"planning_mode": "simplified", "tasks": [{"id": "T01", "kind": "td_tp", "title": "TD1", "topic_id": "TOP01"}]},
                 "omissions": [],
                 "tradeoffs": ["Short plan."],
             }
+            seed_minimal_planning_artifacts(root, bare_draft["study_plan"])
             review_flow.prepare_reviewer_bundle(
                 root,
                 draft=bare_draft,
@@ -2495,6 +2517,134 @@ class TestSemanticDigestInvalidation(unittest.TestCase):
             (state_dir / "planning" / "study-plan.json").unlink()
             with self.assertRaisesRegex(review_flow.GateBlockedError, "study_plan"):
                 review_flow.assert_gate_approved(root, "adjudicated_plan", revision=1)
+
+    def test_fresh_subject_without_approval_gate_markers_enforces_track3_gates(self) -> None:
+        from tests.publication_fixture import FIVE_AUDITS, READING_AUDIT
+
+        for label, init_kind in (("manifest", "manifest"), ("raw_state", "raw")):
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp) / label
+                root.mkdir()
+                state_dir = subject_state.ensure_state_dir(root)
+                if init_kind == "manifest":
+                    subject_state.StateManifest(root).init(subject_name="Fresh")
+                    state = subject_state.StateManifest(root).load()
+                    state["execution"] = "autonomous"
+                    subject_state.StateManifest(root).save(state)
+                else:
+                    (state_dir / "state.json").write_text(
+                        json.dumps({"schema_version": "1.2.0", "execution": "autonomous"}),
+                        encoding="utf-8",
+                    )
+
+                bare_plan = {
+                    "planning_mode": "simplified",
+                    "tasks": [{"id": "T01", "kind": "td_tp", "title": "TD1", "topic_id": "TOP01"}],
+                }
+                draft = {
+                    "author_role": "fresh_planner",
+                    "planning_mode": "simplified",
+                    "complete": True,
+                    "study_plan": bare_plan,
+                    "omissions": [],
+                    "tradeoffs": ["Minimal plan."],
+                }
+
+                # 1. prepare_reviewer_bundle requires prerequisite-graph.json & selection-rationale.json.
+                with self.assertRaisesRegex(review_flow.ReviewerBundleError, "prerequisite graph"):
+                    review_flow.prepare_reviewer_bundle(
+                        root,
+                        draft=draft,
+                        student_requirements={"execution": "autonomous"},
+                        course_map={"topics": [{"id": "TOP01", "title": "T1"}]},
+                        evidence_products={},
+                        raw_subparts=[],
+                        planner_context_id="ctx-planner-fresh",
+                    )
+
+                # 2. record_adjudication enforces five audits and S1 baseline even without markers.
+                with self.assertRaisesRegex(review_flow.ReviewerValidationError, "prerequisite graph"):
+                    review_flow.record_adjudication(
+                        root,
+                        draft=draft,
+                        review_output={"findings": [], "checked_evidence": [{"target": "T01", "check": "ok"}]},
+                        decisions=[],
+                        revision=1,
+                        budget_free=True,
+                    )
+
+                # With planning artifacts present (but still unmarked state.json), bundle emits five audits
+                # and adjudication rejects missing five audits & blocks missing reviewed_digests baseline.
+                plan, profile, course, products = self._seed_semantic_workspace(root)
+                (state_dir / "planning" / "study-plan.json").unlink()
+                unmarked_plan = {
+                    k: v for k, v in plan.items() if not k.startswith("requires_") and not k.endswith("_rel")
+                }
+                full_draft = {
+                    "author_role": "fresh_planner",
+                    "planning_mode": "simplified",
+                    "complete": True,
+                    "study_plan": unmarked_plan,
+                    "omissions": [],
+                    "tradeoffs": ["Minimal plan."],
+                }
+                bundle = review_flow.prepare_reviewer_bundle(
+                    root,
+                    draft=full_draft,
+                    student_requirements=profile,
+                    course_map=course,
+                    evidence_products=products,
+                    raw_subparts=[],
+                    planner_context_id="ctx-planner-fresh-2",
+                )
+                self.assertTrue(bundle["requires_five_audits"])
+                self.assertIn("audits", bundle["review_instructions"])
+                self.assertNotIn("family_formation_audit", bundle["review_instructions"])
+
+                adj = review_flow.record_adjudication(
+                    root,
+                    draft=full_draft,
+                    review_output={
+                        "findings": [],
+                        "audits": FIVE_AUDITS,
+                        "reading_minimality_audit": READING_AUDIT,
+                        "checked_evidence": [{"target": "T01", "check": "verified citation against TD1"}],
+                    },
+                    decisions=[],
+                    revision=1,
+                    budget_free=True,
+                )
+                self.assertTrue(adj["auto_invalidated"])
+                self.assertIsNone(adj["reviewed_digests"])
+                self.assertEqual(adj["next_action"], "independent_rereview")
+
+    def test_corrupt_persisted_synthesis_raises_reviewer_bundle_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "subj-corrupt-syn"
+            root.mkdir()
+            plan, profile, course, products = self._seed_semantic_workspace(root)
+            intake.init_approval_gates(root, execution="autonomous", revision=1)
+            syn_dir = root / ".exam-prep" / "synthesis"
+            syn_dir.mkdir(parents=True, exist_ok=True)
+            (syn_dir / "frequency-matrix.json").write_text("{not valid json", encoding="utf-8")
+            draft = {
+                "author_role": "fresh_planner",
+                "planning_mode": "simplified",
+                "complete": True,
+                "study_plan": plan,
+                "omissions": [],
+                "tradeoffs": ["Minimal plan."],
+            }
+            with self.assertRaises(review_flow.ReviewerBundleError):
+                review_flow.prepare_reviewer_bundle(
+                    root,
+                    draft=draft,
+                    student_requirements=profile,
+                    course_map=course,
+                    evidence_products=products,
+                    raw_subparts=[],
+                    planner_context_id="ctx-corrupt",
+                )
 
 
 if __name__ == "__main__":

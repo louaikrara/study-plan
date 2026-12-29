@@ -118,6 +118,40 @@ def init_legacy_gates(root, **kwargs):
     (root / ".exam-prep/state.json").write_text(json.dumps(state), encoding="utf-8")
 
 
+def seed_legacy_study_plan(root, plan=None):
+    """Write an unmarked pre-Track-3 study-plan.json so legacy v2.0.0 reads are detected."""
+    planning = root / ".exam-prep/planning"
+    planning.mkdir(parents=True, exist_ok=True)
+    doc = dict(plan) if isinstance(plan, dict) else {"schema_version": "1.2.0", "tasks": []}
+    for key in list(doc):
+        if key.startswith("requires_") or key.endswith("_rel"):
+            doc.pop(key, None)
+    (planning / "study-plan.json").write_text(json.dumps(doc), encoding="utf-8")
+
+
+def seed_minimal_planning_artifacts(root, study_plan=None, *, course_map=None):
+    """Persist valid prerequisite-graph.json and selection-rationale.json for Track 3 review tests."""
+    from scripts import synthesis
+
+    plan = study_plan if isinstance(study_plan, dict) else {"planning_mode": "simplified", "tasks": []}
+    cm = course_map if isinstance(course_map, dict) else {"schema_version": "1.2.0", "topics": []}
+    tasks = list(plan.get("tasks") or []) + list(plan.get("optional_tasks") or [])
+    known_tids = {str(t.get("topic_id") or "").strip() for t in cm.get("topics") or [] if isinstance(t, dict)}
+    extra_topics = []
+    for task in tasks:
+        if not isinstance(task, dict):
+            continue
+        tid = str(task.get("topic_id") or "").strip()
+        if tid and tid not in known_tids:
+            known_tids.add(tid)
+            extra_topics.append({"topic_id": tid, "title": task.get("title") or tid, "prerequisites": [], "locator": "course.pdf"})
+    if extra_topics:
+        cm = {**cm, "topics": [*(cm.get("topics") or []), *extra_topics]}
+    products = {"topic_priorities": {"schema_version": "1.2.0", "priorities": []}}
+    synthesis.build_prerequisite_graph(products, course_map=cm, study_plan=plan, root=root, write=True)
+    synthesis.build_selection_rationale(plan, root=root, write=True)
+
+
 def record_review_baseline(root, plan, revision):
     planning = root / ".exam-prep/planning"
     planning.mkdir(parents=True, exist_ok=True)
@@ -173,6 +207,12 @@ def review_for_publication(root, plan):
                     for stage in ("draft", "adjudicated_plan", "checklists"):
                         intake.approve_gate(root, stage, revision=revision, note="fixture re-review")
     # Model the independent review that precedes adjudication in publication fixtures.
+    if (
+        not (base / "planning/prerequisite-graph.json").is_file()
+        and not (base / "planning/selection-rationale.json").is_file()
+        and not saved.exists()
+    ):
+        seed_minimal_planning_artifacts(root, plan)
     record_review_baseline(root, plan, revision)
     review_flow.record_adjudication(
         root, draft=plan, review_output={"findings": [], "audits": FIVE_AUDITS, "reading_minimality_audit": READING_AUDIT, "checked_evidence": [

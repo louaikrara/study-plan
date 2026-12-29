@@ -2967,9 +2967,41 @@ def init_approval_gates(
         current_gate = None
 
     state["execution"] = execution
-    state["requires_five_audits"] = True
-    state["requires_prerequisite_graph"] = True
-    state["requires_selection_rationale"] = True
+    state_dir = manifest.root / subject_state.STATE_DIR_NAME
+    has_track3_artifact = any(
+        (manifest.root / rel).is_file()
+        for rel in (
+            ".exam-prep/planning/prerequisite-graph.json",
+            ".exam-prep/planning/selection-rationale.json",
+        )
+    )
+    has_track3_marker = any(
+        state.get(k) is True
+        for k in ("requires_five_audits", "requires_prerequisite_graph", "requires_selection_rationale")
+    )
+    has_legacy_artifact = False
+    if not has_track3_artifact and not has_track3_marker:
+        for rel in ("planning/study-plan.json", "planning/decisions.json"):
+            p = state_dir / rel
+            if p.is_file():
+                try:
+                    doc = json.loads(p.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+                    doc = {}
+                if isinstance(doc, dict) and not any(
+                    doc.get(k) is True
+                    for k in (
+                        "requires_five_audits",
+                        "requires_prerequisite_graph",
+                        "requires_selection_rationale",
+                    )
+                ):
+                    has_legacy_artifact = True
+                    break
+    if not has_legacy_artifact:
+        state["requires_five_audits"] = True
+        state["requires_prerequisite_graph"] = True
+        state["requires_selection_rationale"] = True
     state["approvals"] = approvals
     state["gate_revision"] = revision
     state["current_gate"] = current_gate

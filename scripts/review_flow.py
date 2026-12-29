@@ -1538,6 +1538,39 @@ def _build_five_audit_instructions() -> dict[str, Any]:
     }
 
 
+_TRACK3_MARKER_KEYS: tuple[str, ...] = (
+    "requires_five_audits",
+    "requires_prerequisite_graph",
+    "requires_selection_rationale",
+    "prerequisite_graph_rel",
+    "selection_rationale_rel",
+)
+
+
+def _is_legacy_v2_subject(root: Path | None, *, allow_decisions: bool = False) -> bool:
+    """Return True only for pre-Track-3 v2.0.0 workspaces with unmarked persisted artifacts."""
+    if root is None:
+        return True
+    canonical_root = subject_state.resolve_subject_root(root)
+    if (canonical_root / synthesis.PREREQUISITE_GRAPH_REL).is_file():
+        return False
+    if (canonical_root / synthesis.SELECTION_RATIONALE_REL).is_file():
+        return False
+    state_dir = canonical_root / subject_state.STATE_DIR_NAME
+    for rel in ("state.json", "planning/study-plan.json", "planning/reviewer-bundle.json", "planning/decisions.json"):
+        doc = _load_json_dict(state_dir / rel)
+        if doc is not None and any(bool(doc.get(k)) for k in _TRACK3_MARKER_KEYS):
+            return False
+    plan_doc = _load_json_dict(state_dir / "planning/study-plan.json")
+    if plan_doc is not None:
+        return True
+    if allow_decisions:
+        dec_doc = _load_json_dict(state_dir / "planning/decisions.json")
+        if dec_doc is not None and "audits" not in dec_doc and not dec_doc.get("requires_five_audits"):
+            return True
+    return False
+
+
 def _check_planning_artifact_gate(
     root: Path,
     draft_or_plan: dict[str, Any] | None,
@@ -1575,7 +1608,7 @@ def _check_planning_artifact_gate(
         or bool(src.get(inline_key))
         for src in sources
     )
-    if not require and not artifact_path.is_file() and not has_marker:
+    if not require and not artifact_path.is_file() and not has_marker and _is_legacy_v2_subject(canonical_root):
         return None
     if not artifact_path.is_file():
         raise ValueError(f"Missing required {label} at {rel_path}.")
@@ -1753,20 +1786,25 @@ def prepare_reviewer_bundle(
 
     has_disk_profile, has_disk_synthesis = _persisted_review_inputs(canonical_root)
     state_dir = canonical_root / subject_state.STATE_DIR_NAME
-    if has_disk_profile:
-        student_requirements = _load_json_strict(state_dir / "student-profile.json", "student-profile.json")
-        if not isinstance(student_requirements, dict):
-            raise ReviewerBundleError("Invalid persisted student profile.")
-    digest_products = evidence_products
-    if has_disk_synthesis:
-        digest_products = {
-            path.relative_to(canonical_root).as_posix(): _load_json_strict(path, path.name)
-            for path in sorted((state_dir / "synthesis").glob("*.json"))
-        }
-        names = {filename: name for name, filename in synthesis.SYNTHESIS_FILENAMES.items()}
-        evidence_products = {
-            names.get(Path(rel).name, rel): value for rel, value in digest_products.items()
-        }
+    try:
+        if has_disk_profile:
+            student_requirements = _load_json_strict(state_dir / "student-profile.json", ".exam-prep/student-profile.json")
+            if not isinstance(student_requirements, dict):
+                raise ReviewerBundleError("Invalid persisted student profile.")
+        digest_products = evidence_products
+        if has_disk_synthesis:
+            digest_products = {
+                path.relative_to(canonical_root).as_posix(): _load_json_strict(
+                    path, path.relative_to(canonical_root).as_posix()
+                )
+                for path in sorted((state_dir / "synthesis").glob("*.json"))
+            }
+            names = {filename: name for name, filename in synthesis.SYNTHESIS_FILENAMES.items()}
+            evidence_products = {
+                names.get(Path(rel).name, rel): value for rel, value in digest_products.items()
+            }
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        raise ReviewerBundleError(str(exc)) from exc
     reviewed_digests = compute_semantic_digests(
         canonical_root, study_plan=sanitized_draft,
         profile=student_requirements, synthesis_artifacts=digest_products,
@@ -2047,7 +2085,7 @@ def _requires_five_audits(
         loaded = _load_json_dict(state_dir / rel)
         if loaded is not None and loaded.get("requires_five_audits") is True:
             return True
-    return False
+    return not _is_legacy_v2_subject(root, allow_decisions=include_decisions)
 
 
 def _require_reading_evidence(draft: dict[str, Any]) -> None:

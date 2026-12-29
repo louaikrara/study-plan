@@ -5774,6 +5774,129 @@ def build_selection_rationale(
     return rationale
 
 
+def _merge_graph_prereqs(
+    prereqs_by_tid: dict[str, list[str]],
+    prerequisite_graph: dict[str, Any] | None,
+) -> None:
+    """Fold topic-level prerequisite edges from a validated prerequisite graph into prereqs_by_tid."""
+    if not isinstance(prerequisite_graph, dict):
+        return
+    nodes = prerequisite_graph.get("nodes")
+    if not isinstance(nodes, dict):
+        return
+    for nid, node in nodes.items():
+        if not isinstance(node, dict) or node.get("kind") != "topic" or node.get("mastered") is True:
+            continue
+        tid = str(node.get("topic_id") or (nid[len("topic:"):] if str(nid).startswith("topic:") else "")).strip()
+        if not tid or tid not in prereqs_by_tid:
+            continue
+        deps = prereqs_by_tid[tid]
+        for raw_pr in node.get("prerequisites") or ():
+            pr_s = str(raw_pr).strip()
+            if not pr_s:
+                continue
+            pr_node = nodes.get(pr_s)
+            if isinstance(pr_node, dict) and pr_node.get("kind") == "topic":
+                pr_tid = str(pr_node.get("topic_id") or pr_s[len("topic:"):]).strip()
+            elif pr_s.startswith("topic:"):
+                pr_tid = pr_s[len("topic:"):].strip()
+            else:
+                continue
+            if pr_tid and pr_tid != tid and pr_tid not in deps:
+                deps.append(pr_tid)
+
+
+def _preserve_custom_graph_edges(
+    final_graph: dict[str, Any],
+    source_graph: dict[str, Any] | None,
+    *,
+    study_plan: dict[str, Any],
+) -> dict[str, Any]:
+    """Carry custom valid prerequisite edges from a supplied/pre-draft graph into final_graph."""
+    if not isinstance(source_graph, dict):
+        return final_graph
+    src_nodes = source_graph.get("nodes")
+    dst_nodes = final_graph.get("nodes")
+    if not isinstance(src_nodes, dict) or not isinstance(dst_nodes, dict):
+        return final_graph
+    changed = False
+    existing_concept_sigs: set[tuple[str, str]] = {
+        (
+            str((node.get("evidence_gap") or {}).get("foundation") or "").strip(),
+            str((node.get("evidence_gap") or {}).get("detail") or "").strip(),
+        )
+        for node in dst_nodes.values()
+        if isinstance(node, dict) and node.get("kind") == "concept"
+    }
+    for nid, src_node in src_nodes.items():
+        if not isinstance(src_node, dict) or src_node.get("kind") not in {"topic", "question_type"}:
+            continue
+        dst_node = dst_nodes.get(nid)
+        if not isinstance(dst_node, dict) or dst_node.get("mastered") is True:
+            continue
+        dst_prereqs = list(dst_node.get("prerequisites") or ())
+        for raw_pr in src_node.get("prerequisites") or ():
+            pr_id = str(raw_pr).strip()
+            if not pr_id or pr_id in dst_prereqs:
+                continue
+            src_pr = src_nodes.get(pr_id)
+            if isinstance(src_pr, dict) and src_pr.get("kind") == "concept":
+                sig = (
+                    str((src_pr.get("evidence_gap") or {}).get("foundation") or "").strip(),
+                    str((src_pr.get("evidence_gap") or {}).get("detail") or "").strip(),
+                )
+                if sig in existing_concept_sigs:
+                    continue
+                existing_concept_sigs.add(sig)
+            if pr_id not in dst_nodes and isinstance(src_pr, dict):
+                dst_nodes[pr_id] = copy.deepcopy(src_pr)
+            if pr_id in dst_nodes:
+                dst_prereqs.append(pr_id)
+                changed = True
+        if dst_prereqs != list(dst_node.get("prerequisites") or ()):
+            dst_node["prerequisites"] = dst_prereqs
+            if dst_node.get("kind") == "topic" and dst_node.get("termination") in {
+                "source_backed_foundation",
+                "missing_foundation_gap",
+            }:
+                dst_node["termination"] = None
+                dst_node["evidence_gap"] = None
+    if not changed:
+        return final_graph
+    validation = validate_prerequisite_graph(final_graph, study_plan=study_plan, raise_on_error=True)
+    targets = final_graph.get("targets") or {}
+    chains: dict[str, list[list[str]]] = {}
+    truncated_targets: list[str] = []
+    for target_id in list(targets.get("question_types") or ()) + list(targets.get("study_tasks") or ()):
+        target_chains, was_truncated = _collect_target_chains(target_id, dst_nodes)
+        chains[target_id] = target_chains
+        if was_truncated:
+            truncated_targets.append(target_id)
+    final_graph["chains"] = chains
+    if truncated_targets:
+        final_graph["chains_truncated_targets"] = truncated_targets
+    else:
+        final_graph.pop("chains_truncated_targets", None)
+    final_graph["terminal_endpoints"] = validation["terminal_endpoints"]
+    final_graph["validation"] = {"ok": validation["ok"], "violations": validation["violations"]}
+    return final_graph
+
+
+def _predraft_graph_covers_inputs(
+    candidate: dict[str, Any],
+    expected_base: dict[str, Any],
+) -> bool:
+    cand_nodes = candidate.get("nodes")
+    exp_nodes = expected_base.get("nodes")
+    if not isinstance(cand_nodes, dict) or not isinstance(exp_nodes, dict):
+        return False
+    return all(
+        nid in cand_nodes
+        for nid, node in exp_nodes.items()
+        if isinstance(node, dict) and node.get("kind") in {"topic", "question_type"}
+    )
+
+
 def build_study_plan(
     synthesis_products: dict[str, dict[str, Any]],
     *,
@@ -5809,7 +5932,12 @@ def build_study_plan(
     graph = prerequisite_graph
     if graph is None and previous_graph is not None and not previous_graph.get("targets", {}).get("study_tasks"):
         validate_prerequisite_graph(previous_graph, raise_on_error=True)
-        graph = previous_graph
+        expected_base = build_prerequisite_graph(
+            synthesis_products, course_map=course_map, exam_guidance=exam_guidance,
+            profile=profile, write=False, owner_role=owner_role,
+        )
+        if _predraft_graph_covers_inputs(previous_graph, expected_base):
+            graph = previous_graph
     with subject_state.preserve_update(canonical):
         try:
             if graph is None:
@@ -5924,6 +6052,8 @@ def _draft_study_plan(
                 if pr not in raw_prereqs:
                     raw_prereqs.append(pr)
         prereqs_by_tid[tid] = [str(p).strip() for p in raw_prereqs if str(p).strip()]
+
+    _merge_graph_prereqs(prereqs_by_tid, prerequisite_graph)
 
     # Score and rank in-scope topics by recurrence + upcoming exam relevance (or curriculum emphasis)
     def _topic_sort_key(tid: str) -> tuple[Any, ...]:
@@ -6838,6 +6968,7 @@ def _draft_study_plan(
             write=False,
             owner_role=owner_role,
         )
+        final_graph = _preserve_custom_graph_edges(final_graph, prerequisite_graph, study_plan=plan)
         selection_rationale = build_selection_rationale(
             plan,
             skipped_drills=resolved_skipped_drills,

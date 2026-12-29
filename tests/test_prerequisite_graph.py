@@ -166,6 +166,163 @@ class TestPrerequisiteGraph(unittest.TestCase):
                                            root=root, write=True, task_id_map=BrokenIds())
             self.assertEqual(synthesis.load_prerequisite_graph(root), last_good)
 
+    def test_direct_write_honors_custom_predraft_graph_ordering_and_preserves_edges(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            course_map = {
+                "schema_version": "1.2.0",
+                "topics": [
+                    {
+                        "topic_id": "A",
+                        "title": "Topic A",
+                        "prerequisites": [],
+                        "locator": "course.pdf",
+                        "pages": [1, 2],
+                        "passages": [{"label": "Sec 1", "pages": [1, 2], "locator": "course.pdf", "covers": ["A"]}],
+                    },
+                    {
+                        "topic_id": "B",
+                        "title": "Topic B",
+                        "prerequisites": [],
+                        "locator": "course.pdf",
+                        "pages": [3, 4],
+                        "passages": [{"label": "Sec 2", "pages": [3, 4], "locator": "course.pdf", "covers": ["B"]}],
+                    },
+                ],
+            }
+            products = {
+                "topic_priorities": {
+                    "schema_version": "1.2.0",
+                    "priorities": [
+                        {"family_id": "FA", "topic_id": "A", "topic_ids": ["A"], "label": "Task A", "tier": "core", "rank": 1},
+                        {"family_id": "FB", "topic_id": "B", "topic_ids": ["B"], "label": "Task B", "tier": "core", "rank": 2},
+                    ],
+                },
+                "frequency_matrix": {
+                    "schema_version": "1.2.0",
+                    "total_comparable_exams": 2,
+                    "by_topic": {
+                        "A": {"total_present_sittings": 2, "is_recurring_any_cohort": True},
+                        "B": {"total_present_sittings": 1, "is_recurring_any_cohort": False},
+                    },
+                    "by_family": {
+                        "FA": {"total_present_sittings": 2, "is_recurring_any_cohort": True},
+                        "FB": {"total_present_sittings": 1, "is_recurring_any_cohort": False},
+                    },
+                },
+                "td_tp_mapping": {
+                    "schema_version": "1.2.0",
+                    "bridges": [
+                        {"family_id": "FA", "topic_id": "A", "source_ref": "td1.pdf#page=1", "exercise": "TD1 Ex1", "skill": "skill a"},
+                        {"family_id": "FB", "topic_id": "B", "source_ref": "td1.pdf#page=2", "exercise": "TD1 Ex2", "skill": "skill b"},
+                    ],
+                },
+            }
+            profile = {"execution": "autonomous", "has_exams": True}
+
+            pre_graph = synthesis.build_prerequisite_graph(
+                products, course_map=course_map, profile=profile, root=root, write=True
+            )
+            # Inject a valid pre-draft dependency edge A -> B absent from course_map/topic_priorities.
+            pre_graph["nodes"]["topic:A"]["prerequisites"].append("topic:B")
+            pre_graph["nodes"]["topic:A"]["termination"] = None
+            pre_graph = synthesis._finalize_prerequisite_graph_validation(pre_graph) if hasattr(
+                synthesis, "_finalize_prerequisite_graph_validation"
+            ) else pre_graph
+            subject_state.atomic_write_json(root / synthesis.PREREQUISITE_GRAPH_REL, pre_graph)
+            synthesis.validate_prerequisite_graph(pre_graph, raise_on_error=True)
+
+            plan = synthesis.build_study_plan(
+                products, course_map=course_map, profile=profile, root=root, write=True
+            )
+            order = [t["topic_id"] for t in plan["tasks"] if t.get("topic_id") in {"A", "B"}]
+            self.assertLess(order.index("B"), order.index("A"), f"Expected B before A, got {order}")
+            persisted = synthesis.load_prerequisite_graph(root)
+            self.assertIn("topic:B", persisted["nodes"]["topic:A"]["prerequisites"])
+
+    def test_direct_write_rebuilds_stale_predraft_graph_when_inputs_grow(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            course1 = {
+                "schema_version": "1.2.0",
+                "topics": [
+                    {
+                        "id": "TOP01",
+                        "title": "Topic 1",
+                        "prerequisites": [],
+                        "source_ref": "course.pdf#page=1",
+                        "passages": [{"label": "Sec 1", "pages": [1, 2], "source_ref": "course.pdf#page=1", "covers": ["t1"]}],
+                    }
+                ],
+            }
+            products1 = {
+                "topic_priorities": {
+                    "schema_version": "1.2.0",
+                    "priorities": [{"family_id": "F1", "topic_id": "TOP01", "topic_ids": ["TOP01"], "label": "Fam 1", "tier": "core", "rank": 1}],
+                },
+                "frequency_matrix": {
+                    "schema_version": "1.2.0",
+                    "total_comparable_exams": 2,
+                    "by_topic": {"TOP01": {"total_present_sittings": 2, "is_recurring_any_cohort": True}},
+                    "by_family": {"F1": {"total_present_sittings": 2, "is_recurring_any_cohort": True}},
+                },
+                "question_bank": {"schema_version": "1.2.0", "questions": []},
+            }
+            profile = {"execution": "autonomous", "has_exams": True}
+            synthesis.build_prerequisite_graph(products1, course_map=course1, profile=profile, root=root, write=True)
+
+            course2 = {
+                "schema_version": "1.2.0",
+                "topics": [
+                    *course1["topics"],
+                    {
+                        "id": "TOP02",
+                        "title": "Topic 2",
+                        "prerequisites": [],
+                        "source_ref": "course.pdf#page=3",
+                        "passages": [{"label": "Sec 2", "pages": [3, 4], "source_ref": "course.pdf#page=3", "covers": ["t2"]}],
+                    },
+                ],
+            }
+            products2 = {
+                "topic_priorities": {
+                    "schema_version": "1.2.0",
+                    "priorities": [
+                        *products1["topic_priorities"]["priorities"],
+                        {"family_id": "F2", "topic_id": "TOP02", "topic_ids": ["TOP02"], "label": "Fam 2", "tier": "core", "rank": 2},
+                    ],
+                },
+                "frequency_matrix": {
+                    "schema_version": "1.2.0",
+                    "total_comparable_exams": 2,
+                    "by_topic": {
+                        "TOP01": {"total_present_sittings": 2, "is_recurring_any_cohort": True},
+                        "TOP02": {"total_present_sittings": 2, "is_recurring_any_cohort": True},
+                    },
+                    "by_family": {
+                        "F1": {"total_present_sittings": 2, "is_recurring_any_cohort": True},
+                        "F2": {"total_present_sittings": 2, "is_recurring_any_cohort": True},
+                    },
+                },
+                "question_bank": {
+                    "schema_version": "1.2.0",
+                    "questions": [
+                        {
+                            "canonical_id": "Q01",
+                            "family_id": "F2",
+                            "topic_ids": ["TOP02"],
+                            "prompt": "Solve TOP02 problem",
+                            "source_locator": "exam1.pdf",
+                        }
+                    ],
+                },
+            }
+            plan = synthesis.build_study_plan(products2, course_map=course2, profile=profile, root=root, write=True)
+            persisted = synthesis.load_prerequisite_graph(root)
+            self.assertIn("topic:TOP02", persisted["nodes"])
+            self.assertIn("qt:F2", persisted["nodes"])
+            self.assertTrue(synthesis.validate_prerequisite_graph(persisted, study_plan=plan)["ok"])
+
     def test_valid_recursive_chain_persists_before_study_plan_drafting(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

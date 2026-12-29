@@ -905,8 +905,7 @@ class TestBudgetFreePlanningAndReviewFlow(unittest.TestCase):
                 )
 
             # 3. Interactive gates block reviewer bundle until draft gate is approved
-            from tests.publication_fixture import init_legacy_gates
-            init_legacy_gates(root, execution="interactive", revision=1)
+            intake.init_approval_gates(root, execution="interactive", revision=1)
             for stage in ("intake", "course_map", "evidence_synthesis"):
                 intake.approve_gate(root, stage, revision=1)
 
@@ -980,6 +979,15 @@ class TestBudgetFreePlanningAndReviewFlow(unittest.TestCase):
                     )
 
             # Valid budget-free reviewer bundle succeeds and strips planner self-evaluation
+            from tests.publication_fixture import FIVE_AUDITS, seed_minimal_planning_artifacts
+            for task in study_plan.get("tasks", []) + study_plan.get("optional_tasks", []):
+                if task.get("kind") == "read":
+                    just = task.setdefault("justification", {})
+                    if not just.get("without_it"):
+                        just["without_it"] = f"Without the worked example in {task.get('title')}, students cannot complete the paired exercise."
+                        just.pop("requires_resolution", None)
+                        study_plan.setdefault("reading_justifications", {})[task["id"]] = just
+            seed_minimal_planning_artifacts(root, study_plan, course_map=course_map)
             bundle = review_flow.prepare_reviewer_bundle(
                 root,
                 draft=budget_free_draft,
@@ -999,6 +1007,7 @@ class TestBudgetFreePlanningAndReviewFlow(unittest.TestCase):
 
             # 4. Budget-free review findings (no time_cut required!) & parent adjudication (no time_tradeoff or daily_totals!)
             review_out = {
+                "audits": FIVE_AUDITS,
                 "reading_minimality_audit": READING_AUDIT,
                 "findings": [
                     {

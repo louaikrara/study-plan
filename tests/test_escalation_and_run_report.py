@@ -357,6 +357,39 @@ class TestApprovedAdaptiveEscalation(unittest.TestCase):
             self.assertEqual(queue.report()["escalation_count"], 1)
             self.assertEqual(queue.report()["rejected_escalation_count"], 0)
 
+    def test_visual_batch_escalation_keeps_vision_priority_on_default_reason(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            roles = {
+                "course_reader": {"provider": "alpha", "model_id": "base-text", "effort": "medium", "reasoning_tier": "medium", "vision": False},
+                "difficult_scan": {"provider": "alpha", "model_id": "base-scan", "effort": "medium", "reasoning_tier": "medium", "vision": False},
+            }
+            approved = [
+                {"provider": "alpha", "model_id": "higher-text", "effort": "high", "reasoning_tier": "high", "vision": False},
+                {"provider": "alpha", "model_id": "vision-scan", "effort": "medium", "reasoning_tier": "medium", "vision": True},
+            ]
+            items = [
+                {
+                    "id": "SCAN1",
+                    "locator": "notes_scan.pdf",
+                    "role": "course",
+                    "pages": 1,
+                    "page_range": [1, 1],
+                    "needs_vision": True,
+                    "content_class": "scanned",
+                }
+            ]
+            q = qm.DispatchQueue(
+                Path(tmp),
+                batches=qm.plan_batches(items),
+                role_assignments=roles,
+                approved_models=approved,
+                host_capacity=1,
+            )
+            res = q.escalate_slice("B001", reason="repeated_failure", now=1.0)
+            self.assertTrue(res["escalated"], res)
+            self.assertEqual(res["to_assignment"]["model_id"], "vision-scan")
+            self.assertEqual(res["to_role"], "difficult_scan")
+
     def test_partial_validation_escalates_only_uncertain_slice_and_keeps_accepted_slice(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

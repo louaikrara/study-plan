@@ -493,6 +493,75 @@ class SliceLevelRetryAndReconciliationTests(unittest.TestCase):
             self.assertFalse(lineage["ok"])
             self.assertEqual(lineage["covered_pages"], {})
 
+    def test_explicit_empty_coverage_does_not_fall_back_to_result(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            items = [
+                {"id": "S1", "locator": "course.pdf", "role": "course", "page_range": [1, 1], "pages": 1, "group_id": "g1"},
+                {"id": "S2", "locator": "course.pdf", "role": "course", "page_range": [2, 2], "pages": 1, "group_id": "g1"},
+            ]
+            # Full completed with explicit coverage={} and non-empty result.
+            q1 = qm.DispatchQueue(Path(tmp) / "full", batches=qm.plan_batches(items))
+            c1 = q1.claim_next_eligible(now=0)
+            q1.on_terminal_event(
+                c1["attempt_id"], outcome="completed", coverage={}, result={"topics": ["T1"]}, now=1,
+            )
+            lin1 = q1.reconcile_lineage_slices("B001")
+            self.assertFalse(lin1["ok"])
+            self.assertEqual(lin1["covered_pages"], {})
+
+            # Partial retry with explicit coverage={} and non-empty result.
+            q2 = qm.DispatchQueue(Path(tmp) / "partial", batches=qm.plan_batches(items))
+            c2 = q2.claim_next_eligible(now=0)
+            q2.on_terminal_event(
+                c2["attempt_id"], outcome="completed", coverage={}, result={"topics": ["T1"]}, now=1,
+                validate_fn=lambda _ev: {"ok": False, "accepted_slices": ["S1"], "rejected_slices": ["S2"]},
+            )
+            self.assertEqual(q2.accepted_slices["B001"]["S1"]["coverage"], {})
+            lin2 = q2.reconcile_lineage_slices("B001")
+            self.assertFalse(lin2["ok"])
+            self.assertEqual(lin2["covered_pages"], {})
+
+    def test_empty_completion_does_not_poison_accepted_slices(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            items = [{"id": "S1", "locator": "course.pdf", "role": "course", "page_range": [1, 1], "pages": 1}]
+            q = qm.DispatchQueue(Path(tmp), batches=qm.plan_batches(items))
+            c1 = q.claim_next_eligible(now=0)
+            q.on_terminal_event(c1["attempt_id"], outcome="completed", result={}, now=1)
+            self.assertFalse(q.reconcile_lineage_slices("B001")["ok"])
+            q._persist_accepted_slice("B001", items[0], batch_id="B001", attempt_id="retry-1", coverage={"topics": ["T1"]}, now=2)
+            self.assertEqual(q.accepted_slices["B001"]["S1"]["coverage"], {"topics": ["T1"]})
+            self.assertTrue(q.reconcile_lineage_slices("B001")["ok"])
+            # Once non-empty coverage is accepted, later overwrites are ignored.
+            q._persist_accepted_slice("B001", items[0], batch_id="B001", attempt_id="retry-2", coverage={"topics": ["ROGUE"]}, now=3)
+            self.assertEqual(q.accepted_slices["B001"]["S1"]["coverage"], {"topics": ["T1"]})
+
+    def test_partial_retry_isolates_slice_keyed_and_marks_unscoped_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            items = [
+                {"id": "S1", "locator": "course.pdf", "role": "course", "page_range": [1, 1], "pages": 1, "group_id": "g1"},
+                {"id": "S2", "locator": "course.pdf", "role": "course", "page_range": [2, 2], "pages": 1, "group_id": "g1"},
+            ]
+            # Slice-keyed result isolates S1 without leaking rejected S2.
+            q1 = qm.DispatchQueue(Path(tmp) / "keyed", batches=qm.plan_batches(items))
+            c1 = q1.claim_next_eligible(now=0)
+            q1.on_terminal_event(
+                c1["attempt_id"], outcome="completed",
+                result={"S1": {"topics": ["T1"]}, "S2": {"topics": ["BAD_S2"]}}, now=1,
+                validate_fn=lambda _ev: {"ok": False, "accepted_slices": ["S1"], "rejected_slices": {"S2": "bad"}},
+            )
+            self.assertEqual(q1.accepted_slices["B001"]["S1"]["coverage"], {"topics": ["T1"]})
+
+            # Unstructured multi-slice result preserves S1 (F4) and tags coverage_scope="batch_unscoped".
+            q2 = qm.DispatchQueue(Path(tmp) / "unscoped", batches=qm.plan_batches(items))
+            c2 = q2.claim_next_eligible(now=0)
+            q2.on_terminal_event(
+                c2["attempt_id"], outcome="completed",
+                result={"topics": ["T1", "UNVERIFIED_S2"]}, now=1,
+                validate_fn=lambda _ev: {"ok": False, "accepted_slices": ["S1"], "rejected_slices": {"S2": "bad"}},
+            )
+            self.assertEqual(q2.accepted_slices["B001"]["S1"]["coverage"], {"topics": ["T1", "UNVERIFIED_S2"]})
+            self.assertEqual(q2.accepted_slices["B001"]["S1"]["coverage_scope"], "batch_unscoped")
+
     def test_first_attempt_records_accepted_coverage(self):
         with tempfile.TemporaryDirectory() as tmp:
             items = [{"id": sid, "locator": "course.pdf", "role": "course",

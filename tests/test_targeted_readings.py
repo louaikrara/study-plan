@@ -299,6 +299,9 @@ class TestLegacyReadIdentityCompatibility(unittest.TestCase):
             self.assertEqual(rebuilt["task_id_map"]["read:binary_rep"], "T07")
             self.assertEqual(rebuilt["task_id_map"][read_task["task_key"]], "T07")
 
+            from tests.publication_fixture import seed_legacy_study_plan
+
+            seed_legacy_study_plan(root, prev_plan)
             review_for_publication(root, rebuilt)
             pub = checklist.publish_module_outputs(
                 root,
@@ -588,7 +591,7 @@ class TestReadingMinimalityReviewFlow(unittest.TestCase):
                         {"without_it": "Cannot perform division by two", "needed_by_task_ids": ["T99"]}):
                 with self.subTest(bad=bad):
                     cm["topics"][0]["passages"][0]["justification"] = bad
-                    plan = synthesis.build_study_plan(products, course_map=cm, profile=profile)
+                    plan = synthesis.build_study_plan(products, course_map=cm, profile=profile, root=root, write=True)
                     self.assertTrue(plan["reading_justifications"]["T01"]["requires_resolution"])
                     with self.assertRaisesRegex(review_flow.ReviewerValidationError, "T01"):
                         review_flow.record_adjudication(root, review_output=review, decisions=[], draft=plan)
@@ -623,19 +626,21 @@ class TestReadingMinimalityReviewFlow(unittest.TestCase):
             self.assertEqual(code, 1)
             self.assertFalse(result["clean_review"])
             self.assertEqual(len(result["missing_reading_minimality_checks"]), 3)
-            with self.assertRaisesRegex(review_flow.ReviewerValidationError, "reading_minimality"):
+            with self.assertRaisesRegex(review_flow.ReviewerValidationError, "audits"):
                 review_flow.record_adjudication(root, review_output=review, decisions=[], draft={"study_plan": plan})
             review["reading_minimality_audit"] = {"shorten_passage": "T01 needs both division examples"}
             self.assertEqual(validate("--draft", json.dumps(plan))[0], 1)
-            with self.assertRaisesRegex(review_flow.ReviewerValidationError, "replace_with_tighter_passage"):
+            with self.assertRaisesRegex(review_flow.ReviewerValidationError, "audits"):
                 review_flow.record_adjudication(root, review_output=review, decisions=[], budget_free=True)
 
             # A bundle can carry simplified mode even if the supplied draft omitted it.
             bundle = {"planning_mode": "simplified", "draft": {"tasks": [{"kind": "read", "id": "T01"}]}}
             subject_state.atomic_write_json(root / ".exam-prep/planning/reviewer-bundle.json", bundle)
             self.assertEqual(validate()[0], 1)
+            from tests.publication_fixture import FIVE_AUDITS
             no_reads = {"planning_mode": "simplified", "tasks": [{"kind": "td_tp", "id": "T01"}]}
             del review["reading_minimality_audit"]
+            review["audits"] = FIVE_AUDITS
             self.assertEqual(validate("--draft", json.dumps(no_reads))[0], 0)
 
     def test_end_to_end_reviewer_bundle_includes_justifications_and_reading_minimality(self) -> None:

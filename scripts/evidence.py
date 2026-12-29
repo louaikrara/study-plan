@@ -1516,9 +1516,18 @@ def evidence_schema_digest() -> str:
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
 
+def _question_overlaps_bounds(question: dict[str, Any], bounds: list[int]) -> bool:
+    if not bounds:
+        return True
+    q_pages = _extract_pages(question)
+    if q_pages is None:
+        return True
+    return not (q_pages[1] < bounds[0] or q_pages[0] > bounds[1])
+
+
 def _evidence_slices(coverage, byte_hashes, question_bank):
     schema = evidence_schema_digest()
-    slices = {}
+    slices: dict[str, dict[str, Any]] = {}
     for span in coverage["span_dispositions"]:
         locator = span["source"]
         if not locator:
@@ -1526,14 +1535,24 @@ def _evidence_slices(coverage, byte_hashes, question_bank):
         pages = _span_pages(span)
         bounds = [min(pages), max(pages)] if pages else []
         sid = f"{locator}#p{bounds[0]}-{bounds[1]}" if bounds else f"{locator}#full"
-        topics = {topic for question in question_bank if question.get("source_locator") == locator
-                  for topic in question.get("topic_ids") or []}
-        slices[sid] = {
-            "slice_id": sid, "locator": locator, "page_range": bounds,
-            "content_hash": byte_hashes.get(locator), "schema_digest": schema,
-            "verified": bool(span["verified"] and byte_hashes.get(locator)),
-            "topic_ids": sorted(topics),
+        topics = {
+            topic
+            for question in question_bank
+            if question.get("source_locator") == locator and _question_overlaps_bounds(question, bounds)
+            for topic in question.get("topic_ids") or []
         }
+        cur_verified = bool(span["verified"] and byte_hashes.get(locator))
+        existing = slices.get(sid)
+        if existing is not None:
+            existing["verified"] = bool(existing["verified"] and cur_verified)
+            existing["topic_ids"] = sorted(set(existing["topic_ids"]) | topics)
+        else:
+            slices[sid] = {
+                "slice_id": sid, "locator": locator, "page_range": bounds,
+                "content_hash": byte_hashes.get(locator), "schema_digest": schema,
+                "verified": cur_verified,
+                "topic_ids": sorted(topics),
+            }
     return list(slices.values())
 
 
