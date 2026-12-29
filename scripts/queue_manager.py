@@ -15,8 +15,9 @@ from pathlib import Path
 from typing import Any, Callable
 
 try:
-    from scripts import subject_state
+    from scripts import intake, subject_state
 except ImportError:
+    import intake
     import subject_state
 
 QUEUE_FILENAME = "queue.json"
@@ -31,21 +32,6 @@ _SPENDING_TIER_ORDER: dict[str, int] = {
     "included": 0,
     "new_paid_approved": 1,
     "paid": 1,
-}
-_REASONING_TIER_ORDER: dict[str, int] = {
-    "low": 0,
-    "medium": 1,
-    "high": 2,
-    "xhigh": 3,
-    "max": 3,
-}
-_EFFORT_RANK: dict[str, int] = {
-    "minimal": 0,
-    "low": 1,
-    "medium": 2,
-    "high": 3,
-    "xhigh": 4,
-    "max": 4,
 }
 _VISUAL_ESCALATION_REASONS: frozenset[str] = frozenset({
     "visual_uncertainty",
@@ -282,15 +268,6 @@ def _validate_approved_models(approved_models: list[dict[str, Any]] | None) -> l
     return cleaned
 
 
-def _normalize_effort_key(raw: Any) -> str:
-    cleaned = str(raw or "").strip().casefold().replace("-", "_").replace(" ", "_")
-    if cleaned in {"x_high", "extra_high"}:
-        return "xhigh"
-    if cleaned == "maximum":
-        return "max"
-    return cleaned
-
-
 @dataclass(frozen=True)
 class _EscalationDecision:
     role: str | None = None
@@ -299,18 +276,18 @@ class _EscalationDecision:
     disclosure: str | None = None
 
 
-def _model_strength_key(cfg: dict[str, Any]) -> tuple[int, int, int]:
+def _model_strength_key(cfg: dict[str, Any], visual: bool) -> tuple[int, int, int]:
     return (
-        int(cfg.get("vision") is True),
-        _REASONING_TIER_ORDER.get(str(cfg.get("reasoning_tier") or "").strip().casefold(), -1),
-        _EFFORT_RANK.get(_normalize_effort_key(cfg.get("effort")), -1),
+        int(visual and cfg.get("vision") is True),
+        intake.reasoning_rank(cfg.get("reasoning_tier")),
+        intake.effort_rank(cfg.get("effort")),
     )
 
 
-def _is_stronger(candidate: dict[str, Any], current: dict[str, Any] | None) -> bool:
+def _is_stronger(candidate: dict[str, Any], current: dict[str, Any] | None, visual: bool) -> bool:
     return bool(current and
                 (candidate["provider"], candidate["model_id"]) != (current["provider"], current["model_id"])
-                and _model_strength_key(candidate) > _model_strength_key(current))
+                and _model_strength_key(candidate, visual) > _model_strength_key(current, visual))
 
 
 def sanitize_provider_usage(raw: Any) -> dict[str, Any] | None:
@@ -1621,7 +1598,7 @@ def _parse_event(
             "attempt_id": event_or_attempt_id.get("attempt_id"),
             "outcome": ev_type,
             "result": copy.deepcopy(ev_result),
-            "coverage": copy.deepcopy(coverage if coverage is not None else ev_payload.get("coverage")),
+            "coverage": copy.deepcopy(coverage if coverage is not None else event_or_attempt_id.get("coverage", ev_payload.get("coverage"))),
             "event_id": str(ev_id) if ev_id is not None else None,
             "replayed": bool(replayed or event_or_attempt_id.get("replayed", False)),
             "usage": _extract_event_usage(usage, event_or_attempt_id, ev_payload, ev_result),
@@ -2438,6 +2415,7 @@ class DispatchQueue:
         attempt_id: str,
         *,
         partial_info: dict[str, Any],
+        event_coverage: Any,
         now: float | None,
     ) -> tuple[str, list[str], list[str]]:
         batch_id = str(batch["batch_id"])
@@ -2445,7 +2423,9 @@ class DispatchQueue:
         accepted_ids: list[str] = []
         for it in partial_info["accepted_items"]:
             sid = self._slice_item_id(it)
-            cov = self._lookup_accepted_coverage(partial_info["accepted_coverage"], it, sid)
+            cov = self._lookup_accepted_coverage(
+                partial_info["accepted_coverage"], it, sid, default=event_coverage,
+            )
             self._persist_accepted_slice(
                 lineage_id,
                 it,
@@ -2534,9 +2514,11 @@ class DispatchQueue:
             sid for sid in bucket if sid not in expected_ids
         )
         slices = [copy.deepcopy(bucket[sid]) for sid in ordered_ids]
-        missing_ids = [sid for sid in expected_ids if sid not in bucket]
+        missing_ids = [sid for sid in expected_ids if not bucket.get(sid, {}).get("coverage")]
         page_sets: dict[str, set[int]] = {}
         for rec in slices:
+            if not rec.get("coverage"):
+                continue
             loc = rec.get("locator")
             pr = rec.get("page_range")
             if isinstance(loc, str) and loc and isinstance(pr, list) and len(pr) == 2:
@@ -2691,8 +2673,8 @@ class DispatchQueue:
                 continue
             if eff_role in RETIRED_WORKER_ROLES:
                 continue
-            if _is_stronger(cfg, current_assignment):
-                candidates.append((_model_strength_key(cfg), eff_role, cfg))
+            if _is_stronger(cfg, current_assignment, visual_hint):
+                candidates.append((_model_strength_key(cfg, visual_hint), eff_role, cfg))
         if not candidates:
             return (None, None)
         candidates.sort(key=lambda item: item[0], reverse=True)
@@ -2751,14 +2733,15 @@ class DispatchQueue:
                 return reject("unapproved_model", f"model '{provider}/{model}' is not approved in the intake profile.")
             effort = target_assignment.get("effort")
             cfg = next((entry for entry in matches if effort is None or
-                        _normalize_effort_key(entry.get("effort")) == _normalize_effort_key(effort)), None)
+                        intake.efforts_equal(entry.get("effort"), effort)), None)
             if cfg is None:
                 return reject("unapproved_effort", f"effort {effort!r} is not approved for '{provider}/{model}'.")
         if error := self._spending_violation(cfg):
             return reject("unapproved_spending_tier", error)
         if cfg["provider"] in (self.blockers.get("missing_grants") or []):
             return reject("missing_sharing_grant", f"provider {cfg['provider']!r} lacks a data-sharing grant.")
-        if not _is_stronger(cfg, current_assignment):
+        visual_hint = _normalize_worker_role_name(reason) in _VISUAL_ESCALATION_REASONS
+        if not _is_stronger(cfg, current_assignment, visual_hint):
             return reject("not_stronger_than_current", "the approved target is not stronger than the current model.")
         if role is None:
             visual = _normalize_worker_role_name(reason) in _VISUAL_ESCALATION_REASONS
@@ -3088,6 +3071,7 @@ class DispatchQueue:
                     batch,
                     attempt_id,
                     partial_info=partial_info,
+                    event_coverage=ev["coverage"] or ev["result"],
                     now=now,
                 )
                 esc_meta = self._apply_auto_escalation(
@@ -3130,24 +3114,23 @@ class DispatchQueue:
                 attempt["late_archived"] = True
             else:
                 batch["status"] = "accepted"
-                cov_payload = ev["coverage"] if ev["coverage"] is not None else ev["result"]
+                cov_payload = ev["coverage"] or ev["result"]
                 batch["coverage"] = cov_payload
                 batch["measured_elapsed"] = attempt.get("measured_elapsed")
-                if batch.get("lineage_id") is not None or lineage_id in self.accepted_slices:
-                    accepted_cov = partial_info["accepted_coverage"] if partial_info else {}
-                    for it in batch.get("items") or []:
-                        if not isinstance(it, dict):
-                            continue
-                        sid = self._slice_item_id(it)
-                        item_cov = self._lookup_accepted_coverage(accepted_cov, it, sid, default=cov_payload)
-                        self._persist_accepted_slice(
-                            lineage_id,
-                            it,
-                            batch_id=batch_id,
-                            attempt_id=attempt_id,
-                            coverage=item_cov,
-                            now=now,
-                        )
+                accepted_cov = partial_info["accepted_coverage"] if partial_info else {}
+                for it in batch.get("items") or []:
+                    if not isinstance(it, dict):
+                        continue
+                    sid = self._slice_item_id(it)
+                    item_cov = self._lookup_accepted_coverage(accepted_cov, it, sid, default=cov_payload)
+                    self._persist_accepted_slice(
+                        lineage_id,
+                        it,
+                        batch_id=batch_id,
+                        attempt_id=attempt_id,
+                        coverage=item_cov,
+                        now=now,
+                    )
                 self.reconciliation_queue.append({
                     "attempt_id": attempt_id,
                     "batch_id": batch_id,

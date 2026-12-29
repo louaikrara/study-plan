@@ -84,6 +84,18 @@ class TestApprovedAdaptiveEscalation(unittest.TestCase):
                 queue.claim_next_eligible(now=0)
             self.assertEqual(queue.report()["attempts"], [])
 
+    def test_searchable_exam_does_not_trade_reasoning_for_vision(self):
+        roles = _make_role_assignments()
+        roles["difficult_scan"].update(reasoning_tier="low", effort="low")
+        with tempfile.TemporaryDirectory() as tmp:
+            queue = qm.DispatchQueue(Path(tmp), role_assignments=roles, batches=qm.plan_batches([
+                {"id": "S1", "locator": "exam.pdf", "role": "exam", "pages": 1},
+            ]))
+            self.assertFalse(queue.escalate_slice("B001", reason="repeated_failure")["escalated"])
+
+    def test_extra_high_effort_alias(self):
+        self.assertEqual(intake.match_supported_effort(["extra high"], "xhigh"), "extra high")
+
     def test_only_approved_capabilities_can_justify_a_promotion(self) -> None:
         roles = _make_role_assignments()
         roles["difficult_scan"]["approved"] = False

@@ -1499,6 +1499,44 @@ def _prompt_fingerprint(sq: dict[str, Any]) -> tuple[str, str, str]:
     return (" ".join(tokens), tech, action)
 
 
+def evidence_schema_digest() -> str:
+    """Fingerprint the versioned Stage 1 contract used by evidence extraction."""
+    contract = {
+        "version": EVIDENCE_SCHEMA_VERSION,
+        "records": STAGE1_RECORD_TYPES,
+        "dispositions": sorted(VALID_SPAN_DISPOSITIONS),
+        "scope": sorted(VALID_SCOPE_VALUES),
+        "exposure": sorted(VALID_EXPOSURE_STATES),
+        "confidence": sorted(VALID_CONFIDENCE_LABELS),
+        "audit": sorted(VALID_AUDIT_STATUSES),
+        "relationships": sorted(DOCUMENT_RELATIONSHIP_KINDS),
+        "similarity": sorted(QUESTION_SIMILARITY_KINDS),
+    }
+    encoded = json.dumps(contract, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def _evidence_slices(coverage, byte_hashes, question_bank):
+    schema = evidence_schema_digest()
+    slices = {}
+    for span in coverage["span_dispositions"]:
+        locator = span["source"]
+        if not locator:
+            continue
+        pages = _span_pages(span)
+        bounds = [min(pages), max(pages)] if pages else []
+        sid = f"{locator}#p{bounds[0]}-{bounds[1]}" if bounds else f"{locator}#full"
+        topics = {topic for question in question_bank if question.get("source_locator") == locator
+                  for topic in question.get("topic_ids") or []}
+        slices[sid] = {
+            "slice_id": sid, "locator": locator, "page_range": bounds,
+            "content_hash": byte_hashes.get(locator), "schema_digest": schema,
+            "verified": bool(span["verified"] and byte_hashes.get(locator)),
+            "topic_ids": sorted(topics),
+        }
+    return list(slices.values())
+
+
 def reconcile_stage2(
     stage1_returns: list[dict[str, Any]],
     *,
@@ -2332,6 +2370,7 @@ def reconcile_stage2(
         "schema_version": EVIDENCE_SCHEMA_VERSION,
         "stage": 2,
         "raw_returns": raw_returns,
+        "evidence_slices": _evidence_slices(coverage, byte_hashes, question_bank),
         "source_groups": source_groups,
         "assessments": canonical_assessments,
         "exercises": canonical_exercises,

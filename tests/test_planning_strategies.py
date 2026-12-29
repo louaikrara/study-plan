@@ -905,7 +905,8 @@ class TestBudgetFreePlanningAndReviewFlow(unittest.TestCase):
                 )
 
             # 3. Interactive gates block reviewer bundle until draft gate is approved
-            intake.init_approval_gates(root, execution="interactive", revision=1)
+            from tests.publication_fixture import init_legacy_gates
+            init_legacy_gates(root, execution="interactive", revision=1)
             for stage in ("intake", "course_map", "evidence_synthesis"):
                 intake.approve_gate(root, stage, revision=1)
 

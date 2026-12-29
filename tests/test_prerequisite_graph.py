@@ -140,6 +140,32 @@ def _make_chain_fixture(root: Path) -> tuple[dict, dict, dict]:
 
 
 class TestPrerequisiteGraph(unittest.TestCase):
+    def test_direct_write_persists_graph_before_task_ids_and_rolls_back(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            course, products, profile = _make_chain_fixture(root)
+            observed = []
+
+            class TaskIds(dict):
+                def items(self):
+                    observed.append(synthesis.load_prerequisite_graph(root))
+                    return super().items()
+
+            synthesis.build_study_plan(products, course_map=course, profile=profile,
+                                       root=root, write=True, task_id_map=TaskIds({"unused": "T99"}))
+            self.assertTrue(observed)
+            self.assertEqual(observed[0]["targets"]["study_tasks"], [])
+            last_good = synthesis.load_prerequisite_graph(root)
+
+            class BrokenIds(dict):
+                def items(self):
+                    raise ValueError("invalid task IDs")
+
+            with self.assertRaisesRegex(ValueError, "invalid task IDs"):
+                synthesis.build_study_plan(products, course_map=course, profile=profile,
+                                           root=root, write=True, task_id_map=BrokenIds())
+            self.assertEqual(synthesis.load_prerequisite_graph(root), last_good)
+
     def test_valid_recursive_chain_persists_before_study_plan_drafting(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

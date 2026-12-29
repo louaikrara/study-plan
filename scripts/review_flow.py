@@ -24,6 +24,10 @@ REVIEW_FLOW_SCHEMA_VERSION = "1.2.0"
 SEMANTIC_DIGEST_SCHEMA_VERSION = "1.0.0"
 PLANNING_PROFILE_FIELDS: tuple[str, ...] = (
     "exam_guidance",
+    "scope_topics",
+    "exam_format",
+    "professor_messages",
+    "instructor_continuity",
     "excluded",
     "exclusions",
     "mastered_topics",
@@ -1748,12 +1752,29 @@ def prepare_reviewer_bundle(
         review_instructions["reading_minimality_audit"] = rm_instructions
 
     has_disk_profile, has_disk_synthesis = _persisted_review_inputs(canonical_root)
+    state_dir = canonical_root / subject_state.STATE_DIR_NAME
+    if has_disk_profile:
+        student_requirements = _load_json_strict(state_dir / "student-profile.json", "student-profile.json")
+        if not isinstance(student_requirements, dict):
+            raise ReviewerBundleError("Invalid persisted student profile.")
+    digest_products = evidence_products
+    if has_disk_synthesis:
+        digest_products = {
+            path.relative_to(canonical_root).as_posix(): _load_json_strict(path, path.name)
+            for path in sorted((state_dir / "synthesis").glob("*.json"))
+        }
+        names = {filename: name for name, filename in synthesis.SYNTHESIS_FILENAMES.items()}
+        evidence_products = {
+            names.get(Path(rel).name, rel): value for rel, value in digest_products.items()
+        }
     reviewed_digests = compute_semantic_digests(
-        canonical_root,
-        study_plan=sanitized_draft,
-        profile=None if has_disk_profile else student_requirements,
-        synthesis_artifacts=None if has_disk_synthesis else evidence_products,
+        canonical_root, study_plan=sanitized_draft,
+        profile=student_requirements, synthesis_artifacts=digest_products,
     )
+    if has_disk_profile:
+        reviewed_digests["sources"]["profile"] = "disk"
+    if has_disk_synthesis:
+        reviewed_digests["sources"]["synthesis"] = "disk"
 
     bundle: dict[str, Any] = {
         "schema_version": REVIEW_FLOW_SCHEMA_VERSION,
@@ -2471,7 +2492,10 @@ def record_adjudication(
                 drift=[{"artifact": "semantic_artifact", "reason": str(exc)}],
             )
         raise ReviewerValidationError([str(exc)]) from exc
-    if _requires_digests(bundle_doc) and bundle_doc.get("reviewed_digests") is None:
+    strict_review = _requires_five_audits(canonical_root, context, explicit=require_five_audits)
+    if (strict_review and baseline_digests is None) or (
+        _requires_digests(bundle_doc) and bundle_doc.get("reviewed_digests") is None
+    ):
         digest_drift.append({"artifact": "reviewed_digests", "reason": "missing_reviewed_digests"})
     auto_invalidated = bool(digest_drift)
 
@@ -2491,14 +2515,7 @@ def record_adjudication(
             _invalidate_for_digest_drift(canonical_root, current_revision=revision, drift=digest_drift)
         raise ReviewerValidationError([str(exc)]) from exc
     is_budget_free = budget_free or _simplified(context)
-    five_audits_required = _requires_five_audits(
-        canonical_root,
-        context,
-        explicit=require_five_audits,
-        include_planning_files=True,
-        include_bundle=True,
-        include_decisions=False,
-    )
+    five_audits_required = strict_review
     validated = validate_reviewer_output(
         review_output,
         draft=context,

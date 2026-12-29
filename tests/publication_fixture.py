@@ -110,6 +110,24 @@ FIVE_AUDITS = {
 }
 
 
+def init_legacy_gates(root, **kwargs):
+    """Reproduce the persisted approvals of a pre-Track-3 subject."""
+    state = intake.init_approval_gates(root, **kwargs)
+    for key in ("requires_five_audits", "requires_prerequisite_graph", "requires_selection_rationale"):
+        state.pop(key, None)
+    (root / ".exam-prep/state.json").write_text(json.dumps(state), encoding="utf-8")
+
+
+def record_review_baseline(root, plan, revision):
+    planning = root / ".exam-prep/planning"
+    planning.mkdir(parents=True, exist_ok=True)
+    (planning / "reviewer-bundle.json").write_text(json.dumps({
+        "revision": revision,
+        "draft": plan,
+        "reviewed_digests": review_flow.compute_semantic_digests(root, study_plan=plan),
+    }), encoding="utf-8")
+
+
 def review_for_publication(root, plan):
     base = root / ".exam-prep"
     state = base / "state.json"
@@ -154,6 +172,8 @@ def review_for_publication(root, plan):
                 if state_doc.get("execution") == "interactive":
                     for stage in ("draft", "adjudicated_plan", "checklists"):
                         intake.approve_gate(root, stage, revision=revision, note="fixture re-review")
+    # Model the independent review that precedes adjudication in publication fixtures.
+    record_review_baseline(root, plan, revision)
     review_flow.record_adjudication(
         root, draft=plan, review_output={"findings": [], "audits": FIVE_AUDITS, "reading_minimality_audit": READING_AUDIT, "checked_evidence": [
             {"target": "Inheritance", "ref": "Course 03", "check": "Reading precedes practice"}

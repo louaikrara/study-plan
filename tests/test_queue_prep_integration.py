@@ -482,6 +482,31 @@ class PreparedSliceDispatchAndDedupTests(unittest.TestCase):
 
 
 class SliceLevelRetryAndReconciliationTests(unittest.TestCase):
+    def test_empty_result_cannot_certify_slice_coverage(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            items = [{"id": "S1", "locator": "course.pdf", "role": "course",
+                      "page_range": [1, 1], "pages": 1}]
+            queue = qm.DispatchQueue(Path(tmp), batches=qm.plan_batches(items))
+            claim = queue.claim_next_eligible(now=0)
+            queue.on_terminal_event(claim["attempt_id"], outcome="completed", now=1)
+            lineage = queue.reconcile_lineage_slices("B001")
+            self.assertFalse(lineage["ok"])
+            self.assertEqual(lineage["covered_pages"], {})
+
+    def test_first_attempt_records_accepted_coverage(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            items = [{"id": sid, "locator": "course.pdf", "role": "course",
+                      "page_range": [i, i], "pages": 1, "group_id": "g1"} for i, sid in enumerate(("S1", "S2"), 1)]
+            queue = qm.DispatchQueue(Path(tmp), batches=qm.plan_batches(items))
+            claim = queue.claim_next_eligible(now=0)
+            queue.on_terminal_event(
+                {"attempt_id": claim["attempt_id"], "event_type": "completed",
+                 "result": {"topics": ["T1"]}}, now=1,
+                validate_fn=lambda _: {"ok": True, "accepted_slices": ["S1", "S2"]})
+            lineage = queue.reconcile_lineage_slices("B001")
+            self.assertTrue(lineage["ok"])
+            self.assertEqual(len(lineage["slices"]), 2)
+
     def test_partial_validation_persists_accepted_slices_and_retries_only_missing_or_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -513,7 +538,7 @@ class SliceLevelRetryAndReconciliationTests(unittest.TestCase):
 
             # Attempt 1: S1 valid, S2 rejected, S3 missing.
             c1 = q.dispatch_available(spawn_fn=spawn_fn, now=clock.now)[0]
-            host.complete(c1["attempt_id"], result={"slices": ["S1"]}, delay=0.0)
+            host.complete(c1["attempt_id"], result={"topics": ["T1"]}, delay=0.0)
             ev1 = [e for e in host.poll_events() if e.event_type == "completed"][0]
             rec1 = q.on_terminal_event(
                 ev1,
@@ -524,7 +549,6 @@ class SliceLevelRetryAndReconciliationTests(unittest.TestCase):
                     "accepted_slices": ["S1"],
                     "rejected_slices": {"S2": "invalid citation"},
                     "missing_slices": ["S3"],
-                    "accepted_coverage": {"S1": {"topics": ["T1"]}},
                 },
             )
             self.assertTrue(rec1["released"])

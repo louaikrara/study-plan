@@ -1831,19 +1831,7 @@ def build_run_report(
     return report
 
 
-def evidence_schema_digest() -> str:
-    """Fingerprint the versioned Stage 1 contract used by evidence extraction."""
-    return review_flow.semantic_sha256({
-        "version": evidence.EVIDENCE_SCHEMA_VERSION,
-        "records": evidence.STAGE1_RECORD_TYPES,
-        "dispositions": sorted(evidence.VALID_SPAN_DISPOSITIONS),
-        "scope": sorted(evidence.VALID_SCOPE_VALUES),
-        "exposure": sorted(evidence.VALID_EXPOSURE_STATES),
-        "confidence": sorted(evidence.VALID_CONFIDENCE_LABELS),
-        "audit": sorted(evidence.VALID_AUDIT_STATUSES),
-        "relationships": sorted(evidence.DOCUMENT_RELATIONSHIP_KINDS),
-        "similarity": sorted(evidence.QUESTION_SIMILARITY_KINDS),
-    })
+evidence_schema_digest = evidence.evidence_schema_digest
 
 
 def _derive_current_slices(
@@ -1870,7 +1858,9 @@ def _derive_current_slices(
         if not (old_file_hash and new_file_hash and old_file_hash == new_file_hash):
             cs["content_hash"] = new_file_hash or None
         curr_slices.append(cs)
-    for loc in sorted(curr_files.keys() - covered_locs):
+    # Only newly discovered files need synthetic slices. Existing files outside
+    # Stage 2 (e.g. course maps) have no prior extraction to revalidate.
+    for loc in sorted(curr_files.keys() - covered_locs - prev_files.keys() - set(renames.values())):
         entry = curr_files[loc]
         curr_slices.append({
             "slice_id": f"{entry.get('source_id') or loc}#full",

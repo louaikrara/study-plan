@@ -70,6 +70,8 @@ _EFFORT_ALIASES: dict[str, str] = {
     "x-high": "xhigh",
     "x_high": "xhigh",
     "extra_high": "xhigh",
+    "extra high": "xhigh",
+    "x high": "xhigh",
     "extra-high": "xhigh",
     "maximum": "max",
 }
@@ -352,7 +354,7 @@ def _build_model_catalog(capabilities: dict[str, Any]) -> list[dict[str, Any]]:
         model_id = str(raw.get("model_id", ""))
         display_name = str(raw.get("display_name") or model_id)
         cost_tier = _normalize_tier(raw.get("cost_tier"), _COST_TIER_ORDER)
-        reasoning_tier = _normalize_tier(raw.get("reasoning_tier"), _REASONING_TIER_ORDER)
+        reasoning_tier = _normalize_tier(normalize_effort_label(str(raw.get("reasoning_tier"))), _REASONING_TIER_ORDER)
         if reasoning_tier is None:
             reasoning_tier = cost_tier
         vision = raw.get("vision") if isinstance(raw.get("vision"), bool) else None
@@ -380,6 +382,14 @@ def _build_model_catalog(capabilities: dict[str, Any]) -> list[dict[str, Any]]:
 def normalize_effort_label(value: str) -> str:
     cleaned = value.strip().casefold()
     return _EFFORT_ALIASES.get(cleaned, cleaned)
+
+
+def reasoning_rank(value: Any) -> int:
+    return _REASONING_TIER_ORDER.get(normalize_effort_label(str(value)), -1)
+
+
+def effort_rank(value: Any) -> int:
+    return _EFFORT_LADDER_RANK.get(normalize_effort_label(str(value)), -1)
 
 
 def efforts_equal(first: Any, second: Any) -> bool:
@@ -2957,6 +2967,9 @@ def init_approval_gates(
         current_gate = None
 
     state["execution"] = execution
+    state["requires_five_audits"] = True
+    state["requires_prerequisite_graph"] = True
+    state["requires_selection_rationale"] = True
     state["approvals"] = approvals
     state["gate_revision"] = revision
     state["current_gate"] = current_gate

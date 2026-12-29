@@ -9,6 +9,7 @@ import unittest
 from pathlib import Path
 
 from scripts import intake, review_flow, subject_state
+from tests.publication_fixture import init_legacy_gates, record_review_baseline
 from tests.sim_host import FakeClock, SimulatedHost
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -554,7 +555,7 @@ def make_complete_draft(**overrides: object) -> dict:
 
 class TestReviewerBundle(unittest.TestCase):
     def _init_approved_draft_gate(self, root: Path, *, execution: str = "interactive", revision: int = 1) -> None:
-        intake.init_approval_gates(root, execution=execution, revision=revision)
+        init_legacy_gates(root, execution=execution, revision=revision)
         if execution == "interactive":
             for stage in ("intake", "course_map", "evidence_synthesis", "draft"):
                 intake.approve_gate(root, stage, revision=revision)
@@ -563,7 +564,7 @@ class TestReviewerBundle(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "subj"
             root.mkdir()
-            intake.init_approval_gates(root, execution="interactive", revision=1)
+            init_legacy_gates(root, execution="interactive", revision=1)
             intake.approve_gate(root, "intake", revision=1)
             intake.approve_gate(root, "course_map", revision=1)
             intake.approve_gate(root, "evidence_synthesis", revision=1)
@@ -793,7 +794,7 @@ class TestAdjudication(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "subj"
             root.mkdir()
-            intake.init_approval_gates(root, execution="interactive", revision=1)
+            init_legacy_gates(root, execution="interactive", revision=1)
             for stage in ("intake", "course_map", "evidence_synthesis", "draft"):
                 intake.approve_gate(root, stage, revision=1)
 
@@ -966,7 +967,7 @@ class TestRevisionGatesAndFinalCheckRouting(unittest.TestCase):
             good_mob.write_text("Good rev 0 mobile\n", encoding="utf-8")
             snapshots = {p: p.read_bytes() for p in (good_plan, good_check, good_mob)}
 
-            intake.init_approval_gates(root, execution="interactive", revision=1)
+            init_legacy_gates(root, execution="interactive", revision=1)
             for stage in ("intake", "course_map", "evidence_synthesis", "draft"):
                 intake.approve_gate(root, stage, revision=1)
 
@@ -1100,7 +1101,7 @@ class TestRevisionGatesAndFinalCheckRouting(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "subj"
             root.mkdir()
-            intake.init_approval_gates(root, execution="autonomous", revision=1)
+            init_legacy_gates(root, execution="autonomous", revision=1)
             clock = FakeClock()
             host = SimulatedHost(make_capabilities(), clock=clock)
 
@@ -1473,7 +1474,7 @@ class TestFiveMandatoryAudits(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "subj"
             root.mkdir()
-            intake.init_approval_gates(root, execution="interactive", revision=1)
+            init_legacy_gates(root, execution="interactive", revision=1)
             for stage in ("intake", "course_map", "evidence_synthesis", "draft"):
                 intake.approve_gate(root, stage, revision=1)
 
@@ -1553,7 +1554,7 @@ class TestFiveMandatoryAudits(unittest.TestCase):
             root = Path(tmp) / "subj"
             root.mkdir()
             state_dir = subject_state.ensure_state_dir(root)
-            intake.init_approval_gates(root, execution="interactive", revision=1)
+            init_legacy_gates(root, execution="interactive", revision=1)
             for stage in ("intake", "course_map", "evidence_synthesis", "draft", "adjudicated_plan", "checklists"):
                 intake.approve_gate(root, stage, revision=1)
 
@@ -1587,6 +1588,7 @@ class TestFiveMandatoryAudits(unittest.TestCase):
             }
             base_ev = [{"target": "T01", "ref": "Course 01 p. 1-2", "check": "verified passage precedes T02"}]
 
+            record_review_baseline(root, plan, 1)
             # 1. Missing audits blocks adjudication approval.
             with self.assertRaisesRegex(review_flow.ReviewerValidationError, "audits"):
                 review_flow.record_adjudication(
@@ -1667,6 +1669,7 @@ class TestFiveMandatoryAudits(unittest.TestCase):
             passing_audits["minimality"]["checks"]["shorten_passage"]["evidence"] = [
                 {"target": "T01", "ref": "Course 01 p. 1-2", "check": "both pages required for T02"},
             ]
+            record_review_baseline(root, plan, 2)
             approved = review_flow.record_adjudication(
                 root,
                 review_output={"findings": [], "checked_evidence": base_ev, "audits": passing_audits},
@@ -1761,7 +1764,7 @@ class TestFiveMandatoryAudits(unittest.TestCase):
             lroot = Path(tmp_legacy) / "legacy"
             lroot.mkdir()
             lstate_dir = subject_state.ensure_state_dir(lroot)
-            intake.init_approval_gates(lroot, execution="interactive", revision=1)
+            init_legacy_gates(lroot, execution="interactive", revision=1)
             for stage in ("intake", "course_map", "evidence_synthesis", "draft", "adjudicated_plan", "checklists"):
                 intake.approve_gate(lroot, stage, revision=1)
             lprofile = {"execution": "interactive", "final_check_policy": "automatic"}
@@ -1800,7 +1803,7 @@ class TestFiveMandatoryAudits(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "subj"
             root.mkdir()
-            intake.init_approval_gates(root, execution="interactive", revision=1)
+            init_legacy_gates(root, execution="interactive", revision=1)
             for stage in ("intake", "course_map", "evidence_synthesis", "draft"):
                 intake.approve_gate(root, stage, revision=1)
 
@@ -2219,6 +2222,63 @@ class TestSemanticDigestInvalidation(unittest.TestCase):
                 )
             self.assertEqual(subject_state.StateManifest(root).load()["gate_revision"], 2)
 
+    def test_review_inputs_match_persisted_guidance_and_evidence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _, profile, draft, _ = self._approve_full_bundle(root)
+            bundle = review_flow.prepare_reviewer_bundle(
+                root, draft=draft, student_requirements={"scope_topics": "stale"},
+                evidence_products={"frequency_matrix": {"stale": True}}, course_map={},
+                raw_subparts=[], planner_context_id="planner", simplified_planning=True)
+            self.assertEqual(bundle["student_requirements"], profile)
+            self.assertEqual(bundle["evidence_products"]["frequency_matrix"]["total_comparable_exams"], 2)
+
+    def test_unmarked_fresh_draft_requires_planning_artifacts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            intake.init_approval_gates(root, execution="autonomous")
+            draft = {"author_role": "fresh_planner", "planning_mode": "simplified",
+                     "complete": True, "study_plan": {"tasks": [{"id": "T01"}]},
+                     "omissions": [], "tradeoffs": []}
+            with self.assertRaisesRegex(review_flow.ReviewerBundleError, "prerequisite-graph"):
+                review_flow.prepare_reviewer_bundle(
+                    root, draft=draft, student_requirements={}, evidence_products={},
+                    course_map={}, raw_subparts=[], planner_context_id="planner")
+
+    def test_unmarked_plan_still_requires_selection_and_five_audits(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            plan, profile, course, products = self._seed_semantic_workspace(root)
+            planning = root / ".exam-prep/planning"
+            (planning / "study-plan.json").unlink()
+            intake.init_approval_gates(root, execution="autonomous")
+            for key in list(plan):
+                if key.startswith("requires_") or key.endswith("_rel"):
+                    plan.pop(key)
+            draft = {"author_role": "fresh_planner", "planning_mode": "simplified",
+                     "complete": True, "study_plan": plan, "omissions": [], "tradeoffs": []}
+            def dispatch():
+                return review_flow.prepare_reviewer_bundle(
+                    root, draft=draft, student_requirements=profile, evidence_products=products,
+                    course_map=course, raw_subparts=[], planner_context_id="planner")
+            self.assertTrue(dispatch()["requires_five_audits"])
+            (planning / "selection-rationale.json").unlink()
+            with self.assertRaisesRegex(review_flow.ReviewerBundleError, "selection-rationale"):
+                dispatch()
+
+    def test_absent_records_cannot_certify_current_plan(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _, _, draft, adj = self._approve_full_bundle(root)
+            for name in ("decisions", "reviewer-bundle"):
+                (root / ".exam-prep/planning" / (name + ".json")).unlink()
+            result = review_flow.record_adjudication(
+                root, draft=draft, decisions=[], budget_free=True, write=True,
+                review_output={"findings": [], "checked_evidence": adj["checked_evidence"],
+                               "audits": make_five_audits()})
+            self.assertTrue(result["auto_invalidated"])
+            self.assertIsNone(result["reviewed_digests"])
+
     def test_missing_review_digests_cannot_be_replaced_by_adjudication(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -2243,6 +2303,8 @@ class TestSemanticDigestInvalidation(unittest.TestCase):
             ("prerequisite_graph", "planning/prerequisite-graph.json", lambda d: d["nodes"]["topic:TOP01"].update({"label": "Altered node"})),
             ("selection_rationale", "planning/selection-rationale.json", lambda d: d["summary"].update({"notes": "Altered rationale note."})),
             ("synthesis", "synthesis/frequency-matrix.json", lambda d: d["by_topic"]["TOP01"].update({"count": 1})),
+            *((key, "student-profile.json", lambda d, k=key: d.update({k: "changed"}))
+              for key in ("exam_format", "scope_topics", "professor_messages", "instructor_continuity")),
             ("profile_guidance", "student-profile.json", lambda d: d["exam_guidance"].update({"notes": "Open book"})),
             ("profile_excluded", "student-profile.json", lambda d: d.update({"excluded": ["TOP99", "TOP01"]})),
             ("profile_mastered", "student-profile.json", lambda d: d.update({"mastered_topics": ["TOP00", "TOP01"]})),

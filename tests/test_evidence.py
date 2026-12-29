@@ -1102,6 +1102,23 @@ class TestStage2DeduplicationAndAliases(unittest.TestCase):
 
 
 class TestStage2ReclassificationCoverageAndHostB11(unittest.TestCase):
+    def test_stage2_slices_are_reused_on_rescan(self):
+        from scripts import inventory, updates
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "exams/final_2024.pdf"
+            source.parent.mkdir()
+            source.write_bytes(b"%PDF-1.4 test")
+            inv = inventory.scan_inventory(root, write=True)
+            rec = evidence.reconcile_stage2(
+                [_make_stage1_payload()], course_map=self._sample_course_map(),
+                inventory=inv, root=root, write=True)
+            self.assertTrue(rec["evidence_slices"][0]["verified"])
+            updates.rescan_and_plan(root)
+            persisted = json.loads((root / evidence.RECONCILED_REL).read_text())
+            self.assertEqual(persisted["evidence_slices"][0]["status"], "reused_verified")
+
     def test_explicit_syllabus_period_and_assessment_type_survive_reconciliation(self):
         batch = _make_stage1_payload()
         assessment = batch["assessments"][0]

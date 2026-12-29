@@ -5790,25 +5790,48 @@ def build_study_plan(
     owner_role: str = "parent",
 ) -> dict[str, Any]:
     """Build a budget-free progressive two-section study plan (Essential 80/20 + Road to Excellence)."""
-    del strategy  # Retired setting: always ignored in favor of the progressive two-section plan.
-    if write:
-        checkpoints.require_parent_writer(owner_role, "study plan")
-        if root is None:
-            raise ValueError("root is required when write=True")
-
+    del strategy  # Retired setting.
+    options = dict(course_map=course_map, exam_guidance=exam_guidance, profile=profile,
+                   previous_plan=previous_plan, task_id_map=task_id_map, completed_ids=completed_ids,
+                   owner_role=owner_role, root=root, write=write)
     if prerequisite_graph is not None:
         validate_prerequisite_graph(prerequisite_graph, raise_on_error=True)
-    if write and root is not None:
-        # Validate the pre-draft prerequisite graph before drafting without clobbering last-known-good state on failure.
-        build_prerequisite_graph(
-            synthesis_products,
-            course_map=course_map,
-            exam_guidance=exam_guidance,
-            profile=profile,
-            write=False,
-            owner_role=owner_role,
-        )
+    if not write:
+        return _draft_study_plan(synthesis_products, prerequisite_graph=prerequisite_graph, **options)
 
+    checkpoints.require_parent_writer(owner_role, "study plan")
+    if root is None:
+        raise ValueError("root is required when write=True")
+    canonical = subject_state.resolve_subject_root(root)
+    graph_path = canonical / PREREQUISITE_GRAPH_REL
+    previous_graph = load_prerequisite_graph(canonical)
+    # A completed plan's graph contains task nodes from the previous revision.
+    graph = prerequisite_graph
+    if graph is None and previous_graph is not None and not previous_graph.get("targets", {}).get("study_tasks"):
+        validate_prerequisite_graph(previous_graph, raise_on_error=True)
+        graph = previous_graph
+    with subject_state.preserve_update(canonical):
+        try:
+            if graph is None:
+                graph = build_prerequisite_graph(
+                    synthesis_products, course_map=course_map, exam_guidance=exam_guidance,
+                    profile=profile, root=canonical, write=True, owner_role=owner_role)
+            elif graph != previous_graph:
+                graph_path.parent.mkdir(parents=True, exist_ok=True)
+                subject_state.atomic_write_json(graph_path, graph)
+            return _draft_study_plan(synthesis_products, prerequisite_graph=graph, **options)
+        except Exception:
+            if previous_graph is None:
+                graph_path.unlink(missing_ok=True)
+            elif graph != previous_graph:
+                subject_state.atomic_write_json(graph_path, previous_graph)
+            raise
+
+
+def _draft_study_plan(
+    synthesis_products, *, course_map, exam_guidance, profile, previous_plan,
+    prerequisite_graph, task_id_map, completed_ids, root, write, owner_role,
+) -> dict[str, Any]:
     resolved_scope = _resolve_planning_scope(
         synthesis_products,
         course_map=course_map,
