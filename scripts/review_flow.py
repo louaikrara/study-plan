@@ -236,14 +236,6 @@ def _model_is_available(capabilities: dict[str, Any], provider: str, model_id: s
     return entry.get("available", True) is not False
 
 
-def _efforts_equal(first: Any, second: Any) -> bool:
-    if first is None and second is None:
-        return True
-    if first is None or second is None:
-        return False
-    return intake._normalize_effort_label(str(first)) == intake._normalize_effort_label(str(second))
-
-
 def _resolve_supported_effort(entry: dict[str, Any] | None, requested_effort: Any) -> str | None:
     if entry is None:
         return str(requested_effort) if requested_effort is not None else None
@@ -255,14 +247,128 @@ def _resolve_supported_effort(entry: dict[str, Any] | None, requested_effort: An
             f"Planner override model {entry.get('provider')}/{entry.get('model_id')} "
             f"requires a supported effort (supported: {supported})."
         )
-    norm_req = intake._normalize_effort_label(str(requested_effort))
-    matched = next((s for s in supported if intake._normalize_effort_label(s) == norm_req), None)
+    matched = intake.match_supported_effort(supported, str(requested_effort))
     if matched is None:
         raise PlannerMatchError(
             f"Effort {requested_effort!r} is not supported by planner override model "
             f"{entry.get('provider')}/{entry.get('model_id')} (supported: {supported})."
         )
     return matched
+
+
+def _assert_fresh_context_flags(spec: dict[str, Any], label: str) -> None:
+    if spec.get("fresh_context") is False or spec.get("share_parent_context") is True:
+        raise PlannerMatchError(
+            f"Fresh planner must run in an isolated fresh context without parent context ({label})."
+        )
+
+
+def _resolve_planner_target(
+    *,
+    capabilities: dict[str, Any],
+    main: dict[str, Any],
+    inheritance: str,
+    requested_model: dict[str, Any] | None,
+    approved_override: dict[str, Any] | None,
+    grants: dict[str, Any] | None,
+    consent: dict[str, Any] | None,
+) -> tuple[bool, str, str, Any, str]:
+    """Validate default matching or explicit override and return (is_override, provider, model_id, effort, display_name)."""
+    main_provider = str(main.get("provider") or "").strip()
+    main_model_id = str(main.get("model_id") or "").strip()
+    main_effort = main.get("effort")
+    is_override = False
+    target_provider = main_provider
+    target_model_id = main_model_id
+    target_effort = main_effort
+    target_display = str(main.get("display_name") or main_model_id)
+
+    if approved_override is not None:
+        if not isinstance(approved_override, dict):
+            raise PlannerMatchError("approved_override must be a dict describing provider, model_id, and effort.")
+        _assert_fresh_context_flags(approved_override, "approved_override")
+        ov_provider = str(approved_override.get("provider") or "").strip()
+        ov_model_id = str(approved_override.get("model_id") or "").strip()
+        ov_effort = approved_override.get("effort")
+        if approved_override.get("overridden") is True:
+            if not ov_provider or not ov_model_id:
+                raise PlannerMatchError("approved_override must specify both provider and model_id.")
+            providers = capabilities.get("providers")
+            if not isinstance(providers, list) or not providers:
+                raise PlannerMatchError(
+                    "Cannot validate planner override without runtime provider catalog in capabilities['providers']."
+                )
+            override_entry = _find_provider_entry(capabilities, ov_provider, ov_model_id)
+            norm_grants = {str(k): intake.normalize_grant_status(v) for k, v in (grants or {}).items()}
+            if not main_provider or ov_provider != main_provider:
+                grant_state = norm_grants.get(ov_provider, "default_denied")
+                if grant_state != "granted":
+                    raise PlannerMatchError(
+                        f"Cross-provider planner override to '{ov_provider}' requires an explicit sharing grant "
+                        f"(current status: {grant_state})."
+                    )
+            consent_map = consent if isinstance(consent, dict) else {}
+            if intake.requires_new_spending(approved_override, override_entry) and consent_map.get("new_spending") is not True:
+                raise PlannerMatchError(
+                    f"Planner override to '{ov_provider}/{ov_model_id}' requires explicit spending authorization."
+                )
+            is_override = True
+            target_provider = ov_provider
+            target_model_id = ov_model_id
+            target_effort = _resolve_supported_effort(override_entry, ov_effort)
+            target_display = str(
+                approved_override.get("display_name")
+                or (override_entry.get("display_name") if override_entry else None)
+                or ov_model_id
+            )
+        else:
+            if ov_provider != main_provider or ov_model_id != main_model_id:
+                raise PlannerMatchError(
+                    f"Fresh planner must match main agent {main_provider}/{main_model_id}; "
+                    f"cannot substitute {ov_provider}/{ov_model_id} without an explicit intake override."
+                )
+            if (
+                inheritance == "guaranteed_with_effort"
+                and main_effort is not None
+                and not intake.efforts_equal(ov_effort, main_effort)
+            ):
+                raise PlannerMatchError(
+                    f"Fresh planner effort {ov_effort!r} does not match main agent effort {main_effort!r} "
+                    "without an explicit intake override."
+                )
+
+    if requested_model is not None:
+        if not isinstance(requested_model, dict):
+            raise PlannerMatchError("requested_model must be a dict describing provider, model_id, and effort.")
+        _assert_fresh_context_flags(requested_model, "requested_model")
+        req_prov = str(requested_model.get("provider") or "").strip()
+        req_model = str(requested_model.get("model_id") or "").strip()
+        req_effort = requested_model.get("effort")
+        if req_prov != target_provider or req_model != target_model_id:
+            if is_override:
+                raise PlannerMatchError(
+                    f"Requested planner model {req_prov}/{req_model} does not match approved override "
+                    f"{target_provider}/{target_model_id}."
+                )
+            raise PlannerMatchError(
+                f"Fresh planner must match main agent {main_provider}/{main_model_id}; "
+                f"cannot substitute {req_prov}/{req_model}."
+            )
+        if is_override:
+            if target_effort is not None and req_effort is not None and not intake.efforts_equal(req_effort, target_effort):
+                raise PlannerMatchError(
+                    f"Requested planner effort {req_effort!r} does not match approved override effort {target_effort!r}."
+                )
+        elif (
+            inheritance == "guaranteed_with_effort"
+            and main_effort is not None
+            and not intake.efforts_equal(req_effort, main_effort)
+        ):
+            raise PlannerMatchError(
+                f"Fresh planner effort {req_effort!r} does not match main agent effort {main_effort!r}."
+            )
+
+    return (is_override, target_provider, target_model_id, target_effort, target_display)
 
 
 def _manual_fallback_payload(
@@ -342,102 +448,15 @@ def prepare_planner_dispatch(
     inheritance = str(capabilities.get("session_inheritance") or "unavailable").strip()
     cap = capabilities.get("concurrency_cap", 5)
 
-    is_override = False
-    target_provider = main_provider
-    target_model_id = main_model_id
-    target_effort = main_effort
-    target_display = str(main.get("display_name") or main_model_id)
-    override_entry: dict[str, Any] | None = None
-
-    if approved_override is not None:
-        if not isinstance(approved_override, dict):
-            raise PlannerMatchError("approved_override must be a dict describing provider, model_id, and effort.")
-        if approved_override.get("fresh_context") is False or approved_override.get("share_parent_context") is True:
-            raise PlannerMatchError("Fresh planner must run in an isolated fresh context without parent context.")
-        ov_provider = str(approved_override.get("provider") or "").strip()
-        ov_model_id = str(approved_override.get("model_id") or "").strip()
-        ov_effort = approved_override.get("effort")
-        if approved_override.get("overridden") is True:
-            if not ov_provider or not ov_model_id:
-                raise PlannerMatchError("approved_override must specify both provider and model_id.")
-            is_override = True
-            target_provider = ov_provider
-            target_model_id = ov_model_id
-            override_entry = _find_provider_entry(capabilities, ov_provider, ov_model_id)
-            target_display = str(
-                approved_override.get("display_name")
-                or (override_entry.get("display_name") if override_entry else None)
-                or ov_model_id
-            )
-            norm_grants = {str(k): intake._normalize_grant_status(v) for k, v in (grants or {}).items()}
-            if main_provider and ov_provider != main_provider:
-                grant_state = norm_grants.get(ov_provider, "default_denied")
-                if grant_state != "granted":
-                    raise PlannerMatchError(
-                        f"Cross-provider planner override to '{ov_provider}' requires an explicit sharing grant "
-                        f"(current status: {grant_state})."
-                    )
-            consent_map = consent if isinstance(consent, dict) else {}
-            needs_spending = bool(
-                approved_override.get("new_spending_required")
-                or approved_override.get("requires_new_spending")
-                or (override_entry and (
-                    override_entry.get("new_spending_required")
-                    or override_entry.get("requires_new_spending")
-                ))
-            )
-            if needs_spending and consent_map.get("new_spending") is not True:
-                raise PlannerMatchError(
-                    f"Planner override to '{ov_provider}/{ov_model_id}' requires explicit spending authorization."
-                )
-            target_effort = _resolve_supported_effort(override_entry, ov_effort)
-        else:
-            if ov_provider != main_provider or ov_model_id != main_model_id:
-                raise PlannerMatchError(
-                    f"Fresh planner must match main agent {main_provider}/{main_model_id}; "
-                    f"cannot substitute {ov_provider}/{ov_model_id} without an explicit intake override."
-                )
-            if (
-                inheritance == "guaranteed_with_effort"
-                and ov_effort is not None
-                and main_effort is not None
-                and not _efforts_equal(ov_effort, main_effort)
-            ):
-                raise PlannerMatchError(
-                    f"Fresh planner effort {ov_effort!r} does not match main agent effort {main_effort!r} "
-                    "without an explicit intake override."
-                )
-
-    if requested_model is not None:
-        if not isinstance(requested_model, dict):
-            raise PlannerMatchError("requested_model must be a dict describing provider, model_id, and effort.")
-        req_prov = str(requested_model.get("provider") or "").strip()
-        req_model = str(requested_model.get("model_id") or "").strip()
-        req_effort = requested_model.get("effort")
-        if req_prov != target_provider or req_model != target_model_id:
-            if is_override:
-                raise PlannerMatchError(
-                    f"Requested planner model {req_prov}/{req_model} does not match approved override "
-                    f"{target_provider}/{target_model_id}."
-                )
-            raise PlannerMatchError(
-                f"Fresh planner must match main agent {main_provider}/{main_model_id}; "
-                f"cannot substitute {req_prov}/{req_model}."
-            )
-        if is_override:
-            if req_effort is not None and target_effort is not None and not _efforts_equal(req_effort, target_effort):
-                raise PlannerMatchError(
-                    f"Requested planner effort {req_effort!r} does not match approved override effort {target_effort!r}."
-                )
-        elif (
-            inheritance == "guaranteed_with_effort"
-            and req_effort is not None
-            and main_effort is not None
-            and not _efforts_equal(req_effort, main_effort)
-        ):
-            raise PlannerMatchError(
-                f"Fresh planner effort {req_effort!r} does not match main agent effort {main_effort!r}."
-            )
+    is_override, target_provider, target_model_id, target_effort, target_display = _resolve_planner_target(
+        capabilities=capabilities,
+        main=main,
+        inheritance=inheritance,
+        requested_model=requested_model,
+        approved_override=approved_override,
+        grants=grants,
+        consent=consent,
+    )
 
     preserved = _existing_evidence_paths(canonical_root)
     if not is_override and inheritance not in {"guaranteed_with_effort", "guaranteed_effort_unreported"}:
@@ -493,7 +512,7 @@ def prepare_planner_dispatch(
         matches_main = (
             target_provider == main_provider
             and target_model_id == main_model_id
-            and _efforts_equal(target_effort, main_effort)
+            and intake.efforts_equal(target_effort, main_effort)
         )
         aid = attempt_id or f"planner-rev{revision}-{uuid.uuid4().hex[:8]}"
         result = {

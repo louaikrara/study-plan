@@ -1874,6 +1874,63 @@ class TestFreshPlannerIntake(unittest.TestCase):
             bad_val["blockers"],
         )
 
+    def test_planner_rejects_unapproved_mismatch_preserves_reuse_override_and_avoids_pinning_default(self) -> None:
+        caps = make_base_capabilities()
+        inv = make_course_only_inventory()
+        form = intake.build_intake_form({}, inv, caps)
+
+        # Unapproved mismatched planner without overridden=True is rejected even when same-provider.
+        unapproved = intake.validate_model_and_consent(
+            {
+                "roles": {
+                    "course_reader": {"provider": "alpha", "model_id": "alpha-lite", "effort": "low"},
+                    "td_tp_reader": {"provider": "alpha", "model_id": "alpha-lite", "effort": "low"},
+                    "reviewer": {"provider": "alpha", "model_id": "alpha-deep", "effort": "high"},
+                    "final_checker": {"provider": "alpha", "model_id": "alpha-deep", "effort": "medium"},
+                    "planner": {"provider": "alpha", "model_id": "alpha-deep", "effort": "high"},
+                },
+            },
+            caps,
+            {},
+            has_exams=False,
+        )
+        self.assertFalse(unapproved["ok"])
+        self.assertTrue(
+            any(b["code"] == "unapproved_planner_mismatch" and b["role"] == "planner" for b in unapproved["blockers"]),
+            unapproved["blockers"],
+        )
+
+        # reuse_from on an explicit planner override preserves overridden=True and updates fresh_planner row.
+        reused_val = intake.validate_model_and_consent(
+            {
+                "roles": {
+                    "course_reader": {"provider": "alpha", "model_id": "alpha-lite", "effort": "low"},
+                    "td_tp_reader": {"provider": "alpha", "model_id": "alpha-lite", "effort": "low"},
+                    "reviewer": {"provider": "alpha", "model_id": "alpha-deep", "effort": "high"},
+                    "final_checker": {"provider": "alpha", "model_id": "alpha-deep", "effort": "medium"},
+                    "planner": {"reuse_from": "reviewer", "overridden": True},
+                },
+            },
+            caps,
+            {},
+            has_exams=False,
+        )
+        self.assertTrue(reused_val["ok"], reused_val["blockers"])
+        self.assertTrue(reused_val["resolved_roles"]["planner"]["overridden"])
+        self.assertEqual(reused_val["resolved_roles"]["planner"]["resolved"]["model_id"], "alpha-deep")
+        planner_ro = next(r for r in reused_val["read_only_roles"] if r["role"] == "fresh_planner")
+        self.assertEqual(planner_ro["status_label"], "overridden")
+
+        # Explicitly naming the exact main-agent model and effort keeps overridden=False (tracks main agent).
+        same_parsed = intake.parse_intake_reply(
+            form,
+            "accept suggestions, planner Alpha Core medium, execution autonomous, language english",
+            {},
+            caps,
+        )
+        self.assertTrue(same_parsed["role_selections"]["planner"]["matches_main_agent"])
+        self.assertFalse(same_parsed["role_selections"]["planner"]["overridden"])
+
 
 if __name__ == "__main__":
     unittest.main()

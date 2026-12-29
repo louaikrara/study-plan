@@ -456,6 +456,71 @@ class TestPlannerDispatch(unittest.TestCase):
             self.assertTrue(cli_payload["overridden"])
             self.assertEqual(cli_payload["resolved"]["model_id"], "beta-review")
 
+    def test_planner_dispatch_edge_cases_fail_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "subj"
+            root.mkdir()
+            brief = make_brief()
+            caps = make_capabilities()
+            override = {
+                "provider": "beta",
+                "model_id": "beta-review",
+                "effort": "high",
+                "overridden": True,
+            }
+
+            # Empty/omitted providers catalog fails closed for explicit overrides.
+            with self.assertRaises(review_flow.PlannerMatchError):
+                review_flow.prepare_planner_dispatch(
+                    root,
+                    brief=brief,
+                    capabilities=make_capabilities(providers=[]),
+                    approved_override=override,
+                    grants={"beta": "granted"},
+                )
+
+            # Empty main_provider fails closed without an explicit sharing grant.
+            caps_no_main_prov = make_capabilities(
+                main_agent={"provider": "", "model_id": "alpha-core", "display_name": "Alpha Core", "effort": "medium"},
+            )
+            with self.assertRaises(review_flow.PlannerMatchError):
+                review_flow.prepare_planner_dispatch(
+                    root,
+                    brief=brief,
+                    capabilities=caps_no_main_prov,
+                    approved_override=override,
+                    grants={},
+                )
+
+            # requested_model cannot bypass fresh-context isolation.
+            for bad_req in (
+                {"provider": "alpha", "model_id": "alpha-core", "effort": "medium", "fresh_context": False},
+                {"provider": "alpha", "model_id": "alpha-core", "effort": "medium", "share_parent_context": True},
+            ):
+                with self.assertRaises(review_flow.PlannerMatchError):
+                    review_flow.prepare_planner_dispatch(
+                        root,
+                        brief=brief,
+                        capabilities=caps,
+                        requested_model=bad_req,
+                    )
+
+            # Non-override effort=None when main_agent specifies an effort is rejected.
+            with self.assertRaises(review_flow.PlannerMatchError):
+                review_flow.prepare_planner_dispatch(
+                    root,
+                    brief=brief,
+                    capabilities=caps,
+                    requested_model={"provider": "alpha", "model_id": "alpha-core", "effort": None},
+                )
+            with self.assertRaises(review_flow.PlannerMatchError):
+                review_flow.prepare_planner_dispatch(
+                    root,
+                    brief=brief,
+                    capabilities=caps,
+                    approved_override={"provider": "alpha", "model_id": "alpha-core", "effort": None, "overridden": False},
+                )
+
 
 def make_complete_draft(**overrides: object) -> dict:
     draft: dict = {
