@@ -212,18 +212,163 @@ def _existing_evidence_paths(root: Path) -> list[str]:
     return [rel for rel in candidates if (root / rel).exists()]
 
 
-def _model_is_available(capabilities: dict[str, Any], provider: str, model_id: str) -> bool:
+def _find_provider_entry(capabilities: dict[str, Any], provider: str, model_id: str) -> dict[str, Any] | None:
     providers = capabilities.get("providers")
-    if not isinstance(providers, list) or not providers:
-        return True
+    if not isinstance(providers, list):
+        return None
     for entry in providers:
         if (
             isinstance(entry, dict)
             and str(entry.get("provider") or "") == provider
             and str(entry.get("model_id") or "") == model_id
         ):
-            return entry.get("available", True) is not False
-    return False
+            return entry
+    return None
+
+
+def _model_is_available(capabilities: dict[str, Any], provider: str, model_id: str) -> bool:
+    providers = capabilities.get("providers")
+    if not isinstance(providers, list) or not providers:
+        return True
+    entry = _find_provider_entry(capabilities, provider, model_id)
+    if entry is None:
+        return False
+    return entry.get("available", True) is not False
+
+
+def _resolve_supported_effort(entry: dict[str, Any] | None, requested_effort: Any) -> str | None:
+    if entry is None:
+        return str(requested_effort) if requested_effort is not None else None
+    supported = [str(e) for e in (entry.get("supported_efforts") or [])]
+    if not supported:
+        return str(requested_effort) if requested_effort is not None else None
+    if requested_effort is None:
+        raise PlannerMatchError(
+            f"Planner override model {entry.get('provider')}/{entry.get('model_id')} "
+            f"requires a supported effort (supported: {supported})."
+        )
+    matched = intake.match_supported_effort(supported, str(requested_effort))
+    if matched is None:
+        raise PlannerMatchError(
+            f"Effort {requested_effort!r} is not supported by planner override model "
+            f"{entry.get('provider')}/{entry.get('model_id')} (supported: {supported})."
+        )
+    return matched
+
+
+def _assert_fresh_context_flags(spec: dict[str, Any], label: str) -> None:
+    if spec.get("fresh_context") is False or spec.get("share_parent_context") is True:
+        raise PlannerMatchError(
+            f"Fresh planner must run in an isolated fresh context without parent context ({label})."
+        )
+
+
+def _resolve_planner_target(
+    *,
+    capabilities: dict[str, Any],
+    main: dict[str, Any],
+    inheritance: str,
+    requested_model: dict[str, Any] | None,
+    approved_override: dict[str, Any] | None,
+    grants: dict[str, Any] | None,
+    consent: dict[str, Any] | None,
+) -> tuple[bool, str, str, Any, str]:
+    """Validate default matching or explicit override and return (is_override, provider, model_id, effort, display_name)."""
+    main_provider = str(main.get("provider") or "").strip()
+    main_model_id = str(main.get("model_id") or "").strip()
+    main_effort = main.get("effort")
+    is_override = False
+    target_provider = main_provider
+    target_model_id = main_model_id
+    target_effort = main_effort
+    target_display = str(main.get("display_name") or main_model_id)
+
+    if approved_override is not None:
+        if not isinstance(approved_override, dict):
+            raise PlannerMatchError("approved_override must be a dict describing provider, model_id, and effort.")
+        _assert_fresh_context_flags(approved_override, "approved_override")
+        ov_provider = str(approved_override.get("provider") or "").strip()
+        ov_model_id = str(approved_override.get("model_id") or "").strip()
+        ov_effort = approved_override.get("effort")
+        if approved_override.get("overridden") is True:
+            if not ov_provider or not ov_model_id:
+                raise PlannerMatchError("approved_override must specify both provider and model_id.")
+            providers = capabilities.get("providers")
+            if not isinstance(providers, list) or not providers:
+                raise PlannerMatchError(
+                    "Cannot validate planner override without runtime provider catalog in capabilities['providers']."
+                )
+            override_entry = _find_provider_entry(capabilities, ov_provider, ov_model_id)
+            norm_grants = {str(k): intake.normalize_grant_status(v) for k, v in (grants or {}).items()}
+            if not main_provider or ov_provider != main_provider:
+                grant_state = norm_grants.get(ov_provider, "default_denied")
+                if grant_state != "granted":
+                    raise PlannerMatchError(
+                        f"Cross-provider planner override to '{ov_provider}' requires an explicit sharing grant "
+                        f"(current status: {grant_state})."
+                    )
+            consent_map = consent if isinstance(consent, dict) else {}
+            if intake.requires_new_spending(approved_override, override_entry) and consent_map.get("new_spending") is not True:
+                raise PlannerMatchError(
+                    f"Planner override to '{ov_provider}/{ov_model_id}' requires explicit spending authorization."
+                )
+            is_override = True
+            target_provider = ov_provider
+            target_model_id = ov_model_id
+            target_effort = _resolve_supported_effort(override_entry, ov_effort)
+            target_display = str(
+                approved_override.get("display_name")
+                or (override_entry.get("display_name") if override_entry else None)
+                or ov_model_id
+            )
+        else:
+            if ov_provider != main_provider or ov_model_id != main_model_id:
+                raise PlannerMatchError(
+                    f"Fresh planner must match main agent {main_provider}/{main_model_id}; "
+                    f"cannot substitute {ov_provider}/{ov_model_id} without an explicit intake override."
+                )
+            if (
+                inheritance == "guaranteed_with_effort"
+                and main_effort is not None
+                and not intake.efforts_equal(ov_effort, main_effort)
+            ):
+                raise PlannerMatchError(
+                    f"Fresh planner effort {ov_effort!r} does not match main agent effort {main_effort!r} "
+                    "without an explicit intake override."
+                )
+
+    if requested_model is not None:
+        if not isinstance(requested_model, dict):
+            raise PlannerMatchError("requested_model must be a dict describing provider, model_id, and effort.")
+        _assert_fresh_context_flags(requested_model, "requested_model")
+        req_prov = str(requested_model.get("provider") or "").strip()
+        req_model = str(requested_model.get("model_id") or "").strip()
+        req_effort = requested_model.get("effort")
+        if req_prov != target_provider or req_model != target_model_id:
+            if is_override:
+                raise PlannerMatchError(
+                    f"Requested planner model {req_prov}/{req_model} does not match approved override "
+                    f"{target_provider}/{target_model_id}."
+                )
+            raise PlannerMatchError(
+                f"Fresh planner must match main agent {main_provider}/{main_model_id}; "
+                f"cannot substitute {req_prov}/{req_model}."
+            )
+        if is_override:
+            if target_effort is not None and req_effort is not None and not intake.efforts_equal(req_effort, target_effort):
+                raise PlannerMatchError(
+                    f"Requested planner effort {req_effort!r} does not match approved override effort {target_effort!r}."
+                )
+        elif (
+            inheritance == "guaranteed_with_effort"
+            and main_effort is not None
+            and not intake.efforts_equal(req_effort, main_effort)
+        ):
+            raise PlannerMatchError(
+                f"Fresh planner effort {req_effort!r} does not match main agent effort {main_effort!r}."
+            )
+
+    return (is_override, target_provider, target_model_id, target_effort, target_display)
 
 
 def _manual_fallback_payload(
@@ -273,10 +418,13 @@ def prepare_planner_dispatch(
     author_role: str = "fresh_planner",
     revision: int = 1,
     requested_model: dict[str, Any] | None = None,
+    approved_override: dict[str, Any] | None = None,
+    grants: dict[str, Any] | None = None,
+    consent: dict[str, Any] | None = None,
     write: bool = False,
     owner_role: str = "parent",
 ) -> dict[str, Any]:
-    """Prepare a fresh matching planner dispatch from the compact brief (D02, D13.1)."""
+    """Prepare a fresh planner dispatch defaulting to exact main-agent match unless overridden (D02, D13.1)."""
     if write:
         checkpoints.require_parent_writer(owner_role, "planner dispatch")
 
@@ -300,29 +448,18 @@ def prepare_planner_dispatch(
     inheritance = str(capabilities.get("session_inheritance") or "unavailable").strip()
     cap = capabilities.get("concurrency_cap", 5)
 
-    if requested_model is not None:
-        if not isinstance(requested_model, dict):
-            raise PlannerMatchError("requested_model must be a dict describing provider, model_id, and effort.")
-        req_prov = str(requested_model.get("provider") or "").strip()
-        req_model = str(requested_model.get("model_id") or "").strip()
-        req_effort = requested_model.get("effort")
-        if req_prov != main_provider or req_model != main_model_id:
-            raise PlannerMatchError(
-                f"Fresh planner must match main agent {main_provider}/{main_model_id}; "
-                f"cannot substitute {req_prov}/{req_model}."
-            )
-        if (
-            inheritance == "guaranteed_with_effort"
-            and req_effort is not None
-            and main_effort is not None
-            and req_effort != main_effort
-        ):
-            raise PlannerMatchError(
-                f"Fresh planner effort {req_effort!r} does not match main agent effort {main_effort!r}."
-            )
+    is_override, target_provider, target_model_id, target_effort, target_display = _resolve_planner_target(
+        capabilities=capabilities,
+        main=main,
+        inheritance=inheritance,
+        requested_model=requested_model,
+        approved_override=approved_override,
+        grants=grants,
+        consent=consent,
+    )
 
     preserved = _existing_evidence_paths(canonical_root)
-    if inheritance not in {"guaranteed_with_effort", "guaranteed_effort_unreported"}:
+    if not is_override and inheritance not in {"guaranteed_with_effort", "guaranteed_effort_unreported"}:
         result = _manual_fallback_payload(
             root=canonical_root,
             revision=revision,
@@ -333,7 +470,7 @@ def prepare_planner_dispatch(
             preserved_evidence=preserved,
             main=main,
         )
-    elif not main_provider or not main_model_id:
+    elif not target_provider or not target_model_id:
         result = _manual_fallback_payload(
             root=canonical_root,
             revision=revision,
@@ -349,23 +486,33 @@ def prepare_planner_dispatch(
             preserved_evidence=preserved,
             main=main,
         )
-    elif not _model_is_available(capabilities, main_provider, main_model_id):
+    elif not _model_is_available(capabilities, target_provider, target_model_id):
         result = _manual_fallback_payload(
             root=canonical_root,
             revision=revision,
             reason=(
-                f"Matching planner model {main_provider}/{main_model_id} is unavailable; "
+                f"Planner model {target_provider}/{target_model_id} is unavailable; "
                 "cannot substitute another model or parent-authored draft."
             ),
             preserved_evidence=preserved,
             main=main,
         )
     else:
-        obs_effort = main.get("observed_effort") if inheritance == "guaranteed_with_effort" else None
+        effective_inheritance = "explicit_override" if is_override else inheritance
+        obs_effort = (
+            main.get("observed_effort")
+            if (not is_override and inheritance == "guaranteed_with_effort")
+            else None
+        )
         disclosed_limitation = (
             "Host guarantees session inheritance but does not report effort."
-            if inheritance == "guaranteed_effort_unreported"
+            if (not is_override and inheritance == "guaranteed_effort_unreported")
             else None
+        )
+        matches_main = (
+            target_provider == main_provider
+            and target_model_id == main_model_id
+            and intake.efforts_equal(target_effort, main_effort)
         )
         aid = attempt_id or f"planner-rev{revision}-{uuid.uuid4().hex[:8]}"
         result = {
@@ -379,22 +526,24 @@ def prepare_planner_dispatch(
             "fresh_context": True,
             "share_parent_context": False,
             "parent_authored": False,
-            "inheritance_mode": inheritance,
+            "overridden": is_override,
+            "matches_main_agent": matches_main,
+            "inheritance_mode": effective_inheritance,
             "disclosed_limitation": disclosed_limitation,
             "requested": {
-                "provider": main_provider,
-                "model_id": main_model_id,
-                "effort": main_effort,
+                "provider": target_provider,
+                "model_id": target_model_id,
+                "effort": target_effort,
             },
             "resolved": {
-                "provider": main_provider,
-                "model_id": main_model_id,
-                "display_name": str(main.get("display_name") or main_model_id),
-                "effort": main_effort,
+                "provider": target_provider,
+                "model_id": target_model_id,
+                "display_name": target_display,
+                "effort": target_effort,
             },
             "observed": {
-                "provider": main_provider,
-                "model_id": main_model_id,
+                "provider": target_provider,
+                "model_id": target_model_id,
                 "effort": obs_effort,
             },
             "brief": copy.deepcopy(brief),
@@ -635,15 +784,22 @@ def _extract_reading_justifications(draft: dict[str, Any]) -> dict[str, dict[str
     return out
 
 
-def _check_prerequisite_graph_gate(
+def _check_planning_artifact_gate(
     root: Path,
     draft_or_plan: dict[str, Any] | None,
     *,
+    rel_path: str,
+    label: str,
+    require_key: str,
+    rel_key: str,
+    inline_key: str,
+    loader: Any,
+    validator: Any,
     require: bool = False,
 ) -> dict[str, Any] | None:
-    """Enforce a valid persisted prerequisite graph on fresh runs while keeping legacy v2.0.0 readable."""
+    """Enforce a valid persisted planning artifact on fresh runs while keeping legacy v2.0.0 readable."""
     canonical_root = subject_state.resolve_subject_root(root)
-    graph_path = canonical_root / synthesis.PREREQUISITE_GRAPH_REL
+    artifact_path = canonical_root / rel_path
 
     sources: list[dict[str, Any]] = []
     if isinstance(draft_or_plan, dict):
@@ -665,15 +821,15 @@ def _check_prerequisite_graph_gate(
                     saved_study_plan = loaded
 
     has_marker = any(
-        src.get("requires_prerequisite_graph") is True
-        or bool(src.get("prerequisite_graph_rel"))
-        or bool(src.get("prerequisite_graph"))
+        src.get(require_key) is True
+        or bool(src.get(rel_key))
+        or bool(src.get(inline_key))
         for src in sources
     )
-    if not require and not graph_path.is_file() and not has_marker:
+    if not require and not artifact_path.is_file() and not has_marker:
         return None
-    if not graph_path.is_file():
-        raise ValueError(f"Missing required prerequisite graph at {synthesis.PREREQUISITE_GRAPH_REL}.")
+    if not artifact_path.is_file():
+        raise ValueError(f"Missing required {label} at {rel_path}.")
 
     study_plan: dict[str, Any] | None = saved_study_plan
     if isinstance(draft_or_plan, dict):
@@ -683,9 +839,51 @@ def _check_prerequisite_graph_gate(
         elif "tasks" in draft_or_plan or "core_topics" in draft_or_plan:
             study_plan = draft_or_plan
 
-    graph = synthesis.load_prerequisite_graph(canonical_root)
-    synthesis.validate_prerequisite_graph(graph, study_plan=study_plan, raise_on_error=True)
-    return graph
+    doc = loader(canonical_root)
+    validator(doc, study_plan=study_plan, raise_on_error=True)
+    return doc
+
+
+def _check_prerequisite_graph_gate(
+    root: Path,
+    draft_or_plan: dict[str, Any] | None,
+    *,
+    require: bool = False,
+) -> dict[str, Any] | None:
+    """Enforce a valid persisted prerequisite graph on fresh runs while keeping legacy v2.0.0 readable."""
+    return _check_planning_artifact_gate(
+        root,
+        draft_or_plan,
+        rel_path=synthesis.PREREQUISITE_GRAPH_REL,
+        label="prerequisite graph",
+        require_key="requires_prerequisite_graph",
+        rel_key="prerequisite_graph_rel",
+        inline_key="prerequisite_graph",
+        loader=synthesis.load_prerequisite_graph,
+        validator=synthesis.validate_prerequisite_graph,
+        require=require,
+    )
+
+
+def _check_selection_rationale_gate(
+    root: Path,
+    draft_or_plan: dict[str, Any] | None,
+    *,
+    require: bool = False,
+) -> dict[str, Any] | None:
+    """Enforce a valid persisted selection-rationale artifact on fresh runs while keeping legacy v2.0.0 readable."""
+    return _check_planning_artifact_gate(
+        root,
+        draft_or_plan,
+        rel_path=synthesis.SELECTION_RATIONALE_REL,
+        label="selection rationale",
+        require_key="requires_selection_rationale",
+        rel_key="selection_rationale_rel",
+        inline_key="selection_rationale",
+        loader=synthesis.load_selection_rationale,
+        validator=synthesis.validate_selection_rationale,
+        require=require,
+    )
 
 
 def prepare_reviewer_bundle(
@@ -707,6 +905,7 @@ def prepare_reviewer_bundle(
     reviewer_context_id: str | None = None,
     simplified_planning: bool = False,
     require_prerequisite_graph: bool = False,
+    require_selection_rationale: bool = False,
     write: bool = False,
     owner_role: str = "parent",
 ) -> dict[str, Any]:
@@ -728,6 +927,11 @@ def prepare_reviewer_bundle(
             canonical_root,
             draft,
             require=require_prerequisite_graph,
+        )
+        selection_rationale = _check_selection_rationale_gate(
+            canonical_root,
+            draft,
+            require=require_selection_rationale,
         )
     except (OSError, ValueError, json.JSONDecodeError) as exc:
         raise ReviewerBundleError(str(exc)) from exc
@@ -809,6 +1013,9 @@ def prepare_reviewer_bundle(
     if prereq_graph is not None:
         bundle["prerequisite_graph_rel"] = synthesis.PREREQUISITE_GRAPH_REL
         bundle["prerequisite_graph"] = copy.deepcopy(prereq_graph)
+    if selection_rationale is not None:
+        bundle["selection_rationale_rel"] = synthesis.SELECTION_RATIONALE_REL
+        bundle["selection_rationale"] = copy.deepcopy(selection_rationale)
 
     if write:
         plan_dir = subject_state.ensure_state_dir(canonical_root) / "planning"
@@ -1180,6 +1387,7 @@ def record_adjudication(
     force_major_rewrite: bool = False,
     budget_free: bool = False,
     require_prerequisite_graph: bool = False,
+    require_selection_rationale: bool = False,
     write: bool = False,
     owner_role: str = "parent",
 ) -> dict[str, Any]:
@@ -1194,6 +1402,11 @@ def record_adjudication(
             canonical_root,
             context,
             require=require_prerequisite_graph,
+        )
+        _check_selection_rationale_gate(
+            canonical_root,
+            context,
+            require=require_selection_rationale,
         )
     except (OSError, ValueError, json.JSONDecodeError) as exc:
         raise ReviewerValidationError([str(exc)]) from exc
@@ -1569,6 +1782,7 @@ def require_verified_publication(base: Path, state: dict, profile: dict, plan: d
             raise ValueError("Publication blocked: " + "; ".join(errors))
         _require_reading_evidence(plan)
     _check_prerequisite_graph_gate(base.parent, plan)
+    _check_selection_rationale_gate(base.parent, plan)
     if any(type(value) is not int or value != revision for value in (
         review.get("revision"), route.get("revision"), outcome.get("revision"), outcome.get("verified_revision")
     )):
@@ -1767,6 +1981,10 @@ def main(argv: list[str] | None = None) -> int:
     p_plan.add_argument("--brief", required=True, help="Path or inline JSON for compact planner brief.")
     p_plan.add_argument("--capabilities", required=True, help="Path or inline JSON for host capabilities.")
     p_plan.add_argument("--author-role", default="fresh_planner", dest="author_role")
+    p_plan.add_argument("--requested-model", default=None, dest="requested_model", help="Optional path or inline JSON for requested planner model.")
+    p_plan.add_argument("--approved-override", default=None, dest="approved_override", help="Optional path or inline JSON for intake-approved planner override.")
+    p_plan.add_argument("--grants", default=None, help="Optional path or inline JSON for provider sharing grants.")
+    p_plan.add_argument("--consent", default=None, help="Optional path or inline JSON for spending/destructive consent.")
     p_plan.add_argument("--revision", type=int, default=1)
     p_plan.add_argument("--write", action="store_true")
     p_plan.add_argument("--owner-role", default="parent", dest="owner_role")
@@ -1778,6 +1996,7 @@ def main(argv: list[str] | None = None) -> int:
     p_rev.add_argument("--revision", type=int, default=1)
     p_rev.add_argument("--simplified", action="store_true", dest="simplified")
     p_rev.add_argument("--require-prerequisite-graph", action="store_true", dest="require_prerequisite_graph")
+    p_rev.add_argument("--require-selection-rationale", action="store_true", dest="require_selection_rationale")
     p_rev.add_argument("--write", action="store_true")
     p_rev.add_argument("--owner-role", default="parent", dest="owner_role")
     p_rev.add_argument("--json", action="store_true", dest="as_json")
@@ -1798,6 +2017,7 @@ def main(argv: list[str] | None = None) -> int:
     p_adj.add_argument("--revision", type=int, default=1)
     p_adj.add_argument("--budget-free", action="store_true", dest="budget_free")
     p_adj.add_argument("--require-prerequisite-graph", action="store_true", dest="require_prerequisite_graph")
+    p_adj.add_argument("--require-selection-rationale", action="store_true", dest="require_selection_rationale")
     p_adj.add_argument("--write", action="store_true")
     p_adj.add_argument("--owner-role", default="parent", dest="owner_role")
     p_adj.add_argument("--json", action="store_true", dest="as_json")
@@ -1841,6 +2061,10 @@ def main(argv: list[str] | None = None) -> int:
                 brief=_load_json_arg(args.brief),
                 capabilities=_load_json_arg(args.capabilities),
                 author_role=args.author_role,
+                requested_model=_load_json_arg(args.requested_model) if args.requested_model else None,
+                approved_override=_load_json_arg(args.approved_override) if args.approved_override else None,
+                grants=_load_json_arg(args.grants) if args.grants else None,
+                consent=_load_json_arg(args.consent) if args.consent else None,
                 revision=args.revision,
                 write=bool(args.write),
                 owner_role=args.owner_role,
@@ -1867,6 +2091,7 @@ def main(argv: list[str] | None = None) -> int:
                 reviewer_config=data.get("reviewer_config"),
                 simplified_planning=bool(args.simplified),
                 require_prerequisite_graph=bool(args.require_prerequisite_graph),
+                require_selection_rationale=bool(args.require_selection_rationale),
                 write=bool(args.write),
                 owner_role=args.owner_role,
             )
@@ -1892,6 +2117,7 @@ def main(argv: list[str] | None = None) -> int:
                 revision=args.revision,
                 budget_free=bool(args.budget_free),
                 require_prerequisite_graph=bool(args.require_prerequisite_graph),
+                require_selection_rationale=bool(args.require_selection_rationale),
                 write=bool(args.write),
                 owner_role=args.owner_role,
             )

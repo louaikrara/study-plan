@@ -21,10 +21,13 @@ except ImportError:
 
 SYNTHESIS_SCHEMA_VERSION = "1.2.0"
 PREREQUISITE_GRAPH_SCHEMA_VERSION = "1.3.0"
+SELECTION_RATIONALE_SCHEMA_VERSION = "1.3.0"
 SYNTHESIS_DIR_REL = ".exam-prep/synthesis"
 PLANNING_DIR_REL = ".exam-prep/planning"
 PREREQUISITE_GRAPH_FILENAME = "prerequisite-graph.json"
 PREREQUISITE_GRAPH_REL = f"{PLANNING_DIR_REL}/{PREREQUISITE_GRAPH_FILENAME}"
+SELECTION_RATIONALE_FILENAME = "selection-rationale.json"
+SELECTION_RATIONALE_REL = f"{PLANNING_DIR_REL}/{SELECTION_RATIONALE_FILENAME}"
 EXAM_PATTERNS_FILENAME = "EXAM_PATTERNS.md"
 INSUFFICIENT_EVIDENCE = "insufficient_evidence"
 UNAVAILABLE = "unavailable"
@@ -95,6 +98,15 @@ class PrerequisiteGraphError(ValueError):
         self.violations = list(violations)
         summary = "; ".join(str(v.get("message") or v.get("kind") or "") for v in self.violations)
         super().__init__(f"Prerequisite graph validation failed: {summary}")
+
+
+class SelectionRationaleError(ValueError):
+    """Raised when selection-rationale validation fails (missing rationale, unexcused repeat, or bad coverage)."""
+
+    def __init__(self, violations: list[dict[str, Any]]) -> None:
+        self.violations = list(violations)
+        summary = "; ".join(str(v.get("message") or v.get("kind") or "") for v in self.violations)
+        super().__init__(f"Selection rationale validation failed: {summary}")
 
 
 _SECTION_PREFIX_RE = re.compile(
@@ -3877,10 +3889,10 @@ def _variant_learning_key(q: dict[str, Any]) -> tuple[str, tuple[str, ...]]:
     return (vid, constraints)
 
 
-def _select_distinct_exam_questions(
+def _partition_distinct_exam_questions(
     questions: list[dict[str, Any]],
-) -> list[dict[str, Any]]:
-    """Select one representative per distinct learning-value variant, ordered standard -> harder/distinct."""
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Partition questions into distinct-value representatives and skipped repetitive drills."""
     by_key: dict[tuple[str, tuple[str, ...]], list[dict[str, Any]]] = {}
     for q in questions:
         if not isinstance(q, dict):
@@ -3890,6 +3902,7 @@ def _select_distinct_exam_questions(
         by_key.setdefault(_variant_learning_key(q), []).append(q)
 
     chosen: list[tuple[tuple[int, int, int, str], dict[str, Any]]] = []
+    skipped: list[dict[str, Any]] = []
     for key, group in by_key.items():
         # Pick the best representative within this variant group: complete locators + most recent year
         def _rep_score(item: dict[str, Any]) -> tuple[int, int, int, int, str]:
@@ -3906,9 +3919,24 @@ def _select_distinct_exam_questions(
         is_harder = 1 if any(tok in vid_low for tok in ("hard", "multi", "edge", "combined", "advanced")) else 0
         order_key = (is_harder, -len(group), len(key[1]), key[0])
         chosen.append((order_key, best))
+        best_qid = str(best.get("canonical_id") or "").strip()
+        for dup in group_sorted[1:]:
+            skipped.append({
+                "question": dup,
+                "covered_by_question_id": best_qid,
+                "variant_id": key[0] or None,
+                "constraints": list(key[1]),
+            })
 
     chosen.sort(key=lambda pair: pair[0])
-    return [pair[1] for pair in chosen]
+    return ([pair[1] for pair in chosen], skipped)
+
+
+def _select_distinct_exam_questions(
+    questions: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Select one representative per distinct learning-value variant, ordered standard -> harder/distinct."""
+    return _partition_distinct_exam_questions(questions)[0]
 
 
 def _normalize_page_span_token(pages: Any = None, span: Any = None) -> str:
@@ -5179,6 +5207,573 @@ def build_prerequisite_graph(
     return graph
 
 
+_BASE_VAGUE_TOKENS: frozenset[str] = frozenset({
+    "placeholder",
+    "required",
+    "necessary",
+    "to be determined",
+    "tbd",
+    "ok",
+    "okay",
+    "none",
+    "n/a",
+    "na",
+    "nil",
+    "pass",
+    "passed",
+    "clean",
+    "checked",
+    "all checked",
+    "looks good",
+    "lgtm",
+    "no issues",
+    "nothing found",
+    "todo",
+})
+
+_VAGUE_SELECTION_TOKENS: frozenset[str] = _BASE_VAGUE_TOKENS | frozenset({
+    "same",
+    "extra",
+    "extra practice",
+    "practice",
+    "more practice",
+    "more",
+    "repeat",
+    "repetitive",
+    "representative",
+    "distinct_variation",
+    "distinct variation",
+})
+
+_BOILERPLATE_SELECTION_PREFIXES: tuple[str, ...] = (
+    "extra practice",
+    "more practice",
+    "placeholder",
+    "same as",
+    "to be determined",
+    "tbd ",
+)
+
+
+def _is_concrete_rationale_text(value: Any) -> bool:
+    if not isinstance(value, str):
+        return False
+    cleaned = " ".join(value.split()).strip()
+    if len(cleaned) < 8:
+        return False
+    low = cleaned.casefold().rstrip(".!")
+    if low in _VAGUE_SELECTION_TOKENS:
+        return False
+    return not low.startswith(_BOILERPLATE_SELECTION_PREFIXES)
+
+
+def _is_explicitly_repetitive(entry: dict[str, Any]) -> bool:
+    if not isinstance(entry, dict):
+        return False
+    return bool(
+        entry.get("is_repetitive") is True
+        or entry.get("repetitive") is True
+        or str(entry.get("learning_value") or "").strip().casefold() in {"repetitive", "repetition"}
+    )
+
+
+def _record_and_find_duplicate(
+    tid: str,
+    skill_keys: list[str],
+    phys_keys: list[str],
+    seen_skill_keys: dict[str, str],
+    seen_phys_keys: dict[str, str],
+) -> str | None:
+    """Track canonical skill and physical keys and return the first matching task ID if duplicated."""
+    duplicate_of: str | None = None
+    for sk in skill_keys:
+        if sk in seen_skill_keys:
+            if duplicate_of is None:
+                duplicate_of = seen_skill_keys[sk]
+        else:
+            seen_skill_keys[sk] = tid
+    for pk in phys_keys:
+        if pk in seen_phys_keys:
+            if duplicate_of is None:
+                duplicate_of = seen_phys_keys[pk]
+        else:
+            seen_phys_keys[pk] = tid
+    return duplicate_of
+
+
+def _exercise_skill_key(entry: dict[str, Any]) -> str:
+    explicit = str(entry.get("skill_key") or "").strip()
+    if explicit:
+        return explicit.casefold()
+    kind = str(entry.get("kind") or "").strip().casefold()
+    topic_id = str(entry.get("topic_id") or "").strip().casefold()
+    fam_id = str(entry.get("family_id") or "").strip().casefold()
+    if kind == "exam_practice" or fam_id:
+        vid = str(entry.get("variant_id") or "").strip().casefold()
+        constraints = ",".join(sorted(str(c).strip().casefold() for c in (entry.get("constraints") or ()) if str(c).strip()))
+        if fam_id:
+            return f"{kind or 'exam_practice'}:{topic_id}:{fam_id}:{vid}:{constraints}"
+    return ""
+
+
+def _exercise_physical_key(entry: dict[str, Any]) -> str:
+    topic_id = str(entry.get("topic_id") or "").strip().casefold()
+    loc = str(entry.get("source_locator") or entry.get("locator") or "").strip().casefold()
+    ex = str(entry.get("exercise") or "").strip().casefold()
+    sub = str(entry.get("subpart") or "").strip().casefold()
+    if loc and ex:
+        return f"loc:{topic_id}:{loc}:{ex}:{sub}"
+    return ""
+
+
+def _derive_distinct_learning_value(task: dict[str, Any]) -> str:
+    existing = str(task.get("distinct_learning_value") or "").strip()
+    if existing:
+        return existing
+    kind = str(task.get("kind") or "exercise").strip().casefold()
+    topic_label = str(task.get("topic_label") or task.get("topic_id") or "this topic").strip()
+    fam_label = str(task.get("family_label") or task.get("family_id") or "").strip()
+    variant_id = str(task.get("variant_id") or "").strip()
+    constraints = [str(c).strip() for c in (task.get("constraints") or ()) if str(c).strip()]
+    ex_label = str(task.get("exercise_label") or "").strip()
+    ex_ref = str(task.get("exercise") or task.get("item_id") or "").strip()
+    src_kind = str(task.get("source_kind") or "TD/TP").strip().upper()
+
+    if kind == "exam_practice":
+        base = fam_label or topic_label
+        qualifiers: list[str] = []
+        if variant_id:
+            qualifiers.append(f"variant {variant_id}")
+        if constraints:
+            qualifiers.append(f"constraints: {', '.join(constraints)}")
+        lv = str(task.get("learning_value") or "").strip().casefold()
+        verb = "Introduces" if lv != "distinct_variation" else "Adds distinct variation for"
+        if qualifiers:
+            return f"{verb} {base} ({'; '.join(qualifiers)}) in {topic_label}."
+        return f"{verb} {base} using exam-style formulation in {topic_label}."
+    if kind == "bridging":
+        label = ex_label or ex_ref or str(task.get("title") or "bridge exercise").strip()
+        return f"Bridges reading into first application for {topic_label} via {label}."
+    if kind == "td_tp":
+        if ex_label:
+            return f"Builds {topic_label} skill: {ex_label}."
+        if ex_ref:
+            return f"Applies {topic_label} concepts through {src_kind} {ex_ref}."
+        return f"Applies {topic_label} concepts through targeted {src_kind} practice."
+    title = str(task.get("title") or "").strip()
+    return f"Teaches distinct skill in {topic_label}: {title}." if title else f"Teaches distinct skill in {topic_label}."
+
+
+def _normalize_section_label(raw: Any, default: str = "core") -> str:
+    val = str(raw or default).strip().casefold()
+    if val in {"optional", "excellence", "road_to_excellence"}:
+        return "optional"
+    return "core"
+
+
+def load_selection_rationale(root: str | Path) -> dict[str, Any] | None:
+    """Load persisted .exam-prep/planning/selection-rationale.json or return None if absent."""
+    canonical_root = subject_state.resolve_subject_root(root)
+    path = canonical_root / SELECTION_RATIONALE_REL
+    if not path.is_file():
+        return None
+    doc = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(doc, dict):
+        raise ValueError(f"Invalid selection rationale document at {SELECTION_RATIONALE_REL}")
+    return doc
+
+
+def validate_selection_rationale(
+    rationale: Any,
+    *,
+    study_plan: dict[str, Any] | None = None,
+    require_reading_minimality: bool = True,
+    raise_on_error: bool = False,
+) -> dict[str, Any]:
+    """Deterministically validate reading minimality, distinct learning value, skipped drills, and repetition guards."""
+    violations: list[dict[str, Any]] = []
+
+    def _fail(kind: str, message: str, **ctx: Any) -> None:
+        violations.append({"kind": kind, "message": message, **ctx})
+
+    def _finalize(
+        *,
+        reading_count: int = 0,
+        selected_count: int = 0,
+        excused_count: int = 0,
+        skipped_count: int = 0,
+    ) -> dict[str, Any]:
+        result = {
+            "ok": len(violations) == 0,
+            "violations": violations,
+            "summary": {
+                "reading_count": reading_count,
+                "selected_exercise_count": selected_count,
+                "excused_repetitive_count": excused_count,
+                "skipped_drill_count": skipped_count,
+            },
+        }
+        if raise_on_error and violations:
+            raise SelectionRationaleError(violations)
+        return result
+
+    if not isinstance(rationale, dict):
+        _fail("invalid_schema", "Selection rationale must be a JSON object.")
+        return _finalize()
+
+    readings = rationale.get("readings")
+    selected_exercises = rationale.get("selected_exercises")
+    skipped_drills = rationale.get("skipped_drills")
+    if not isinstance(readings, list) or not isinstance(selected_exercises, list) or not isinstance(skipped_drills, list):
+        _fail(
+            "invalid_schema",
+            "Selection rationale must contain list fields 'readings', 'selected_exercises', and 'skipped_drills'.",
+        )
+        return _finalize()
+
+    plan_tasks_by_id: dict[str, dict[str, Any]] = {}
+    plan_read_ids: set[str] = set()
+    plan_exercise_ids: set[str] = set()
+    if isinstance(study_plan, dict):
+        for task in _iter_plan_tasks(study_plan):
+            tid = str(task.get("id") or "").strip()
+            if not tid:
+                continue
+            plan_tasks_by_id[tid] = task
+            if str(task.get("kind") or "").strip().casefold() == "read":
+                plan_read_ids.add(tid)
+            else:
+                plan_exercise_ids.add(tid)
+
+    # Collect live task IDs for reading dependency validation.
+    seen_reading_ids: set[str] = set()
+    seen_exercise_ids: set[str] = set()
+    for entry in readings:
+        if isinstance(entry, dict) and str(entry.get("task_id") or "").strip():
+            seen_reading_ids.add(str(entry["task_id"]).strip())
+    for entry in selected_exercises:
+        if isinstance(entry, dict) and str(entry.get("task_id") or "").strip():
+            seen_exercise_ids.add(str(entry["task_id"]).strip())
+    live_ids = set(plan_tasks_by_id.keys()) | seen_reading_ids | seen_exercise_ids
+
+    # 1. Validate readings and minimality justifications.
+    checked_read_ids: set[str] = set()
+    for idx, entry in enumerate(readings):
+        if not isinstance(entry, dict):
+            _fail("invalid_reading_entry", f"readings[{idx}] must be an object.")
+            continue
+        tid = str(entry.get("task_id") or "").strip()
+        if not tid:
+            _fail("invalid_reading_entry", f"readings[{idx}] is missing task_id.")
+            continue
+        if tid in checked_read_ids:
+            _fail("duplicate_reading_entry", f"Duplicate reading entry for task {tid!r}.", task_id=tid)
+            continue
+        checked_read_ids.add(tid)
+        if plan_tasks_by_id and tid not in plan_read_ids:
+            _fail("dangling_reading_entry", f"Reading entry {tid!r} does not match a reading task in study_plan.", task_id=tid)
+        if require_reading_minimality and not reading_evidence_complete(tid, entry, live_ids):
+            _fail(
+                "incomplete_reading_minimality",
+                f"Reading {tid!r} lacks a passage-specific minimality justification (without_it and live needed_by_task_ids).",
+                task_id=tid,
+            )
+    for missing_read_id in sorted(plan_read_ids - checked_read_ids):
+        _fail(
+            "missing_reading_entry",
+            f"Reading task {missing_read_id!r} is missing from selection-rationale.json.",
+            task_id=missing_read_id,
+        )
+
+    # 2. Validate selected exercises, distinct learning value, and repetitive-drill guard.
+    checked_ex_ids: set[str] = set()
+    ex_by_id: dict[str, dict[str, Any]] = {}
+    first_by_skill_key: dict[str, str] = {}
+    first_by_phys_key: dict[str, str] = {}
+    excused_count = 0
+
+    for idx, entry in enumerate(selected_exercises):
+        if not isinstance(entry, dict):
+            _fail("invalid_exercise_entry", f"selected_exercises[{idx}] must be an object.")
+            continue
+        tid = str(entry.get("task_id") or "").strip()
+        if not tid:
+            _fail("invalid_exercise_entry", f"selected_exercises[{idx}] is missing task_id.")
+            continue
+        if tid in checked_ex_ids:
+            _fail("duplicate_exercise_entry", f"Duplicate selected_exercises entry for task {tid!r}.", task_id=tid)
+            continue
+        checked_ex_ids.add(tid)
+
+        plan_task = plan_tasks_by_id.get(tid) or {}
+        if plan_tasks_by_id and tid not in plan_exercise_ids:
+            _fail(
+                "dangling_exercise_entry",
+                f"Selected exercise {tid!r} does not match an exercise task in study_plan.",
+                task_id=tid,
+            )
+
+        # Keep authoritative study_plan task metadata non-shadowable by selection-rationale.json.
+        merged: dict[str, Any] = {**entry, **plan_task} if plan_task else dict(entry)
+        section = _normalize_section_label(merged.get("section"))
+        ex_by_id[tid] = merged
+
+        dlv = entry.get("distinct_learning_value")
+        if not dlv and plan_task:
+            dlv = plan_task.get("distinct_learning_value")
+        if not _is_concrete_rationale_text(dlv):
+            _fail(
+                "missing_distinct_learning_value",
+                f"Selected exercise {tid!r} ({section}) lacks a concrete distinct_learning_value rationale.",
+                task_id=tid,
+                section=section,
+            )
+
+        # Detect collisions across both authoritative study_plan fields and any explicit entry overrides.
+        skill_keys: list[str] = []
+        for candidate_key in (_exercise_skill_key(plan_task) if plan_task else "", _exercise_skill_key(entry)):
+            if candidate_key and candidate_key not in skill_keys:
+                skill_keys.append(candidate_key)
+        phys_keys: list[str] = []
+        for candidate_pk in (_exercise_physical_key(plan_task) if plan_task else "", _exercise_physical_key(entry)):
+            if candidate_pk and candidate_pk not in phys_keys:
+                phys_keys.append(candidate_pk)
+
+        explicit_rep = _is_explicitly_repetitive(plan_task) or _is_explicitly_repetitive(entry)
+        duplicate_of = _record_and_find_duplicate(tid, skill_keys, phys_keys, first_by_skill_key, first_by_phys_key)
+
+        is_repeat = explicit_rep or duplicate_of is not None
+        if "repetition_reason" in entry:
+            rep_reason = entry.get("repetition_reason")
+        elif plan_task:
+            rep_reason = plan_task.get("repetition_reason")
+        else:
+            rep_reason = None
+
+        if is_repeat:
+            if _is_concrete_rationale_text(rep_reason):
+                excused_count += 1
+            else:
+                ref_note = f" (repeats {duplicate_of!r})" if duplicate_of else ""
+                section_label = "Essential (80/20)" if section == "core" else "Road to Excellence"
+                _fail(
+                    "unexcused_repetitive_drill",
+                    f"Repetitive drill {tid!r} in {section_label}{ref_note} requires a concrete repetition_reason.",
+                    task_id=tid,
+                    section=section,
+                    duplicate_of=duplicate_of,
+                )
+
+    for missing_ex_id in sorted(plan_exercise_ids - checked_ex_ids):
+        _fail(
+            "missing_exercise_entry",
+            f"Exercise task {missing_ex_id!r} is missing from selection-rationale.json.",
+            task_id=missing_ex_id,
+        )
+
+    # 3. Validate skipped drills and covered_by_task_id skill coverage.
+    for idx, entry in enumerate(skipped_drills):
+        if not isinstance(entry, dict):
+            _fail("invalid_skipped_drill", f"skipped_drills[{idx}] must be an object.")
+            continue
+        drill_id = str(entry.get("drill_id") or entry.get("question_id") or entry.get("item_id") or "").strip()
+        if not drill_id:
+            _fail("invalid_skipped_drill", f"skipped_drills[{idx}] is missing drill_id.")
+            drill_id = f"skipped[{idx}]"
+        covered_id = str(entry.get("covered_by_task_id") or "").strip()
+        if not covered_id:
+            _fail(
+                "missing_covered_by_task_id",
+                f"Skipped drill {drill_id!r} is missing required covered_by_task_id.",
+                drill_id=drill_id,
+            )
+            continue
+        if covered_id in checked_read_ids or covered_id in plan_read_ids:
+            _fail(
+                "covering_task_not_exercise",
+                f"Skipped drill {drill_id!r} references reading task {covered_id!r} instead of an exercise study task.",
+                drill_id=drill_id,
+                covered_by_task_id=covered_id,
+            )
+            continue
+        covering = ex_by_id.get(covered_id)
+        if covering is None or (plan_tasks_by_id and covered_id not in plan_exercise_ids):
+            _fail(
+                "invalid_covered_by_task_id",
+                f"Skipped drill {drill_id!r} references unknown or unassigned covered_by_task_id {covered_id!r}.",
+                drill_id=drill_id,
+                covered_by_task_id=covered_id,
+            )
+            continue
+
+        skip_skill = _exercise_skill_key(entry)
+        cov_skill = _exercise_skill_key(covering)
+        skip_fam = str(entry.get("family_id") or "").strip().casefold()
+        cov_fam = str(covering.get("family_id") or "").strip().casefold()
+        skip_topic = str(entry.get("topic_id") or "").strip().casefold()
+        cov_topic = str(covering.get("topic_id") or "").strip().casefold()
+
+        if skip_skill and cov_skill and skip_skill != cov_skill:
+            _fail(
+                "covering_task_skill_mismatch",
+                f"Skipped drill {drill_id!r} (skill {skip_skill!r}) is not covered by {covered_id!r} (skill {cov_skill!r}).",
+                drill_id=drill_id,
+                covered_by_task_id=covered_id,
+            )
+        elif skip_fam and cov_fam and skip_fam != cov_fam:
+            _fail(
+                "covering_task_skill_mismatch",
+                f"Skipped drill {drill_id!r} (question type {skip_fam!r}) is not covered by {covered_id!r} (question type {cov_fam!r}).",
+                drill_id=drill_id,
+                covered_by_task_id=covered_id,
+            )
+        elif (skip_fam and not cov_fam) or (skip_skill and not cov_skill):
+            _fail(
+                "covering_task_skill_mismatch",
+                f"Skipped drill {drill_id!r} references {covered_id!r}, which lacks matching skill/question type metadata.",
+                drill_id=drill_id,
+                covered_by_task_id=covered_id,
+            )
+        elif not skip_skill and not skip_fam and skip_topic and cov_topic and skip_topic != cov_topic:
+            _fail(
+                "covering_task_skill_mismatch",
+                f"Skipped drill {drill_id!r} (topic {skip_topic!r}) is not covered by {covered_id!r} (topic {cov_topic!r}).",
+                drill_id=drill_id,
+                covered_by_task_id=covered_id,
+            )
+        elif not skip_skill and not skip_fam and not skip_topic:
+            _fail(
+                "covering_task_skill_mismatch",
+                f"Skipped drill {drill_id!r} lacks skill_key, family_id, and topic_id metadata to verify coverage by {covered_id!r}.",
+                drill_id=drill_id,
+                covered_by_task_id=covered_id,
+            )
+
+    return _finalize(
+        reading_count=len(readings),
+        selected_count=len(selected_exercises),
+        excused_count=excused_count,
+        skipped_count=len(skipped_drills),
+    )
+
+
+def build_selection_rationale(
+    study_plan: dict[str, Any],
+    *,
+    skipped_drills: list[dict[str, Any]] | None = None,
+    root: str | Path | None = None,
+    write: bool = False,
+    owner_role: str = "parent",
+    require_valid: bool = False,
+) -> dict[str, Any]:
+    """Build and optionally persist .exam-prep/planning/selection-rationale.json from a study plan."""
+    if write:
+        checkpoints.require_parent_writer(owner_role, "selection rationale")
+        if root is None:
+            raise ValueError("root is required when write=True")
+    if not isinstance(study_plan, dict):
+        raise ValueError("study_plan must be a dict.")
+
+    readings: list[dict[str, Any]] = []
+    selected_exercises: list[dict[str, Any]] = []
+    reading_justs = study_plan.get("reading_justifications") if isinstance(study_plan.get("reading_justifications"), dict) else {}
+
+    seen_skill_keys: dict[str, str] = {}
+    seen_phys_keys: dict[str, str] = {}
+
+    for task in _iter_plan_tasks(study_plan):
+        tid = str(task.get("id") or "").strip()
+        if not tid:
+            continue
+        kind = str(task.get("kind") or "").strip().casefold()
+        section = _normalize_section_label(task.get("section"))
+        if kind == "read":
+            just = task.get("justification") if isinstance(task.get("justification"), dict) else {}
+            indexed_just = reading_justs.get(tid) if isinstance(reading_justs.get(tid), dict) else {}
+            needed = just.get("needed_by_task_ids")
+            if needed is None:
+                needed = indexed_just.get("needed_by_task_ids")
+            without_it = just.get("without_it")
+            if without_it is None:
+                without_it = indexed_just.get("without_it")
+            reading_entry: dict[str, Any] = {
+                "task_id": tid,
+                "topic_id": task.get("topic_id"),
+                "section": section,
+                "source_locator": task.get("source_locator"),
+                "pages": copy.deepcopy(task.get("pages")),
+                "passage_label": task.get("passage_label"),
+                "needed_by_task_ids": list(needed or ()),
+                "without_it": str(without_it or "").strip(),
+            }
+            readings.append(reading_entry)
+            continue
+
+        skill_key = _exercise_skill_key(task)
+        phys_key = _exercise_physical_key(task)
+        duplicate_of = _record_and_find_duplicate(
+            tid,
+            [skill_key] if skill_key else [],
+            [phys_key] if phys_key else [],
+            seen_skill_keys,
+            seen_phys_keys,
+        )
+
+        rep_reason_raw = task.get("repetition_reason")
+        rep_reason = str(rep_reason_raw).strip() if isinstance(rep_reason_raw, str) and rep_reason_raw.strip() else None
+        is_rep = _is_explicitly_repetitive(task) or duplicate_of is not None
+        ex_entry: dict[str, Any] = {
+            "task_id": tid,
+            "kind": kind or "exercise",
+            "section": section,
+            "topic_id": task.get("topic_id"),
+            "family_id": task.get("family_id"),
+            "skill_key": skill_key or None,
+            "learning_value": task.get("learning_value"),
+            "distinct_learning_value": _derive_distinct_learning_value(task),
+            "question_id": task.get("question_id"),
+            "exercise": task.get("exercise"),
+            "subpart": task.get("subpart"),
+            "source_locator": task.get("source_locator"),
+            "variant_id": task.get("variant_id"),
+            "constraints": list(task.get("constraints") or ()),
+            "is_repetitive": is_rep,
+            "repetition_reason": rep_reason,
+        }
+        if duplicate_of is not None:
+            ex_entry["duplicate_of"] = duplicate_of
+        selected_exercises.append(ex_entry)
+
+    norm_skipped = [copy.deepcopy(item) for item in (skipped_drills or ()) if isinstance(item, dict)]
+
+    rationale: dict[str, Any] = {
+        "schema_version": SELECTION_RATIONALE_SCHEMA_VERSION,
+        "stage": "selection_rationale",
+        "readings": readings,
+        "selected_exercises": selected_exercises,
+        "skipped_drills": norm_skipped,
+    }
+    validation = validate_selection_rationale(
+        rationale,
+        study_plan=study_plan,
+        require_reading_minimality=True,
+        raise_on_error=require_valid,
+    )
+    rationale["validation"] = {
+        "ok": validation["ok"],
+        "violations": validation["violations"],
+    }
+    rationale["summary"] = validation["summary"]
+
+    if write and root is not None:
+        canonical_root = subject_state.resolve_subject_root(root)
+        plan_dir = subject_state.ensure_state_dir(canonical_root) / "planning"
+        plan_dir.mkdir(parents=True, exist_ok=True)
+        subject_state.atomic_write_json(plan_dir / SELECTION_RATIONALE_FILENAME, rationale)
+
+    return rationale
+
+
 def build_study_plan(
     synthesis_products: dict[str, dict[str, Any]],
     *,
@@ -5484,6 +6079,7 @@ def build_study_plan(
     assigned_this_plan: set[str] = set()
     scheduled_questions: set[str] = set()
     updated_id_map: dict[str, str] = dict(known_id_map)
+    pending_skipped_drills: list[dict[str, Any]] = []
 
     def _lookup_existing_task_id(task_obj: dict[str, Any], *, is_sole_read: bool = False) -> str | None:
         tkey = task_identity_key(task_obj)
@@ -5657,56 +6253,90 @@ def build_study_plan(
             t_fams = []
         # 2. Introductory TD/TP work where useful (avoiding whole-sheet dumps by default)
         td_candidates: list[dict[str, Any]] = []
-        seen_td: set[tuple[str, str, str]] = set()
+        seen_td_ref: dict[tuple[str, str, str], dict[str, Any]] = {}
         for link in list(cm_t.get("td_links") or ()) + list(cm_t.get("tp_links") or ()):
             if prerequisite_only or not isinstance(link, dict) or not _matches_exam_format(link, exam_format):
                 continue
             loc = str(link.get("locator") or "").strip()
             ex_id = str(link.get("exercise") or link.get("td_id") or link.get("tp_id") or "").strip()
+            alt_id = str(link.get("td_id") or link.get("tp_id") or ex_id).strip()
             part = _exercise_part(link)
-            if (loc, ex_id, part) not in seen_td and (loc or ex_id):
-                seen_td.add((loc, ex_id, part))
-                seen_td.add((loc, str(link.get("td_id") or link.get("tp_id") or ex_id), part))
-                role_low = str(link.get("role") or "").strip().casefold()
-                is_found = bool(link.get("is_foundation") or role_low in {"foundation", "intro", "introductory", "bridging"})
-                is_br = bool(link.get("is_bridging") or role_low == "bridging")
-                ex_label = str(link.get("label") or link.get("title") or "").strip() or None
-                cand: dict[str, Any] = {
-                    "source_kind": "tp" if link.get("tp_id") else "td",
-                    "source_id": link.get("source_id"),
+            if not (loc or ex_id):
+                continue
+            existing_cand = seen_td_ref.get((loc, ex_id, part)) or seen_td_ref.get((loc, alt_id, part))
+            if existing_cand is not None:
+                pending_skipped_drills.append({
+                    "drill_id": str(link.get("td_id") or link.get("tp_id") or ex_id or loc).strip(),
+                    "kind": "td_tp",
+                    "topic_id": tid,
                     "source_locator": loc,
-                    "pages": copy.deepcopy(link.get("pages")),
-                    "span": str(link.get("span") or "").strip() or None,
-                    "exercise": str(link.get("exercise") or link.get("td_id") or link.get("tp_id") or "").strip() or None,
-                    "subpart": str(link.get("subpart") or "").strip() or None,
-                    "exercise_label": ex_label,
-                    "item_id": link.get("td_id") or link.get("tp_id"),
-                }
-                if is_found:
-                    cand["is_foundation"] = True
-                if is_br:
-                    cand["is_bridging"] = True
-                td_candidates.append(cand)
+                    "exercise": ex_id or None,
+                    "subpart": part or None,
+                    "_covered_by_cand": existing_cand,
+                    "reason": f"Duplicate TD/TP drill covering the same exercise as {existing_cand.get('exercise') or existing_cand.get('item_id')}.",
+                })
+                continue
+            role_low = str(link.get("role") or "").strip().casefold()
+            is_found = bool(link.get("is_foundation") or role_low in {"foundation", "intro", "introductory", "bridging"})
+            is_br = bool(link.get("is_bridging") or role_low == "bridging")
+            ex_label = str(link.get("label") or link.get("title") or "").strip() or None
+            cand: dict[str, Any] = {
+                "source_kind": "tp" if link.get("tp_id") else "td",
+                "source_id": link.get("source_id"),
+                "source_locator": loc,
+                "pages": copy.deepcopy(link.get("pages")),
+                "span": str(link.get("span") or "").strip() or None,
+                "exercise": ex_id or None,
+                "subpart": str(link.get("subpart") or "").strip() or None,
+                "exercise_label": ex_label,
+                "item_id": link.get("td_id") or link.get("tp_id"),
+            }
+            if is_found:
+                cand["is_foundation"] = True
+            if is_br:
+                cand["is_bridging"] = True
+            seen_td_ref[(loc, ex_id, part)] = cand
+            seen_td_ref[(loc, alt_id, part)] = cand
+            td_candidates.append(cand)
         for p in t_fams:
             fid = str(p.get("family_id") or "")
             for br in bridges_by_fid.get(fid, ()):
                 loc = str(br.get("locator") or "").strip()
                 ex_id = str(br.get("source_ref") or "").strip()
+                br_ex = str(br.get("exercise") or ex_id or "").strip()
                 part = _exercise_part(br)
-                if (loc, ex_id, part) not in seen_td and (loc or ex_id):
-                    seen_td.add((loc, ex_id, part))
-                    ex_label = str(br.get("label") or br.get("title") or "").strip() or None
-                    td_candidates.append({
-                        "source_kind": str(br.get("source_kind") or "td"),
-                        "source_id": br.get("source_id"),
-                        "source_locator": loc,
-                        "pages": copy.deepcopy(br.get("pages")),
-                        "span": str(br.get("span") or "").strip() or None,
-                        "exercise": br.get("exercise") or ex_id or None,
-                        "subpart": str(br.get("subpart") or "").strip() or None,
-                        "exercise_label": ex_label,
-                        "item_id": ex_id or None,
-                    })
+                if not (loc or ex_id or br_ex):
+                    continue
+                existing_cand = seen_td_ref.get((loc, ex_id, part)) or seen_td_ref.get((loc, br_ex, part))
+                if existing_cand is not None:
+                    same_item_id = bool(ex_id and ex_id == str(existing_cand.get("item_id") or "").strip())
+                    if not same_item_id:
+                        pending_skipped_drills.append({
+                            "drill_id": str(ex_id or br_ex or loc).strip(),
+                            "kind": str(br.get("source_kind") or "td"),
+                            "topic_id": tid,
+                            "source_locator": loc,
+                            "exercise": br_ex or None,
+                            "subpart": part or None,
+                            "_covered_by_cand": existing_cand,
+                            "reason": f"Duplicate TD/TP bridge covering the same exercise as {existing_cand.get('exercise') or existing_cand.get('item_id')}.",
+                        })
+                    continue
+                ex_label = str(br.get("label") or br.get("title") or "").strip() or None
+                cand = {
+                    "source_kind": str(br.get("source_kind") or "td"),
+                    "source_id": br.get("source_id"),
+                    "source_locator": loc,
+                    "pages": copy.deepcopy(br.get("pages")),
+                    "span": str(br.get("span") or "").strip() or None,
+                    "exercise": br_ex or None,
+                    "subpart": str(br.get("subpart") or "").strip() or None,
+                    "exercise_label": ex_label,
+                    "item_id": ex_id or None,
+                }
+                seen_td_ref[(loc, ex_id, part)] = cand
+                seen_td_ref[(loc, br_ex, part)] = cand
+                td_candidates.append(cand)
 
         if td_candidates:
             # Essential (80/20) selects up to 2 targeted exercises; extra distinct exercises move to Road to Excellence
@@ -5723,7 +6353,9 @@ def build_study_plan(
                 }
                 if is_mastered and (td_task.get("is_foundation") or td_task.get("is_bridging")) and not _is_already_checked(td_task):
                     continue
-                topic_tasks.append(_assign_task_id(td_task))
+                assigned_td = _assign_task_id(td_task)
+                cand["_assigned_task"] = assigned_td
+                topic_tasks.append(assigned_td)
             for cand in deferred_td:
                 td_opt: dict[str, Any] = {
                     "kind": "td_tp",
@@ -5735,7 +6367,9 @@ def build_study_plan(
                 }
                 if is_mastered and (td_opt.get("is_foundation") or td_opt.get("is_bridging")) and not _is_already_checked(td_opt):
                     continue
-                extra_opt_tasks.append(_assign_task_id(td_opt))
+                assigned_td_opt = _assign_task_id(td_opt)
+                cand["_assigned_task"] = assigned_td_opt
+                extra_opt_tasks.append(assigned_td_opt)
         elif not prerequisite_only and not is_mastered:
             _add_gap("missing_td_tp_practice", tid, f"No matching TD/TP exercise found for {title}.", topic_id=tid, title=title)
 
@@ -5744,10 +6378,28 @@ def build_study_plan(
             for p in t_fams:
                 fid = str(p.get("family_id") or "")
                 f_label = str(p.get("label") or fid)
-                distinct_qs = _select_distinct_exam_questions([
+                distinct_qs, skipped_qs = _partition_distinct_exam_questions([
                     q for q in qs_by_fid.get(fid, [])
                     if tid in (_effective_topic_ids(q) or [tid])
                 ])
+                for sk in skipped_qs:
+                    dup_q = sk["question"]
+                    dup_qid = str(dup_q.get("canonical_id") or "").strip()
+                    if not dup_qid:
+                        continue
+                    pending_skipped_drills.append({
+                        "drill_id": dup_qid,
+                        "kind": "exam_practice",
+                        "topic_id": tid,
+                        "family_id": fid,
+                        "source_locator": str(dup_q.get("source_locator") or "").strip(),
+                        "exercise": str(dup_q.get("exercise") or "").strip() or None,
+                        "subpart": str(dup_q.get("subpart") or "").strip() or None,
+                        "variant_id": sk["variant_id"],
+                        "constraints": list(sk["constraints"]),
+                        "_covered_by_question_id": sk["covered_by_question_id"],
+                        "reason": f"Same question type ({fid}) and variant constraints already covered.",
+                    })
                 if not distinct_qs:
                     continue
                 for idx, q in enumerate(distinct_qs):
@@ -6114,8 +6766,45 @@ def build_study_plan(
             raise PrerequisiteGraphError(missing_for_plan)
 
     if write and root is not None:
+        # Resolve skipped repetitive drills against final locked task IDs.
+        task_by_id: dict[str, dict[str, Any]] = {}
+        task_id_by_question_id: dict[str, str] = {}
+        for t_obj in all_plan_tasks:
+            q_id = str(t_obj.get("question_id") or "").strip()
+            t_id = str(t_obj.get("id") or "").strip()
+            if t_id:
+                task_by_id[t_id] = t_obj
+            if q_id and t_id:
+                task_id_by_question_id[q_id] = t_id
+        resolved_skipped_drills: list[dict[str, Any]] = []
+        seen_skipped_keys: set[tuple[str, str, str]] = set()
+        for sk in pending_skipped_drills:
+            cov_task_id = ""
+            if "_covered_by_question_id" in sk:
+                cov_task_id = task_id_by_question_id.get(str(sk["_covered_by_question_id"] or "").strip(), "")
+            elif isinstance(sk.get("_covered_by_cand"), dict):
+                assigned_ref = sk["_covered_by_cand"].get("_assigned_task")
+                if isinstance(assigned_ref, dict):
+                    cov_task_id = str(assigned_ref.get("id") or "").strip()
+            if not cov_task_id or cov_task_id not in live_task_ids:
+                continue
+            cov_task = task_by_id.get(cov_task_id) or {}
+            dedup_key = (str(sk.get("drill_id") or ""), str(sk.get("topic_id") or ""), cov_task_id)
+            if dedup_key in seen_skipped_keys:
+                continue
+            seen_skipped_keys.add(dedup_key)
+            clean_sk = {k: v for k, v in sk.items() if not k.startswith("_")}
+            clean_sk["covered_by_task_id"] = cov_task_id
+            if clean_sk.get("kind") == "exam_practice":
+                # Use the covering task's skill_key when a multi-topic question was assigned under a sibling topic.
+                cov_skill = _exercise_skill_key(cov_task)
+                clean_sk["skill_key"] = cov_skill or _exercise_skill_key(clean_sk) or None
+            resolved_skipped_drills.append(clean_sk)
+
         plan["prerequisite_graph_rel"] = PREREQUISITE_GRAPH_REL
         plan["requires_prerequisite_graph"] = True
+        plan["selection_rationale_rel"] = SELECTION_RATIONALE_REL
+        plan["requires_selection_rationale"] = True
         final_graph = build_prerequisite_graph(
             synthesis_products,
             course_map=course_map,
@@ -6125,18 +6814,27 @@ def build_study_plan(
             write=False,
             owner_role=owner_role,
         )
+        selection_rationale = build_selection_rationale(
+            plan,
+            skipped_drills=resolved_skipped_drills,
+            write=False,
+            owner_role=owner_role,
+        )
         canonical_root = subject_state.resolve_subject_root(root)
-        # Snapshot last-known-good state before writing either prerequisite-graph.json or study-plan.json.
+        # Snapshot last-known-good state before writing prerequisite-graph.json, selection-rationale.json, or study-plan.json.
         subject_state.snapshot_subject(canonical_root)
         plan_dir = subject_state.ensure_state_dir(canonical_root) / "planning"
         plan_dir.mkdir(parents=True, exist_ok=True)
         subject_state.atomic_write_json(plan_dir / PREREQUISITE_GRAPH_FILENAME, final_graph)
+        subject_state.atomic_write_json(plan_dir / SELECTION_RATIONALE_FILENAME, selection_rationale)
         subject_state.atomic_write_json(plan_dir / "study-plan.json", plan)
         manifest = subject_state.StateManifest(canonical_root, owner_role=owner_role)
         if manifest.exists():
             manifest.update(
                 requires_prerequisite_graph=True,
                 prerequisite_graph_rel=PREREQUISITE_GRAPH_REL,
+                requires_selection_rationale=True,
+                selection_rationale_rel=SELECTION_RATIONALE_REL,
             )
 
     return plan
@@ -6156,6 +6854,7 @@ def build_planner_brief(
     exam_guidance: dict[str, Any] | None = None,
     study_plan: dict[str, Any] | None = None,
     prerequisite_graph: dict[str, Any] | None = None,
+    selection_rationale: dict[str, Any] | None = None,
     root: str | Path | None = None,
     write: bool = False,
     owner_role: str = "parent",
@@ -6289,6 +6988,9 @@ def build_planner_brief(
     eff_prereq_graph = prerequisite_graph
     if eff_prereq_graph is None and root is not None:
         eff_prereq_graph = load_prerequisite_graph(root)
+    eff_selection = selection_rationale
+    if eff_selection is None and root is not None:
+        eff_selection = load_selection_rationale(root)
 
     lookups = list(deeper_lookups) if deeper_lookups is not None else [
         ".exam-prep/evidence/reconciled.json",
@@ -6298,6 +7000,8 @@ def build_planner_brief(
     ]
     if isinstance(eff_prereq_graph, dict) and PREREQUISITE_GRAPH_REL not in lookups:
         lookups.append(PREREQUISITE_GRAPH_REL)
+    if isinstance(eff_selection, dict) and SELECTION_RATIONALE_REL not in lookups:
+        lookups.append(SELECTION_RATIONALE_REL)
 
     evidence_and_uncertainty = {
         "is_no_exam": is_no_exam,
@@ -6388,6 +7092,16 @@ def build_planner_brief(
             "study_task_count": len(pg_targets.get("study_tasks") or ()),
             "terminal_endpoints": copy.deepcopy(eff_prereq_graph.get("terminal_endpoints") or {}),
             "validation_ok": bool((eff_prereq_graph.get("validation") or {}).get("ok")),
+        }
+    if isinstance(eff_selection, dict):
+        sel_summary = eff_selection.get("summary") if isinstance(eff_selection.get("summary"), dict) else {}
+        brief["selection_rationale_summary"] = {
+            "schema_version": eff_selection.get("schema_version"),
+            "reading_count": len(eff_selection.get("readings") or ()),
+            "selected_exercise_count": len(eff_selection.get("selected_exercises") or ()),
+            "excused_repetitive_count": int(sel_summary.get("excused_repetitive_count", 0)),
+            "skipped_drill_count": len(eff_selection.get("skipped_drills") or ()),
+            "validation_ok": bool((eff_selection.get("validation") or {}).get("ok")),
         }
 
     md_lines = [
@@ -6556,6 +7270,21 @@ def main(argv: list[str] | None = None) -> int:
     p_vpg.add_argument("--study-plan", default=None, dest="study_plan")
     p_vpg.add_argument("--json", action="store_true", dest="as_json")
 
+    p_sel = sub.add_parser("selection", help="Build and validate persisted selection-rationale.json under .exam-prep/planning/.")
+    p_sel.add_argument("--root", default=None)
+    p_sel.add_argument("--study-plan", default=None, dest="study_plan")
+    p_sel.add_argument("--skipped", default=None, help="Path to JSON list of skipped repetitive drills.")
+    p_sel.add_argument("--write", action="store_true")
+    p_sel.add_argument("--require-valid", action="store_true", dest="require_valid")
+    p_sel.add_argument("--owner-role", default="parent", dest="owner_role")
+    p_sel.add_argument("--json", action="store_true", dest="as_json")
+
+    p_vsel = sub.add_parser("validate-selection", help="Validate persisted or supplied selection-rationale.json.")
+    p_vsel.add_argument("--root", default=None)
+    p_vsel.add_argument("--rationale", default=None)
+    p_vsel.add_argument("--study-plan", default=None, dest="study_plan")
+    p_vsel.add_argument("--json", action="store_true", dest="as_json")
+
     p_plan = sub.add_parser("plan", help="Build budget-free progressive two-section study plan under .exam-prep/planning/.")
     p_plan.add_argument("--root", default=None)
     p_plan.add_argument("--course-map", default=None, dest="course_map")
@@ -6681,6 +7410,51 @@ def main(argv: list[str] | None = None) -> int:
             plan_path = Path(args.study_plan) if args.study_plan else root / PLANNING_DIR_REL / "study-plan.json"
             plan_obj = _load_json_if_exists(plan_path)
             res = validate_prerequisite_graph(graph_obj, study_plan=plan_obj)
+            _emit(res, as_json=args.as_json)
+            return 0 if res["ok"] else 1
+
+        if args.command == "selection":
+            plan_path = Path(args.study_plan) if args.study_plan else root / PLANNING_DIR_REL / "study-plan.json"
+            plan_obj = _load_json_if_exists(plan_path)
+            if plan_obj is None:
+                _emit({"ok": False, "error": f"Missing study plan: {plan_path.as_posix()}"}, as_json=args.as_json)
+                return 2
+            if args.skipped:
+                skipped_path = Path(args.skipped)
+                if not skipped_path.is_file():
+                    _emit({"ok": False, "error": f"Missing skipped-drills file: {skipped_path.as_posix()}"}, as_json=args.as_json)
+                    return 2
+                skipped_obj = json.loads(skipped_path.read_text(encoding="utf-8"))
+                if not isinstance(skipped_obj, list):
+                    _emit({"ok": False, "error": f"Skipped-drills file must contain a JSON list: {skipped_path.as_posix()}"}, as_json=args.as_json)
+                    return 2
+            else:
+                existing_sel = _load_json_if_exists(root / SELECTION_RATIONALE_REL)
+                skipped_obj = existing_sel.get("skipped_drills") if isinstance(existing_sel, dict) else None
+            try:
+                rationale = build_selection_rationale(
+                    plan_obj,
+                    skipped_drills=skipped_obj if isinstance(skipped_obj, list) else None,
+                    root=root,
+                    write=bool(args.write),
+                    owner_role=args.owner_role,
+                    require_valid=bool(args.require_valid),
+                )
+            except SelectionRationaleError as exc:
+                _emit({"ok": False, "error": str(exc), "violations": exc.violations}, as_json=args.as_json)
+                return 1
+            _emit({"ok": True, "root": root.as_posix(), **rationale}, as_json=args.as_json)
+            return 0
+
+        if args.command == "validate-selection":
+            rat_path = Path(args.rationale) if args.rationale else root / SELECTION_RATIONALE_REL
+            rat_obj = _load_json_if_exists(rat_path)
+            if rat_obj is None:
+                _emit({"ok": False, "error": f"Missing selection rationale: {rat_path.as_posix()}"}, as_json=args.as_json)
+                return 2
+            plan_path = Path(args.study_plan) if args.study_plan else root / PLANNING_DIR_REL / "study-plan.json"
+            plan_obj = _load_json_if_exists(plan_path)
+            res = validate_selection_rationale(rat_obj, study_plan=plan_obj)
             _emit(res, as_json=args.as_json)
             return 0 if res["ok"] else 1
 

@@ -37,6 +37,9 @@ def _make_chain_fixture(root: Path) -> tuple[dict, dict, dict]:
                 "prerequisites": [],
                 "emphasized": False,
                 "td_links": [],
+                "justification": {
+                    "without_it": "Without matrix multiplication rules, students cannot compute determinants or powers."
+                },
             },
             {
                 "topic_id": "determinants",
@@ -47,6 +50,9 @@ def _make_chain_fixture(root: Path) -> tuple[dict, dict, dict]:
                 "prerequisites": ["matrices"],
                 "emphasized": False,
                 "td_links": [],
+                "justification": {
+                    "without_it": "Without cofactor expansion, students cannot evaluate det(A - lambda I)."
+                },
             },
             {
                 "topic_id": "eigenvalues",
@@ -56,6 +62,9 @@ def _make_chain_fixture(root: Path) -> tuple[dict, dict, dict]:
                 "pages": [1, 8],
                 "prerequisites": ["determinants"],
                 "emphasized": True,
+                "justification": {
+                    "without_it": "Without the characteristic-equation method, students cannot solve TD 1 Exercise 1."
+                },
                 "td_links": [
                     {
                         "td_id": "td1-ex1",
