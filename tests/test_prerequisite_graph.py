@@ -663,6 +663,152 @@ class TestPrerequisiteGraph(unittest.TestCase):
             )
             review_flow.require_verified_publication(state_dir, manifest.load(), profile, legacy_plan)
 
+    def test_review_fix_regressions(self) -> None:
+        from tests.publication_fixture import READING_AUDIT
+        from tests.test_intake import make_base_capabilities
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            course_map, products, profile = _make_chain_fixture(root)
+
+            # (c.1) Exam-backed root topic lacking a course reading locator builds cleanly without crashing.
+            c1_cm = json.loads(json.dumps(course_map))
+            c1_cm["topics"] = [dict(c1_cm["topics"][2], prerequisites=[], locator="")]
+            c1_plan = synthesis.build_study_plan(products, course_map=c1_cm, profile=profile, root=root / "c1", write=True)
+            self.assertTrue(any(g["kind"] == "missing_reading_evidence" for g in c1_plan["gaps"]))
+
+            # (c.2) Ungrounded prerequisite topic with its own TD/TP task attaches inline callout and builds cleanly.
+            c2_cm = json.loads(json.dumps(course_map))
+            c2_cm["topics"][0]["locator"] = ""
+            c2_cm["topics"][0]["td_links"] = [
+                {"td_id": "td0-ex1", "source_id": "TD00", "locator": "TD/td1.pdf", "pages": [1, 1], "exercise": "Warmup"}
+            ]
+            c2_plan = synthesis.build_study_plan(products, course_map=c2_cm, profile=profile, root=root / "c2", write=True)
+            mat_task = next(t for t in c2_plan["tasks"] if t["topic_id"] == "matrices")
+            self.assertTrue(mat_task.get("missing_foundations"))
+
+            # (c.3) Scope expansion stops at mastered topic and does not pull unmastered upstream prerequisite.
+            c3_cm = json.loads(json.dumps(course_map))
+            c3_cm["topics"][0]["locator"] = ""
+            c3_profile = {**profile, "mastered_topics": ["determinants"], "scope_topics": ["eigenvalues"]}
+            c3_graph = synthesis.build_prerequisite_graph(products, course_map=c3_cm, profile=c3_profile)
+            self.assertNotIn("topic:matrices", c3_graph["nodes"])
+            self.assertEqual(c3_graph["terminal_endpoints"]["mastered_topics"], ["topic:determinants"])
+            self.assertEqual(c3_graph["terminal_endpoints"]["missing_foundation_gaps"], [])
+
+            # (c.4) Blank detail in inline callout rejected; nested-only task in core_topics checked.
+            c4_plan = synthesis.build_study_plan(products, course_map=c2_cm, profile=profile, root=root / "c4", write=True)
+            c4_graph = synthesis.load_prerequisite_graph(root / "c4")
+            assert c4_graph is not None
+            blank_detail = json.loads(json.dumps(c4_plan))
+            for task in blank_detail["tasks"]:
+                for mf in task.get("missing_foundations") or ():
+                    mf["detail"] = "   "
+            res_blank = synthesis.validate_prerequisite_graph(c4_graph, study_plan=blank_detail)
+            self.assertFalse(res_blank["ok"])
+            self.assertTrue(any(v["kind"] == "unflagged_missing_foundation" for v in res_blank["violations"]))
+
+            nested_only = {
+                "tasks": [],
+                "optional_tasks": [],
+                "core_topics": [{"topic_id": "eigenvalues", "tasks": [{"id": "T99", "kind": "read", "topic_id": "eigenvalues"}]}],
+            }
+            res_nested = synthesis.validate_prerequisite_graph(c4_graph, study_plan=nested_only)
+            self.assertFalse(res_nested["ok"])
+            self.assertTrue(any(v["kind"] == "missing_task_node" and v.get("task_id") == "T99" for v in res_nested["violations"]))
+
+            # (c.5) mastered=true with termination=None treated consistently as terminal (ignores upstream cycle/dangling).
+            mastered_none = {
+                "schema_version": synthesis.PREREQUISITE_GRAPH_SCHEMA_VERSION,
+                "nodes": {
+                    "topic:m": {
+                        "id": "topic:m",
+                        "kind": "topic",
+                        "label": "Mastered",
+                        "prerequisites": ["topic:missing_upstream"],
+                        "mastered": True,
+                        "evidence_gap": None,
+                        "termination": None,
+                    }
+                },
+                "targets": {"question_types": [], "study_tasks": []},
+            }
+            self.assertTrue(synthesis.validate_prerequisite_graph(mastered_none)["ok"])
+
+            # (c.6) study_task leaf with source_locator and no prerequisites is rejected.
+            orphan_task = {
+                "schema_version": synthesis.PREREQUISITE_GRAPH_SCHEMA_VERSION,
+                "nodes": {
+                    "task:T01": {
+                        "id": "task:T01",
+                        "kind": "study_task",
+                        "label": "Orphan",
+                        "prerequisites": [],
+                        "source_locator": "TD/td1.pdf",
+                        "mastered": False,
+                        "evidence_gap": None,
+                        "termination": None,
+                    }
+                },
+                "targets": {"question_types": [], "study_tasks": ["task:T01"]},
+            }
+            self.assertFalse(synthesis.validate_prerequisite_graph(orphan_task)["ok"])
+
+            # (c.7) Colliding concept gap slugs with different details do not overwrite each other.
+            c7_cm = json.loads(json.dumps(course_map))
+            c7_cm["topics"][0]["missing_foundations"] = [{"foundation": "Set-theory", "detail": "Detail A"}]
+            c7_cm["topics"][1]["missing_foundations"] = [{"foundation": "Set theory", "detail": "Detail B"}]
+            c7_graph = synthesis.build_prerequisite_graph(products, course_map=c7_cm, profile=profile)
+            gap_details = {
+                (n.get("evidence_gap") or {}).get("detail")
+                for n in c7_graph["nodes"].values()
+                if n.get("kind") == "concept"
+            }
+            self.assertEqual(gap_details, {"Detail A", "Detail B"})
+
+            # (a.2) Valid-but-empty supplied prerequisite_graph cannot be silently discarded by build_study_plan.
+            empty_valid = {
+                "schema_version": synthesis.PREREQUISITE_GRAPH_SCHEMA_VERSION,
+                "nodes": {},
+                "targets": {"question_types": [], "study_tasks": []},
+            }
+            with self.assertRaises(synthesis.PrerequisiteGraphError):
+                synthesis.build_study_plan(products, course_map=course_map, profile=profile, prerequisite_graph=empty_valid)
+
+            # (a.1) Stripping plan markers and deleting graph still blocks review when state.json recorded fresh run.
+            a1_root = root / "a1"
+            state_dir = subject_state.ensure_state_dir(a1_root)
+            subject_state.atomic_write_json(state_dir / "student-profile.json", profile)
+            subject_state.StateManifest(a1_root).init(subject_name="Linear Algebra")
+            manifest = subject_state.StateManifest(a1_root)
+            st = manifest.load()
+            st["execution"] = "interactive"
+            st["gate_revision"] = 1
+            st.setdefault("approvals", {})["draft"] = {"revision": 1, "status": "approved", "note": "ok"}
+            manifest.save(st)
+            a1_plan = synthesis.build_study_plan(products, course_map=course_map, profile=profile, root=a1_root, write=True)
+            a1_state = manifest.load()
+            self.assertTrue(a1_state.get("requires_prerequisite_graph"))
+            self.assertEqual(a1_state.get("prerequisite_graph_rel"), synthesis.PREREQUISITE_GRAPH_REL)
+            (state_dir / "planning" / "prerequisite-graph.json").unlink()
+            stripped_plan = {k: v for k, v in a1_plan.items() if k not in {"prerequisite_graph_rel", "requires_prerequisite_graph"}}
+            subject_state.atomic_write_json(state_dir / "planning" / "study-plan.json", stripped_plan)
+            brief = synthesis.build_planner_brief(products, profile=profile, study_plan=stripped_plan, root=a1_root, write=True)
+            dispatch = review_flow.prepare_planner_dispatch(a1_root, brief=brief, capabilities=make_base_capabilities(), write=True)
+            stripped_draft = {"author_role": "fresh_planner", "planning_mode": "simplified", "complete": True, "study_plan": stripped_plan, "omissions": [], "tradeoffs": ["ok"]}
+            with self.assertRaisesRegex(review_flow.ReviewerBundleError, "prerequisite-graph"):
+                review_flow.prepare_reviewer_bundle(
+                    a1_root, draft=stripped_draft, student_requirements=profile, course_map=course_map,
+                    evidence_products=products, raw_subparts=[], planner_context_id=dispatch["context_id"],
+                    simplified_planning=True,
+                )
+            with self.assertRaisesRegex(review_flow.ReviewerValidationError, "prerequisite-graph"):
+                review_flow.record_adjudication(
+                    a1_root, draft=stripped_draft,
+                    review_output={"findings": [], "reading_minimality_audit": READING_AUDIT, "checked_evidence": [{"target": "eigenvalues", "check": "Checked prereq chain"}]},
+                    decisions=[], budget_free=True,
+                )
+
 
 if __name__ == "__main__":
     unittest.main()
