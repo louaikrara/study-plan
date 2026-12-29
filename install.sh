@@ -462,6 +462,18 @@ PYEOF
   fi
 }
 
+extract_tar() {
+  local tar_file="$1"
+  local dest_dir="$2"
+  local hint="$3"
+  if ! command -v tar >/dev/null 2>&1; then
+    die "Cannot extract '$tar_file': 'tar' is not installed. Install tar, or $hint"
+  fi
+  mkdir -p "$dest_dir"
+  run_preserving_progress tar -xzf "$tar_file" -C "$dest_dir" \
+    || die "Failed to extract '$tar_file'. Check that the archive is intact, or $hint"
+}
+
 LAST_CURL_ERR=""
 
 curl_fetch() {
@@ -477,7 +489,8 @@ curl_fetch() {
     return 0
   fi
   if [ -s "$err_file" ]; then
-    LAST_CURL_ERR="$(awk 'NF { print; exit }' "$err_file")"
+    LAST_CURL_ERR="$(awk '/^curl:/ { curl_line=$0 } NF { last=$0 } END { if (curl_line != "") print curl_line; else print last }' "$err_file" 2>/dev/null || true)"
+    LAST_CURL_ERR="${LAST_CURL_ERR%.}"
   fi
   rm -f "$err_file"
   return "$rc"
@@ -524,9 +537,7 @@ if [ -n "$SOURCE_PATH" ]; then
         ;;
       *.tar.gz|*.tgz)
         progress_update 60 "Extracting & staging..."
-        mkdir -p "$TMP_DIR/extracted"
-        run_preserving_progress tar -xzf "$SOURCE_PATH" -C "$TMP_DIR/extracted" \
-          || die "Failed to extract '$SOURCE_PATH'. Check that the archive is intact, or extract it manually and re-run with --source <extracted-dir>."
+        extract_tar "$SOURCE_PATH" "$TMP_DIR/extracted" "extract it manually and re-run with --source <extracted-dir>."
         ;;
       *)
         die "Unsupported archive format: '$SOURCE_PATH' (expected directory, .zip, or .tar.gz)"
@@ -558,25 +569,25 @@ else
             die "Checksum entry for $ZIP_NAME is missing from SHA256SUMS.txt. Verify --ref '$REF' or retry later, or pass --skip-checksum only if you accept unverified downloads."
           fi
           SHA_ERR_FILE="$TMP_DIR/sha.err"
+          SHA_ERR_TEXT=""
           SHA_RC=0
           ACTUAL="$(sha256_file "$TMP_DIR/$ZIP_NAME" 2>"$SHA_ERR_FILE")" || SHA_RC=$?
           if [ -s "$SHA_ERR_FILE" ]; then
-            end_progress_line
-            cat "$SHA_ERR_FILE" >&2
+            SHA_ERR_TEXT="$(awk 'NF { last=$0 } END { print last }' "$SHA_ERR_FILE" 2>/dev/null || true)"
+            SHA_ERR_TEXT="${SHA_ERR_TEXT%.}"
           fi
           rm -f "$SHA_ERR_FILE"
           if [ "$SHA_RC" -ne 0 ]; then
-            die "No SHA-256 verification tool available (tried sha256sum, shasum, python3). Install one of them, or pass --skip-checksum only if you accept unverified downloads."
+            if [ -n "$SHA_ERR_TEXT" ]; then
+              die "Failed to compute SHA-256 checksum for $ZIP_NAME ($SHA_ERR_TEXT). Retry the download or check file permissions."
+            fi
+            die "No SHA-256 verification tool available (tried sha256sum, shasum, python3, python). Install one of them, or pass --skip-checksum only if you accept unverified downloads."
           fi
           if [ "$ACTUAL" != "$EXPECTED" ]; then
             die "SHA-256 checksum mismatch for $ZIP_NAME (expected $EXPECTED, got $ACTUAL). The download may be corrupted or tampered with; retry or download a verified release manually."
           fi
         else
-          SUMS_DETAIL=""
-          if [ -n "$LAST_CURL_ERR" ]; then
-            SUMS_DETAIL=": $LAST_CURL_ERR"
-          fi
-          die "Failed to download SHA256SUMS.txt from $SUMS_URL${SUMS_DETAIL}. Check your network connection and --ref '$REF', or pass --skip-checksum only if you accept unverified downloads."
+          die "Failed to download SHA256SUMS.txt from $SUMS_URL${LAST_CURL_ERR:+ ($LAST_CURL_ERR)}. Check your network connection and --ref '$REF', or pass --skip-checksum only if you accept unverified downloads."
         fi
       fi
       progress_update 60 "Extracting & staging..."
@@ -594,16 +605,10 @@ else
     fi
     progress_update 20 "Downloading source archive..."
     if ! curl_fetch "$TAR_URL" "$TMP_DIR/source.tar.gz"; then
-      TAR_DETAIL=""
-      if [ -n "$LAST_CURL_ERR" ]; then
-        TAR_DETAIL=": $LAST_CURL_ERR"
-      fi
-      die "Failed to download archive from $TAR_URL${TAR_DETAIL}. Check your network connection and --ref '$REF', or download the release ZIP manually and re-run with --source <path-to-zip>."
+      die "Failed to download archive from $TAR_URL${LAST_CURL_ERR:+ ($LAST_CURL_ERR)}. Check your network connection and --ref '$REF', or download the release ZIP manually and re-run with --source <path-to-zip>."
     fi
     progress_update 60 "Extracting & staging..."
-    mkdir -p "$TMP_DIR/extracted"
-    run_preserving_progress tar -xzf "$TMP_DIR/source.tar.gz" -C "$TMP_DIR/extracted" \
-      || die "Failed to extract downloaded archive from $TAR_URL. Retry the download or download the release ZIP manually and re-run with --source <path-to-zip>."
+    extract_tar "$TMP_DIR/source.tar.gz" "$TMP_DIR/extracted" "download the release ZIP manually and re-run with --source <path-to-zip>."
   fi
 
   PAYLOAD_SOURCE="$(locate_skill_root "$TMP_DIR/extracted" || true)"
@@ -640,7 +645,6 @@ EOF
 
 progress_update 80 "Checking Python 3.10+..."
 if PY="$(find_python)"; then
-  PY_VER=""
   if PY_VER="$("$PY" -c 'import sys; print("%d.%d.%d" % sys.version_info[:3]); sys.exit(0 if sys.version_info >= (3, 10) else 1)' 2>/dev/null)"; then
     PY_HELPERS=()
     for rel in "${SKILL_FILES[@]}"; do
@@ -651,13 +655,15 @@ if PY="$(find_python)"; then
     if [ "${#PY_HELPERS[@]}" -gt 0 ]; then
       PY_CHECK_ERR=""
       if ! PY_CHECK_ERR="$("$PY" - "$STAGE_DIR" "${PY_HELPERS[@]}" 2>&1 <<'PYEOF'
-import os, pathlib, sys
+import os, pathlib, sys, warnings
 stage_dir = sys.argv[1]
 for path in sys.argv[2:]:
     rel = os.path.relpath(path, stage_dir).replace(os.sep, "/")
-    src = pathlib.Path(path).read_bytes()
     try:
-        compile(src, rel, "exec")
+        src = pathlib.Path(path).read_bytes()
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            compile(src, rel, "exec")
     except SyntaxError as exc:
         loc = f" (line {exc.lineno})" if exc.lineno else ""
         msg = exc.msg or str(exc)

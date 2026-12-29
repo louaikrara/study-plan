@@ -563,6 +563,15 @@ class TestBashInstaller(unittest.TestCase):
             self.assertNotIn(40, fb_pcts)
             self._assert_matches_manifest(base / "fallback" / "study-plan")
 
+    @staticmethod
+    def _make_restricted_bin(dest: Path, tools: tuple[str, ...]) -> Path:
+        dest.mkdir(parents=True, exist_ok=True)
+        for tool in tools:
+            tool_path = shutil.which(tool)
+            if tool_path:
+                (dest / tool).symlink_to(tool_path)
+        return dest
+
     @unittest.skipIf(os.name == "nt" or shutil.which("bash") is None, "Bash installer tests run on POSIX")
     def test_python_missing_and_outdated_version_diagnostics(self) -> None:
         import stat
@@ -572,12 +581,10 @@ class TestBashInstaller(unittest.TestCase):
             base = Path(tmp)
 
             # 1. Python missing from PATH
-            no_py_bin = base / "no-py-bin"
-            no_py_bin.mkdir()
-            for tool in ("bash", "dirname", "basename", "date", "mktemp", "mkdir", "cp", "mv", "rm", "tr", "cat", "grep"):
-                tool_path = shutil.which(tool)
-                if tool_path:
-                    (no_py_bin / tool).symlink_to(tool_path)
+            no_py_bin = self._make_restricted_bin(
+                base / "no-py-bin",
+                ("bash", "dirname", "basename", "date", "mktemp", "mkdir", "cp", "mv", "rm", "tr", "cat", "grep"),
+            )
             r_missing = subprocess.run(
                 ["bash", str(install_sh), "--source", str(ROOT), "--target", str(base / "missing" / "study-plan")],
                 capture_output=True,
@@ -592,7 +599,7 @@ class TestBashInstaller(unittest.TestCase):
                 r_missing.stderr,
             )
 
-            # 2. Outdated Python (3.8.10) reports exact major.minor.patch version
+            # 2. Outdated Python (3.8.10) reports exact major.minor.patch version and terminates TTY line
             old_py_bin = base / "old-py-bin"
             old_py_bin.mkdir()
             py_stub = old_py_bin / "python3"
@@ -603,18 +610,14 @@ class TestBashInstaller(unittest.TestCase):
                 encoding="utf-8",
             )
             py_stub.chmod(py_stub.stat().st_mode | stat.S_IXUSR)
-            r_old = subprocess.run(
+            rc_old, out_old = self._run_in_pty(
                 ["bash", str(install_sh), "--source", str(ROOT), "--target", str(base / "outdated" / "study-plan")],
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                env=self._utf8_tty_env({"PATH": f"{old_py_bin}:{os.environ.get('PATH', '')}"}),
+                self._utf8_tty_env({"PATH": f"{old_py_bin}:{os.environ.get('PATH', '')}"}),
             )
-            self.assertEqual(r_old.returncode, 0, r_old.stdout + r_old.stderr)
+            self.assertEqual(rc_old, 0, repr(out_old))
             self.assertIn(
-                "Warning: Found Python 3.8.10, but Python 3.10+ is required for local helper scripts.",
-                r_old.stderr,
+                "\nWarning: Found Python 3.8.10, but Python 3.10+ is required for local helper scripts.",
+                out_old,
             )
 
     @unittest.skipIf(os.name == "nt" or shutil.which("bash") is None, "Bash installer tests run on POSIX")
@@ -622,12 +625,10 @@ class TestBashInstaller(unittest.TestCase):
         install_sh = ROOT / "install.sh"
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
-            minimal_bin = base / "minimal-bin"
-            minimal_bin.mkdir()
-            for tool in ("bash", "dirname", "basename", "date", "mktemp", "mkdir", "cp", "mv", "rm", "tr", "cat", "grep", "awk"):
-                tool_path = shutil.which(tool)
-                if tool_path:
-                    (minimal_bin / tool).symlink_to(tool_path)
+            minimal_bin = self._make_restricted_bin(
+                base / "minimal-bin",
+                ("bash", "dirname", "basename", "date", "mktemp", "mkdir", "cp", "mv", "rm", "tr", "cat", "grep", "awk"),
+            )
             minimal_env = self._utf8_tty_env({"PATH": str(minimal_bin)})
 
             # 1. Missing curl on remote install (via PTY to verify clean line termination)
@@ -637,8 +638,6 @@ class TestBashInstaller(unittest.TestCase):
             )
             self.assertNotEqual(rc_curl, 0, repr(out_curl))
             self.assertIn("\nError:", out_curl, repr(out_curl))
-            err_idx = out_curl.index("Error:")
-            self.assertEqual(out_curl[err_idx - 1], "\n", repr(out_curl))
             self.assertIn("curl", out_curl)
             self.assertIn("--source", out_curl)
             self.assertIn("manually", out_curl.lower())
@@ -651,13 +650,28 @@ class TestBashInstaller(unittest.TestCase):
             )
             self.assertNotEqual(rc_zip, 0, repr(out_zip))
             self.assertIn("\nError:", out_zip, repr(out_zip))
-            err_idx = out_zip.index("Error:")
-            self.assertEqual(out_zip[err_idx - 1], "\n", repr(out_zip))
             self.assertIn("unzip", out_zip)
             self.assertIn("python3", out_zip)
             self.assertIn("--source", out_zip)
             self.assertIn("extract", out_zip.lower())
             self.assertIn("manually", out_zip.lower())
+
+            # 3. Missing tar on local .tar.gz install reports clear error without raw command not found
+            fake_tar = base / "archive.tar.gz"
+            fake_tar.write_bytes(b"placeholder")
+            r_tar = subprocess.run(
+                ["bash", str(install_sh), "--source", str(fake_tar), "--target", str(base / "no-tar" / "study-plan")],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                env=minimal_env,
+            )
+            self.assertNotEqual(r_tar.returncode, 0)
+            self.assertIn("Error:", r_tar.stderr)
+            self.assertIn("tar", r_tar.stderr)
+            self.assertIn("--source", r_tar.stderr)
+            self.assertNotIn("command not found", r_tar.stderr)
 
     @unittest.skipIf(os.name == "nt" or shutil.which("bash") is None, "Bash installer tests run on POSIX")
     def test_download_checksum_and_unrecognized_target_diagnostics(self) -> None:
@@ -680,6 +694,7 @@ class TestBashInstaller(unittest.TestCase):
             bad_sums.write_text(f"{wrong_sha}  {zip_name}\n", encoding="utf-8")
             missing_entry_sums = base / "missing-entry-SHA256SUMS.txt"
             missing_entry_sums.write_text(f"{actual_sha}  other-file.zip\n", encoding="utf-8")
+            good_sums = base / "dist" / "SHA256SUMS.txt"
 
             stub_bin = base / "stub-bin"
             stub_bin.mkdir()
@@ -711,11 +726,18 @@ class TestBashInstaller(unittest.TestCase):
                 '      exit 22\n'
                 '    elif [ "${STUB_SUMS_MODE:-ok}" = "missing" ]; then\n'
                 f'      cp {shlex.quote(str(missing_entry_sums))} "$out"\n'
+                '    elif [ "${STUB_SUMS_MODE:-ok}" = "good" ]; then\n'
+                f'      cp {shlex.quote(str(good_sums))} "$out"\n'
                 '    else\n'
                 f'      cp {shlex.quote(str(bad_sums))} "$out"\n'
                 '    fi\n'
                 '    ;;\n'
                 '  *.tar.gz)\n'
+                '    if [ "${STUB_TAR_MODE:-404}" = "retry" ]; then\n'
+                '      echo "Warning: Transient problem: timeout Will retry in 1 seconds. 2 retries left." >&2\n'
+                '      echo "curl: (6) Could not resolve host: github.com." >&2\n'
+                '      exit 6\n'
+                '    fi\n'
                 '    echo "curl: (22) The requested URL returned error: 404" >&2\n'
                 '    exit 22\n'
                 '    ;;\n'
@@ -752,21 +774,40 @@ class TestBashInstaller(unittest.TestCase):
             self.assertIn("SHA256SUMS.txt", r_missing_sum.stderr)
             self.assertIn("--ref", r_missing_sum.stderr)
 
-            # 3. SHA-256 mismatch (via PTY, must NOT suggest --skip-checksum)
+            # 3. Missing all SHA-256 tools (sha256sum, shasum, python3, python)
+            no_sha_bin = self._make_restricted_bin(
+                base / "no-sha-bin",
+                ("bash", "dirname", "basename", "date", "mktemp", "mkdir", "cp", "mv", "rm", "tr", "cat", "grep", "awk"),
+            )
+            (no_sha_bin / "curl").symlink_to(curl_stub)
+            r_no_sha = subprocess.run(
+                ["bash", str(install_sh), "--ref", ref, "--target", str(base / "no-sha" / "study-plan")],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                env=self._utf8_tty_env({"PATH": str(no_sha_bin), "STUB_SUMS_MODE": "good"}),
+            )
+            self.assertNotEqual(r_no_sha.returncode, 0)
+            self.assertIn("sha256sum", r_no_sha.stderr)
+            self.assertIn("shasum", r_no_sha.stderr)
+            self.assertIn("python3", r_no_sha.stderr)
+            self.assertIn("python", r_no_sha.stderr)
+            self.assertIn("--skip-checksum", r_no_sha.stderr)
+
+            # 4. SHA-256 mismatch (via PTY, must NOT suggest --skip-checksum)
             rc_mm, out_mm = self._run_in_pty(
                 ["bash", str(install_sh), "--ref", ref, "--target", str(base / "sums-mismatch" / "study-plan")],
                 self._utf8_tty_env({"PATH": stub_path, "STUB_SUMS_MODE": "mismatch"}),
             )
             self.assertNotEqual(rc_mm, 0, repr(out_mm))
             self.assertIn("\nError:", out_mm, repr(out_mm))
-            err_idx = out_mm.index("Error:")
-            self.assertEqual(out_mm[err_idx - 1], "\n", repr(out_mm))
             self.assertIn("mismatch", out_mm.lower())
             self.assertIn(wrong_sha, out_mm)
             self.assertIn(actual_sha, out_mm)
             self.assertNotIn("--skip-checksum", out_mm)
 
-            # 4. Release ZIP unavailable -> single clean warning -> tarball HTTP 404 failure
+            # 5. Release ZIP unavailable -> single clean warning -> tarball HTTP 404 failure
             rc_dl, out_dl = self._run_in_pty(
                 ["bash", str(install_sh), "--ref", ref, "--target", str(base / "dl-fail" / "study-plan")],
                 self._utf8_tty_env({"PATH": stub_path, "STUB_FAIL_ZIP": "1"}),
@@ -780,7 +821,21 @@ class TestBashInstaller(unittest.TestCase):
             self.assertIn("--ref", out_dl)
             self.assertIn("--source", out_dl)
 
-            # 5. Unrecognized existing target on install and uninstall
+            # 6. Multi-line curl retry stderr reports the final curl cause (not the transient retry warning)
+            r_retry = subprocess.run(
+                ["bash", str(install_sh), "--ref", ref, "--target", str(base / "dl-retry" / "study-plan")],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                env=self._utf8_tty_env({"PATH": stub_path, "STUB_FAIL_ZIP": "1", "STUB_TAR_MODE": "retry"}),
+            )
+            self.assertNotEqual(r_retry.returncode, 0)
+            self.assertIn("curl: (6) Could not resolve host: github.com", r_retry.stderr)
+            self.assertNotIn("Transient problem", r_retry.stderr)
+            self.assertNotIn("..", r_retry.stderr)
+
+            # 7. Unrecognized existing target on install and uninstall
             unrelated = base / "unrelated"
             unrelated.mkdir()
             (unrelated / "keep.txt").write_text("safe", encoding="utf-8")
@@ -808,27 +863,40 @@ class TestBashInstaller(unittest.TestCase):
             self.assertIn("--target", r_uninstall_unrec.stderr)
             self.assertTrue((unrelated / "keep.txt").is_file())
 
-            # 6. Corrupt ZIP extraction via Python fallback
+            # 8. Corrupt ZIP extraction via Python fallback and via unzip
             corrupt_zip = base / "corrupt.zip"
             corrupt_zip.write_bytes(b"not a zip archive")
-            no_unzip_bin = base / "no-unzip-bin"
-            no_unzip_bin.mkdir()
-            for tool in ("bash", "dirname", "basename", "date", "mktemp", "mkdir", "cp", "mv", "rm", "tr", "cat", "grep", "python3"):
-                tool_path = shutil.which(tool)
-                if tool_path:
-                    (no_unzip_bin / tool).symlink_to(tool_path)
-            r_corrupt = subprocess.run(
-                ["bash", str(install_sh), "--source", str(corrupt_zip), "--target", str(base / "corrupt" / "study-plan")],
+            no_unzip_bin = self._make_restricted_bin(
+                base / "no-unzip-bin",
+                ("bash", "dirname", "basename", "date", "mktemp", "mkdir", "cp", "mv", "rm", "tr", "cat", "grep", "python3"),
+            )
+            r_corrupt_py = subprocess.run(
+                ["bash", str(install_sh), "--source", str(corrupt_zip), "--target", str(base / "corrupt-py" / "study-plan")],
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
                 errors="replace",
                 env=self._utf8_tty_env({"PATH": str(no_unzip_bin)}),
             )
-            self.assertNotEqual(r_corrupt.returncode, 0)
-            self.assertIn("Error:", r_corrupt.stderr)
-            self.assertIn("corrupt.zip", r_corrupt.stderr)
-            self.assertIn("--source", r_corrupt.stderr)
+            self.assertNotEqual(r_corrupt_py.returncode, 0)
+            self.assertIn("Error:", r_corrupt_py.stderr)
+            self.assertIn("corrupt.zip", r_corrupt_py.stderr)
+            self.assertIn("Python", r_corrupt_py.stderr)
+            self.assertIn("--source", r_corrupt_py.stderr)
+
+            if shutil.which("unzip"):
+                r_corrupt_unzip = subprocess.run(
+                    ["bash", str(install_sh), "--source", str(corrupt_zip), "--target", str(base / "corrupt-unzip" / "study-plan")],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                )
+                self.assertNotEqual(r_corrupt_unzip.returncode, 0)
+                self.assertIn("Error:", r_corrupt_unzip.stderr)
+                self.assertIn("corrupt.zip", r_corrupt_unzip.stderr)
+                self.assertIn("unzip", r_corrupt_unzip.stderr)
+                self.assertIn("--source", r_corrupt_unzip.stderr)
 
 
 class TestPowerShellInstaller(unittest.TestCase):
