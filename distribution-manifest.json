@@ -139,6 +139,12 @@
       "web": false,
       "release": true
     },
+    "scripts/native_pdf.py": {
+      "disposition": "runtime_helper",
+      "local": true,
+      "web": false,
+      "release": true
+    },
     "scripts/progress.py": {
       "disposition": "runtime_helper",
       "local": true,

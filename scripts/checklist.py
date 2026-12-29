@@ -7,15 +7,17 @@ import re
 import shutil
 import sys
 import textwrap
+from collections.abc import Mapping
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, NamedTuple
 from urllib.parse import unquote
 
 try:
-    from scripts import markdown_lint, progress, review_flow, subject_state, synthesis
+    from scripts import markdown_lint, native_pdf, progress, review_flow, subject_state, synthesis
 except ImportError:
     import markdown_lint
+    import native_pdf
     import progress
     import review_flow
     import subject_state
@@ -1912,6 +1914,7 @@ def _format_module_task_row(
     root: Path | None,
     lang: str = "english",
     enclosing_topic: str = "",
+    native_pdf_subject_id: str | None = None,
 ) -> tuple[str, str]:
     tid = str(task.get("id") or "").strip()
     require(re.fullmatch(ID, tid), f"invalid task ID {tid!r}")
@@ -1945,6 +1948,15 @@ def _format_module_task_row(
     details = _task_verbatim_details(task, enclosing_topic=enclosing_topic)
     if details:
         md_ref = _append_verbatim_ref_details(md_ref, details, lang=lang)
+    native_suffix = markdown_lint.format_native_pdf_suffix(
+        locator,
+        pages=pages,
+        subject_id=native_pdf_subject_id,
+        root=root,
+        lang=lang,
+    )
+    if native_suffix:
+        md_ref = f"{md_ref}{native_suffix}"
     _, page_text = markdown_lint.format_page_range(pages, lang=lang)
     ex_text = markdown_lint.format_exercise_ref(exercise, subpart, lang=lang)
     head_parts: list[str] = []
@@ -2213,6 +2225,7 @@ def _validate_task_verbatim_parity(plan_md: str, mobile_txt: str) -> list[str]:
     """Verify each mobile task block retains the desktop task's source path, locator, and verbatim labels."""
     task_id_re = re.compile(r"^(?:- )?\[([xX ])\] (" + progress._MOD_ID + r") (.+)$")
     md_link_re = re.compile(r"\]\(([^)]+)\)(?:\*\*)?")
+    native_action_suffix_re = re.compile(r"\s+·\s+\[[^\[\]]+\]\(study-plan-pdf://[^)]+\)\s*$")
     note_prefix_re = re.compile(r"^(?:Note — |Remarque — |ملاحظة — |Notes?:)")
     desktop_expectations: list[tuple[str, str | None, list[str]]] = []
     for raw_ln in plan_md.splitlines():
@@ -2223,7 +2236,7 @@ def _validate_task_verbatim_parity(plan_md: str, mobile_txt: str) -> list[str]:
         if not m:
             continue
         tid = m.group(2)
-        rest = m.group(3)
+        rest = native_action_suffix_re.sub("", m.group(3))
         expected_path: str | None = None
         after_ref = rest
         lm = md_link_re.search(rest)
@@ -2408,6 +2421,7 @@ def render_module_outputs(
     revision: int = 1,
     output_language: str | None = None,
     language_mix_instructions: str | None = None,
+    native_pdf_subject_id: str | None = None,
 ) -> tuple[dict[str, str], dict[str, Any]]:
     """Render exact module-named plan, mobile checklist, and optional exam patterns report (#23, #24)."""
     tp = synthesis_products.get("topic_priorities") or {}
@@ -2478,6 +2492,7 @@ def render_module_outputs(
             root=canonical_root,
             lang=base_lang,
             enclosing_topic=enclosing_topic,
+            native_pdf_subject_id=native_pdf_subject_id,
         )
         if mobile_lines and mobile_lines[-1].strip():
             mobile_lines.append("")
@@ -2697,7 +2712,13 @@ def render_module_outputs(
     plan_md = "\n".join(plan_lines).rstrip() + "\n"
     mobile_txt = "\n".join(mobile_lines).rstrip() + "\n"
 
-    markdown_lint.lint_markdown(plan_md, doc_name=names["plan"], root=canonical_root, raise_on_error=True)
+    markdown_lint.lint_markdown(
+        plan_md,
+        doc_name=names["plan"],
+        root=canonical_root,
+        allow_native_pdf_links=bool(native_pdf_subject_id),
+        raise_on_error=True,
+    )
     parity = validate_module_parity(plan_md, mobile_txt, raise_on_error=True)
 
     outputs: dict[str, str] = {
@@ -2712,6 +2733,7 @@ def render_module_outputs(
             root=canonical_root,
             output_language=lang_cfg["mode"],
             write=False,
+            native_pdf_subject_id=native_pdf_subject_id,
         )
         require(".exam-prep/" not in report_md, "exam patterns report must not expose internal .exam-prep/ paths")
         outputs[names["report"]] = report_md
@@ -2728,6 +2750,8 @@ def render_module_outputs(
         "revision": revision,
         "task_count": parity["count"],
         "mobile_locators": mobile_locators,
+        "native_pdf_enabled": bool(native_pdf_subject_id),
+        "native_pdf_subject_id": native_pdf_subject_id,
     }
     return outputs, meta
 
@@ -2745,8 +2769,13 @@ def publish_module_outputs(
     owner_role: str = "parent",
     output_language: str | None = None,
     language_mix_instructions: str | None = None,
+    native_pdf_opt_in: bool = False,
+    portable_only: bool = False,
+    env: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Atomically publish module outputs, preserve legacy progress, retire owned obsolete outputs, and protect unowned files."""
+    if native_pdf_opt_in and portable_only:
+        raise ValueError("Cannot combine --native-pdf and --portable-only")
     canonical_root = subject_state.resolve_subject_root(root)
     base = canonical_root / subject_state.STATE_DIR_NAME
     reg = subject_state.ArtifactRegistry(canonical_root, owner_role=owner_role)
@@ -2824,6 +2853,22 @@ def publish_module_outputs(
     preserved_checked = set(collected["checked"])
     preserved_notes = dict(collected["notes"])
     milestone_checked = bool(collected["essential_milestone_checked"])
+
+    effective_native_subject_id: str | None = None
+    persist_new_subject_id = False
+    if not portable_only:
+        if native_pdf_opt_in:
+            cand_sid = state_doc.get("subject_id")
+            if native_pdf.is_valid_subject_id(cand_sid):
+                effective_native_subject_id = str(cand_sid)
+            else:
+                effective_native_subject_id = native_pdf.generate_subject_id()
+                persist_new_subject_id = True
+        elif state_doc.get("native_pdf_enabled") is True:
+            cand_sid = state_doc.get("subject_id")
+            if native_pdf.is_subject_registered(cand_sid, root=canonical_root, env=env):
+                effective_native_subject_id = str(cand_sid)
+
     outputs, meta = render_module_outputs(
         module_name=module_name,
         study_plan=study_plan,
@@ -2835,6 +2880,7 @@ def publish_module_outputs(
         essential_milestone_checked=milestone_checked,
         revision=eff_rev,
         output_language=eff_lang,
+        native_pdf_subject_id=effective_native_subject_id,
     )
 
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
@@ -2897,6 +2943,7 @@ def publish_module_outputs(
     prog_doc["mobile_locators"] = meta["mobile_locators"]
     prog_doc["exported_checked"] = sorted(preserved_checked)
     prog_doc["exported_notes"] = preserved_notes
+    prog_doc["exported_native_pdf_subject_id"] = effective_native_subject_id
     prog_doc["essential_milestone_checked"] = milestone_checked
     prog_doc["notes"] = preserved_notes
     prog_doc["conflicts"] = list(collected["conflicts"])
@@ -2930,6 +2977,12 @@ def publish_module_outputs(
     if manifest.exists():
         st = manifest.load()
         st["output_revision"] = eff_rev
+        if persist_new_subject_id and effective_native_subject_id:
+            st["subject_id"] = effective_native_subject_id
+        manifest.save(st)
+    elif persist_new_subject_id and effective_native_subject_id:
+        st = manifest.init(subject_name=meta["module_name"], subject_id=effective_native_subject_id)
+        st["output_revision"] = eff_rev
         manifest.save(st)
 
     result = {
@@ -2942,6 +2995,8 @@ def publish_module_outputs(
         "is_unusable_papers": meta["is_unusable_papers"],
         "revision": eff_rev,
         "task_count": meta["task_count"],
+        "native_pdf_enabled": bool(effective_native_subject_id),
+        "native_pdf_subject_id": effective_native_subject_id,
         "preserved_checked": sorted(preserved_checked),
         "preserved_notes": preserved_notes,
         "conflicts": list(collected["conflicts"]),
@@ -2987,6 +3042,7 @@ def verify_module_outputs(root: Path, *, module_name: str | None = None) -> dict
         root=root, **load_module_inputs(base, module_name), revision=exported["exported_revision"],
         checked_ids=set(exported["exported_checked"]), notes_by_id=exported.get("notes"),
         essential_milestone_checked=bool(exported.get("essential_milestone_checked", False)),
+        native_pdf_subject_id=exported.get("exported_native_pdf_subject_id"),
     )
     for name, body in expected.items():
         actual = (root / name).read_text(encoding="utf-8-sig")
@@ -3008,6 +3064,16 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--md", default=None, help="Desktop checklist file to import progress from.")
     p.add_argument("--txt", default=None, help="Mobile checklist file to import progress from.")
     p.add_argument("--confirm-conflicts", action="store_true", help="Accept unversioned checks on undone tasks.")
+    p.add_argument(
+        "--native-pdf",
+        action="store_true",
+        help="Opt in to appending study-plan-pdf:// Okular page links in plan and exam pattern report.",
+    )
+    p.add_argument(
+        "--portable-only",
+        action="store_true",
+        help="Force portable #42 output without optional native PDF links.",
+    )
     args = p.parse_args(argv)
     try:
         root = subject_state.resolve_subject_root(args.root)
@@ -3023,7 +3089,11 @@ def main(argv: list[str] | None = None) -> int:
                 report = verify_module_outputs(root, module_name=args.module)
             else:
                 report = publish_module_outputs(
-                    root, **load_module_inputs(base, args.module), confirm_conflicts=args.confirm_conflicts,
+                    root,
+                    **load_module_inputs(base, args.module),
+                    confirm_conflicts=args.confirm_conflicts,
+                    native_pdf_opt_in=bool(args.native_pdf),
+                    portable_only=bool(args.portable_only),
                 )
         except (OSError, KeyError, ValueError, TypeError, AttributeError, review_flow.GateBlockedError, subject_state.LocatorCollisionError) as exc:
             print(json.dumps({"ok": False, "failure": str(exc)}, ensure_ascii=False))

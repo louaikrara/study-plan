@@ -27,6 +27,22 @@ python3 "$S/scripts/markdown_lint.py" "$ROOT/$MODULE plan.md" --root "$ROOT"
 python3 "$S/scripts/zed_preview.py" gate --root "$ROOT"
 ```
 
+### Optional Linux + Zed + Okular native PDF navigation (#43)
+
+Default `publish-module` output stays 100% portable with zero custom-scheme links and zero desktop setup. On **Linux + Zed + Okular only** (Windows and macOS are out of scope for v1), students can explicitly opt in to one-click page jumps using a dedicated `study-plan-pdf://` scheme (`x-scheme-handler/study-plan-pdf`) without modifying `application/pdf` or any pre-existing scheme handler:
+
+```sh
+python3 "$S/scripts/native_pdf.py" status
+python3 "$S/scripts/native_pdf.py" setup
+python3 "$S/scripts/native_pdf.py" register --root "$ROOT"
+python3 "$S/scripts/checklist.py" publish-module --root "$ROOT" --module "$MODULE" --native-pdf
+python3 "$S/scripts/markdown_lint.py" "$ROOT/$MODULE plan.md" --root "$ROOT" --allow-native-pdf-links
+```
+
+- **Strict opt-in & reversible removal**: Never run `native_pdf.py setup` automatically during skill installation or publishing. `setup` requires `okular` and `pdfinfo`, refuses foreign scheme bindings or unmanaged target files, and installs only managed per-user files (`~/.local/bin/study-plan-pdf-open`, `~/.local/share/applications/study-plan-pdf.desktop`, and `x-scheme-handler/study-plan-pdf` in `~/.config/mimeapps.list`). `unregister --root "$ROOT"` revokes one subject; `uninstall` removes all managed files, our scheme entry, and `~/.config/study-plan/native-pdf.json` while preserving `application/pdf` and existing handlers. Use `publish-module --portable-only` to strip optional native links cleanly.
+- **Portable primary contract & security**: Opt-in plan and exam pattern reports keep the standard relative `#page=N` link and visible literal filename/range/locator primary, appending a localized inline Okular action only for validated paged `.pdf` targets (never in `<Module> plan mobile.txt` and never for non-PDF or pageless links). At click time, `native_pdf.py open` enforces single-argument invocation, strict URI validation, user-owned non-symlink registry/root/state/inventory checks, symlink rejection along every path segment, `pdfinfo` page-bound checks, and direct `argv` execution of `okular --page <N> <canonical_pdf>` (failing closed without `xdg-open` fallback if Okular or `pdfinfo` is absent).
+- **Relocating a subject folder**: Portable relative links keep working immediately after moving a subject folder; native links fail safely on the stale registry path until the student runs `python3 "$S/scripts/native_pdf.py" relink --root "<new-path>"`, which restores all existing Markdown native links with zero Markdown edits.
+
 Record live Zed Markdown preview verification in `.exam-prep/planning/zed-preview.json` via `scripts/zed_preview.py record` (capturing `zed_version`, `platform`, `editor_limitations`, and `pass`/`fail`/`unverified` verdicts for required checks `wide_pane`, `narrow_pane`, `formulas`, `arabic_latin_bidi`, `ordinary_links`, `portable_pdf_references`, `checkbox_toggle`, and `layout_spacing`, plus optional `native_pdf_navigation` and `validate`). Preserve historical records using the retired `links_and_pdf_jumps` check unchanged as blocking on failure; never migrate a historical failure to pass or unverified. Log known editor quirks such as Zed 1.34.0's reversed multi-line RTL wrapping limitation and binary-tab PDF behavior. Any required `fail` verdict blocks clean completion (taking precedence over `unverified`) until fixed and rechecked; `unverified` checks and optional `native_pdf_navigation` failures permit completion only with explicit disclosure.
 
 Verification renders the exported revision in memory and compares every expected file, including the exam pattern report when applicable. It leaves student edits intact. Resolve differences before claiming success. On delivery, link each output and identify the first actionable task, evidence gaps and unresolved limitations (including any unverified Zed preview checks).
