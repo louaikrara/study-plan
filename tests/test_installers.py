@@ -906,23 +906,138 @@ class TestPowerShellInstaller(unittest.TestCase):
             return shutil.which("pwsh") or shutil.which("powershell")
         return shutil.which("pwsh")
 
+    @staticmethod
+    def _ps_env(xdg_root: Path, overrides: dict[str, str | None] | None = None) -> dict[str, str]:
+        env = dict(os.environ)
+        if os.name != "nt":
+            for key, sub in (
+                ("XDG_CONFIG_HOME", "config"),
+                ("XDG_CACHE_HOME", "cache"),
+                ("XDG_DATA_HOME", "data"),
+            ):
+                path = xdg_root / sub
+                path.mkdir(parents=True, exist_ok=True)
+                env[key] = str(path)
+        env.pop("NO_COLOR", None)
+        env.pop("WT_SESSION", None)
+        if overrides:
+            for key, value in overrides.items():
+                if value is None:
+                    env.pop(key, None)
+                else:
+                    env[key] = value
+        return env
+
+    def _run_ps(
+        self,
+        ps: str,
+        xdg_root: Path,
+        *args: str,
+        env_overrides: dict[str, str | None] | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        install_ps1 = ROOT / "install.ps1"
+        cmd = [ps, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(install_ps1), *args]
+        return subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=self._ps_env(xdg_root, env_overrides),
+        )
+
+    @staticmethod
+    def _extract_percentages(text: str) -> list[int]:
+        import re
+        return [int(m) for m in re.findall(r"(?<!\d)(\d{1,3})%", text)]
+
+    _DONE_LINE = "Done! Open your subject folder in your agent and run: $study-plan"
+
+    def _run_ps_command(
+        self,
+        ps: str,
+        xdg_root: Path,
+        command: str,
+        env_overrides: dict[str, str | None] | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [ps, "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", command],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=self._ps_env(xdg_root, env_overrides),
+        )
+
+    def _run_ps_in_pty(
+        self,
+        ps: str,
+        xdg_root: Path,
+        command: str,
+        env_overrides: dict[str, str | None] | None = None,
+    ) -> tuple[int, str]:
+        import pty
+        import select
+        import termios
+
+        master, slave = pty.openpty()
+        proc: subprocess.Popen[bytes] | None = None
+        chunks: list[bytes] = []
+        timed_out = False
+        try:
+            try:
+                attrs = termios.tcgetattr(slave)
+                attrs[1] &= ~termios.ONLCR  # Keep raw \n vs \r distinct in captured output
+                termios.tcsetattr(slave, termios.TCSANOW, attrs)
+                proc = subprocess.Popen(
+                    [ps, "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", command],
+                    stdin=slave,
+                    stdout=slave,
+                    stderr=slave,
+                    close_fds=True,
+                    env=self._ps_env(xdg_root, env_overrides),
+                )
+            finally:
+                os.close(slave)
+            while True:
+                ready, _, _ = select.select([master], [], [], 15.0)
+                if not ready:
+                    timed_out = True
+                    break
+                try:
+                    data = os.read(master, 4096)
+                except OSError:
+                    break
+                if not data:
+                    break
+                chunks.append(data)
+        finally:
+            os.close(master)
+        assert proc is not None
+        if timed_out:
+            proc.kill()
+        rc = proc.wait(timeout=15)
+        if timed_out:
+            self.fail(f"PowerShell PTY command timed out:\n{b''.join(chunks).decode('utf-8', errors='replace')}")
+        return rc, b"".join(chunks).decode("utf-8", errors="replace")
+
+    @staticmethod
+    def _ps_quote(value: str) -> str:
+        return "'" + value.replace("'", "''") + "'"
+
     def test_powershell_install_update_safety_and_uninstall(self) -> None:
         ps = self._ps_exe()
         if not ps:
             self.skipTest("PowerShell not available in this environment")
-        install_ps1 = ROOT / "install.ps1"
-
-        def run_ps(*args: str) -> subprocess.CompletedProcess[str]:
-            cmd = [ps, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(install_ps1), *args]
-            return subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
 
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
+            xdg = base / "xdg"
             target = base / "My Agent Skills" / "study-plan"
             backup_dir = base / "My Backups"
 
             # 1. Fresh install from local repo into a path with spaces
-            r1 = run_ps("-Source", str(ROOT), "-Target", str(target), "-BackupDir", str(backup_dir))
+            r1 = self._run_ps(ps, xdg, "-Source", str(ROOT), "-Target", str(target), "-BackupDir", str(backup_dir))
             self.assertEqual(r1.returncode, 0, r1.stdout + r1.stderr)
             expected_rel = set(build_release.load_local_files())
             actual_rel = {p.relative_to(target).as_posix() for p in target.rglob("*") if p.is_file()}
@@ -936,14 +1051,14 @@ class TestPowerShellInstaller(unittest.TestCase):
             marker = target / "user-note.txt"
             marker.write_text("preserve in backup", encoding="utf-8")
 
-            r2 = run_ps("-Source", str(artifacts["zip"]), "-Target", str(target), "-BackupDir", str(backup_dir))
+            r2 = self._run_ps(ps, xdg, "-Source", str(artifacts["zip"]), "-Target", str(target), "-BackupDir", str(backup_dir))
             self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
             backups = list(backup_dir.iterdir())
             self.assertEqual(len(backups), 1)
             self.assertTrue((backups[0] / "user-note.txt").is_file())
 
             # 3. Safe uninstall
-            r3 = run_ps("-Uninstall", "-Target", str(target), "-BackupDir", str(backup_dir))
+            r3 = self._run_ps(ps, xdg, "-Uninstall", "-Target", str(target), "-BackupDir", str(backup_dir))
             self.assertEqual(r3.returncode, 0, r3.stdout + r3.stderr)
             self.assertFalse(target.exists())
 
@@ -951,11 +1066,11 @@ class TestPowerShellInstaller(unittest.TestCase):
             unrelated = base / "Unrelated Folder"
             unrelated.mkdir()
             (unrelated / "important.txt").write_text("keep safe", encoding="utf-8")
-            r4 = run_ps("-Source", str(ROOT), "-Target", str(unrelated), "-BackupDir", str(backup_dir))
+            r4 = self._run_ps(ps, xdg, "-Source", str(ROOT), "-Target", str(unrelated), "-BackupDir", str(backup_dir))
             self.assertNotEqual(r4.returncode, 0)
             self.assertTrue((unrelated / "important.txt").is_file())
 
-            r5 = run_ps("-Uninstall", "-Target", str(unrelated))
+            r5 = self._run_ps(ps, xdg, "-Uninstall", "-Target", str(unrelated))
             self.assertNotEqual(r5.returncode, 0)
             self.assertTrue((unrelated / "important.txt").is_file())
 
@@ -963,19 +1078,15 @@ class TestPowerShellInstaller(unittest.TestCase):
         ps = self._ps_exe()
         if not ps:
             self.skipTest("PowerShell not available in this environment")
-        install_ps1 = ROOT / "install.ps1"
-
-        def run_ps(*args: str) -> subprocess.CompletedProcess[str]:
-            cmd = [ps, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(install_ps1), *args]
-            return subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
 
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
+            xdg = base / "xdg"
             target = base / "skills" / "study-plan"
             backup_dir = base / "backups"
 
             # First install a valid copy
-            r1 = run_ps("-Source", str(ROOT), "-Target", str(target), "-BackupDir", str(backup_dir))
+            r1 = self._run_ps(ps, xdg, "-Source", str(ROOT), "-Target", str(target), "-BackupDir", str(backup_dir))
             self.assertEqual(r1.returncode, 0, r1.stdout + r1.stderr)
             good_updates_bytes = (target / "scripts" / "updates.py").read_bytes()
 
@@ -987,9 +1098,308 @@ class TestPowerShellInstaller(unittest.TestCase):
                 shutil.copy2(ROOT / rel, dst)
             (bad_src / "scripts" / "updates.py").write_text("def broken(:\n    pass\n", encoding="utf-8")
 
-            r2 = run_ps("-Source", str(bad_src), "-Target", str(target), "-BackupDir", str(backup_dir))
+            r2 = self._run_ps(ps, xdg, "-Source", str(bad_src), "-Target", str(target), "-BackupDir", str(backup_dir))
             self.assertNotEqual(r2.returncode, 0, "Installer must reject syntax error in scripts/updates.py")
             self.assertEqual((target / "scripts" / "updates.py").read_bytes(), good_updates_bytes)
+
+    def test_piped_progress_header_completion_backup_and_uninstall(self) -> None:
+        import re
+        ps = self._ps_exe()
+        if not ps:
+            self.skipTest("PowerShell not available in this environment")
+
+        expected_version = (ROOT / "VERSION").read_text(encoding="utf-8").strip()
+        done_line = self._DONE_LINE
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            xdg = base / "xdg"
+            target = base / "skills" / "study-plan"
+            backup_dir = base / "backups"
+
+            # Fresh local install (piped -> zero raw \r, header + monotonic checkpoints + clean Done!)
+            r1 = self._run_ps(ps, xdg, "-Source", str(ROOT), "-Target", str(target), "-BackupDir", str(backup_dir))
+            self.assertEqual(r1.returncode, 0, r1.stdout + r1.stderr)
+            self.assertIsNone(re.search(r"\r(?!\n)", r1.stdout), f"Unexpected raw CR in piped stdout: {r1.stdout!r}")
+            self.assertNotIn("\u2588", r1.stdout)
+            self.assertNotIn("\u2591", r1.stdout)
+            lines1 = [ln for ln in r1.stdout.splitlines() if ln.strip()]
+            self.assertEqual(lines1[0], "study-plan installer (local)")
+            pcts1 = self._extract_percentages(r1.stdout)
+            self.assertEqual(pcts1, [0, 20, 60, 80, 90, 100], f"Unexpected milestones: {r1.stdout!r}")
+            self.assertTrue(any("100%" in ln and f"v{expected_version}" in ln for ln in lines1), f"Missing version at 100%: {r1.stdout!r}")
+            self.assertEqual(lines1[-1], done_line)
+            self.assertNotIn("Backup saved to:", r1.stdout)
+            self.assertNotIn("Installed study-plan", r1.stdout)
+            self.assertNotIn("Verified ", r1.stdout)
+
+            # Update install with backup -> appends exactly one backup-path line after Done!
+            r2 = self._run_ps(ps, xdg, "-Source", str(ROOT), "-Target", str(target), "-BackupDir", str(backup_dir))
+            self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
+            lines2 = [ln for ln in r2.stdout.splitlines() if ln.strip()]
+            self.assertEqual(lines2[-2], done_line, f"Expected Done! line before backup line: {r2.stdout!r}")
+            self.assertTrue(lines2[-1].startswith("Backup saved to: "), f"Expected concise backup line: {r2.stdout!r}")
+            self.assertEqual(sum("Backup saved to:" in ln for ln in lines2), 1)
+            backup_path = Path(lines2[-1].removeprefix("Backup saved to: ").strip())
+            self.assertTrue(backup_path.is_dir())
+
+            # Update with -NoBackup -> omits backup line
+            r3 = self._run_ps(ps, xdg, "-Source", str(ROOT), "-Target", str(target), "-BackupDir", str(backup_dir), "-NoBackup")
+            self.assertEqual(r3.returncode, 0, r3.stdout + r3.stderr)
+            lines3 = [ln for ln in r3.stdout.splitlines() if ln.strip()]
+            self.assertEqual(lines3[-1], done_line)
+            self.assertNotIn("Backup saved to:", r3.stdout)
+
+            # -Uninstall stays concise with no progress bar
+            r4 = self._run_ps(ps, xdg, "-Uninstall", "-Target", str(target), "-BackupDir", str(backup_dir))
+            self.assertEqual(r4.returncode, 0, r4.stdout + r4.stderr)
+            self.assertNotIn("study-plan installer", r4.stdout)
+            self.assertEqual(self._extract_percentages(r4.stdout), [])
+            self.assertIn("Uninstalled study-plan from:", r4.stdout)
+
+    @unittest.skipIf(os.name == "nt", "PTY console emulation tests run on POSIX")
+    def test_interactive_pty_unicode_ascii_wt_session_and_no_color(self) -> None:
+        ps = self._ps_exe()
+        if not ps:
+            self.skipTest("PowerShell not available in this environment")
+
+        install_ps1 = ROOT / "install.ps1"
+        done_line = self._DONE_LINE
+
+        def invoke_cmd(source: Path, target: Path, prefix: str = "") -> str:
+            return (
+                f"{prefix}& {self._ps_quote(str(install_ps1))} "
+                f"-Source {self._ps_quote(str(source))} "
+                f"-Target {self._ps_quote(str(target))} "
+                f"-BackupDir {self._ps_quote(str(backup_dir))}"
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            xdg = base / "xdg"
+            backup_dir = base / "backups"
+
+            # 1. Interactive UTF-8 PTY -> Unicode blocks + in-place \r updates
+            rc1, out1 = self._run_ps_in_pty(ps, xdg, invoke_cmd(ROOT, base / "utf8" / "study-plan"))
+            self.assertEqual(rc1, 0, out1)
+            self.assertIn("study-plan installer (local)", out1)
+            self.assertIn("\u2588", out1)
+            self.assertIn("\u2591", out1)
+            self.assertIn("\r", out1)
+            self.assertEqual(self._extract_percentages(out1), [0, 20, 60, 80, 90, 100])
+            self.assertIn(done_line, out1)
+
+            # 2. Legacy non-UTF-8 interactive console without WT_SESSION -> ASCII [####------] style + \r
+            ascii_prefix = "[Console]::OutputEncoding = [System.Text.Encoding]::ASCII; "
+            rc2, out2 = self._run_ps_in_pty(ps, xdg, invoke_cmd(ROOT, base / "ascii" / "study-plan", ascii_prefix))
+            self.assertEqual(rc2, 0, out2)
+            self.assertNotIn("\u2588", out2)
+            self.assertNotIn("\u2591", out2)
+            self.assertIn("[##--------]", out2)
+            self.assertIn("[##########]", out2)
+            self.assertIn("\r", out2)
+            self.assertIn(done_line, out2)
+
+            # 3. Non-UTF-8 interactive console WITH WT_SESSION -> Unicode blocks enabled
+            rc3, out3 = self._run_ps_in_pty(
+                ps,
+                xdg,
+                invoke_cmd(ROOT, base / "wt" / "study-plan", ascii_prefix),
+                env_overrides={"WT_SESSION": "test-session"},
+            )
+            self.assertEqual(rc3, 0, out3)
+            self.assertIn("\u2588", out3)
+            self.assertIn("\u2591", out3)
+            self.assertIn("\r", out3)
+
+            # 4. Interactive PTY with NO_COLOR=1 -> plain milestone lines with zero \r
+            rc4, out4 = self._run_ps_in_pty(
+                ps,
+                xdg,
+                invoke_cmd(ROOT, base / "nocolor" / "study-plan"),
+                env_overrides={"NO_COLOR": "1"},
+            )
+            self.assertEqual(rc4, 0, out4)
+            self.assertNotIn("\u2588", out4)
+            self.assertNotIn("\u2591", out4)
+            self.assertNotIn("\r", out4)
+            self.assertEqual(self._extract_percentages(out4), [0, 20, 60, 80, 90, 100])
+            self.assertIn(done_line, out4)
+
+            # 5. Interactive PTY with empty NO_COLOR="" is treated as unset -> Unicode enabled
+            rc5, out5 = self._run_ps_in_pty(
+                ps,
+                xdg,
+                invoke_cmd(ROOT, base / "empty-nocolor" / "study-plan"),
+                env_overrides={"NO_COLOR": ""},
+            )
+            self.assertEqual(rc5, 0, out5)
+            self.assertIn("\u2588", out5)
+            self.assertIn("\r", out5)
+
+            # 6. Local ZIP install in interactive PTY -> Expand-Archive overlay suppressed (no DSR \x1b[6n)
+            dist_dir = base / "dist"
+            zip_path = build_release.build_release(dist_dir)["zip"]
+            rc6, out6 = self._run_ps_in_pty(ps, xdg, invoke_cmd(zip_path, base / "zip-pty" / "study-plan"))
+            self.assertEqual(rc6, 0, out6)
+            self.assertNotIn("\x1b[6n", out6, f"Expand-Archive overlay leaked into PTY: {out6!r}")
+            self.assertEqual(self._extract_percentages(out6), [0, 20, 60, 80, 90, 100])
+            self.assertIn(done_line, out6)
+
+    @unittest.skipIf(os.name == "nt", "PTY console emulation tests run on POSIX")
+    def test_interactive_pty_terminates_progress_before_error(self) -> None:
+        ps = self._ps_exe()
+        if not ps:
+            self.skipTest("PowerShell not available in this environment")
+
+        install_ps1 = ROOT / "install.ps1"
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            xdg = base / "xdg"
+            target = base / "skills" / "study-plan"
+            missing = base / "does-not-exist"
+            cmd = (
+                f"& {self._ps_quote(str(install_ps1))} "
+                f"-Source {self._ps_quote(str(missing))} "
+                f"-Target {self._ps_quote(str(target))}"
+            )
+            rc, out = self._run_ps_in_pty(ps, xdg, cmd)
+            self.assertNotEqual(rc, 0, out)
+            import re
+            clean_out = re.sub(r"\x1b\[[0-9;]*m", "", out)
+            self.assertIn(
+                "Locating source...\n",
+                clean_out,
+                f"Active progress line was not terminated with newline before error: {out!r}",
+            )
+            self.assertIn("Source path does not exist", clean_out)
+
+            # Python syntax-check failure at 80% also terminates progress bar before Traceback
+            bad_src = base / "bad-source"
+            for rel in build_release.load_local_files():
+                dst = bad_src / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(ROOT / rel, dst)
+            (bad_src / "scripts" / "updates.py").write_text("def broken(:\n    pass\n", encoding="utf-8")
+            cmd_py = (
+                f"& {self._ps_quote(str(install_ps1))} "
+                f"-Source {self._ps_quote(str(bad_src))} "
+                f"-Target {self._ps_quote(str(target))}"
+            )
+            rc_py, out_py = self._run_ps_in_pty(ps, xdg, cmd_py)
+            self.assertNotEqual(rc_py, 0, out_py)
+            clean_py = re.sub(r"\x1b\[[0-9;]*m", "", out_py)
+            self.assertIn(
+                "Checking Python 3.10+...\nTraceback",
+                clean_py,
+                f"Active 80% progress line was not terminated before Python stderr: {out_py!r}",
+            )
+
+    def test_overlay_suppression_and_remote_and_fallback_checkpoints(self) -> None:
+        ps = self._ps_exe()
+        if not ps:
+            self.skipTest("PowerShell not available in this environment")
+
+        install_ps1 = ROOT / "install.ps1"
+        version = (ROOT / "VERSION").read_text(encoding="utf-8").strip()
+        ref = f"v{version}"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            xdg = base / "xdg"
+            dist_dir = base / "dist"
+            artifacts = build_release.build_release(dist_dir)
+            zip_path = artifacts["zip"]
+            sums_path = artifacts["checksums"]
+            pref_log = base / "progress-pref.log"
+            backup_dir = base / "backups"
+
+            def web_stub(body: str) -> str:
+                return (
+                    "$ErrorActionPreference = 'Stop'\n"
+                    "$ProgressPreference = 'Continue'\n"
+                    "$global:ProgressPreference = 'Continue'\n"
+                    "function Invoke-WebRequest {\n"
+                    "    param($Uri, $OutFile, [switch]$UseBasicParsing, $ErrorAction)\n"
+                    f"    Add-Content -LiteralPath {self._ps_quote(str(pref_log))} -Value \"$ProgressPreference|$global:ProgressPreference\"\n"
+                    f"{body}\n"
+                    "}\n"
+                )
+
+            # 1. Verified remote release ZIP (dot-sourced to verify finally restores caller/global preference):
+            #    checks $ProgressPreference and $global:ProgressPreference are 'SilentlyContinue',
+            #    header (<ref>), and all 7 checkpoints [0, 20, 40, 60, 80, 90, 100].
+            target_remote = base / "remote" / "study-plan"
+            script_remote = (
+                web_stub(
+                    "    if ($Uri -like '*SHA256SUMS.txt') {\n"
+                    f"        Copy-Item -LiteralPath {self._ps_quote(str(sums_path))} -Destination $OutFile -Force\n"
+                    "    } else {\n"
+                    f"        Copy-Item -LiteralPath {self._ps_quote(str(zip_path))} -Destination $OutFile -Force\n"
+                    "    }"
+                )
+                + f". {self._ps_quote(str(install_ps1))} -Ref {self._ps_quote(ref)} "
+                f"-Target {self._ps_quote(str(target_remote))} -BackupDir {self._ps_quote(str(backup_dir))}\n"
+                'Write-Output "AFTER_PREF=$ProgressPreference|$global:ProgressPreference"\n'
+            )
+            r1 = self._run_ps_command(ps, xdg, script_remote)
+            self.assertEqual(r1.returncode, 0, r1.stdout + r1.stderr)
+            prefs = [ln.strip() for ln in pref_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            self.assertTrue(prefs, "Expected Invoke-WebRequest to be called")
+            self.assertTrue(
+                all(p == "SilentlyContinue|SilentlyContinue" for p in prefs),
+                f"Expected SilentlyContinue in local and global scope, got {prefs}",
+            )
+            self.assertIn("AFTER_PREF=Continue|Continue", r1.stdout)
+            lines1 = [ln for ln in r1.stdout.splitlines() if ln.strip()]
+            self.assertEqual(lines1[0], f"study-plan installer ({ref})")
+            self.assertEqual(self._extract_percentages(r1.stdout), [0, 20, 40, 60, 80, 90, 100])
+            self.assertIn("Verifying SHA-256", r1.stdout)
+
+            # 2. Release ZIP missing -> warning on stderr + fallback to source archive, strictly monotonic
+            target_fb = base / "fallback" / "study-plan"
+            script_fb = (
+                web_stub(
+                    "    if ($Uri -like '*releases/download/*') { throw '404 Not Found' }\n"
+                    f"    Copy-Item -LiteralPath {self._ps_quote(str(zip_path))} -Destination $OutFile -Force"
+                )
+                + f". {self._ps_quote(str(install_ps1))} -Ref {self._ps_quote(ref)} "
+                f"-Target {self._ps_quote(str(target_fb))} -BackupDir {self._ps_quote(str(backup_dir))}\n"
+                'Write-Output "AFTER_PREF=$ProgressPreference|$global:ProgressPreference"\n'
+            )
+            r2 = self._run_ps_command(ps, xdg, script_fb)
+            self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
+            self.assertIn("Release ZIP not available", r2.stderr)
+            self.assertEqual(self._extract_percentages(r2.stdout), [0, 20, 60, 80, 90, 100])
+            self.assertNotIn("Verifying SHA-256", r2.stdout)
+            self.assertIn("AFTER_PREF=Continue|Continue", r2.stdout)
+
+            # 3. Checksum mismatch terminates cleanly, restores preference, and leaves target untouched
+            bad_sums = base / "BAD_SHA256SUMS.txt"
+            bad_sums.write_text(("0" * 64) + f"  study-plan-{ref}.zip\n", encoding="utf-8")
+            target_bad = base / "badsum" / "study-plan"
+            script_bad = (
+                web_stub(
+                    "    if ($Uri -like '*SHA256SUMS.txt') {\n"
+                    f"        Copy-Item -LiteralPath {self._ps_quote(str(bad_sums))} -Destination $OutFile -Force\n"
+                    "    } else {\n"
+                    f"        Copy-Item -LiteralPath {self._ps_quote(str(zip_path))} -Destination $OutFile -Force\n"
+                    "    }"
+                )
+                + "try {\n"
+                f"    . {self._ps_quote(str(install_ps1))} -Ref {self._ps_quote(ref)} "
+                f"-Target {self._ps_quote(str(target_bad))} -BackupDir {self._ps_quote(str(backup_dir))}\n"
+                "} catch {\n"
+                "    [Console]::Error.WriteLine($_.Exception.Message)\n"
+                "}\n"
+                'Write-Output "AFTER_PREF=$ProgressPreference|$global:ProgressPreference"\n'
+            )
+            r3 = self._run_ps_command(ps, xdg, script_bad)
+            self.assertEqual(r3.returncode, 0, r3.stdout + r3.stderr)
+            self.assertIn("SHA-256 mismatch", r3.stderr)
+            self.assertEqual(self._extract_percentages(r3.stdout), [0, 20, 40])
+            self.assertIn("AFTER_PREF=Continue|Continue", r3.stdout)
+            self.assertFalse(target_bad.exists())
 
 
 if __name__ == "__main__":

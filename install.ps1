@@ -104,7 +104,121 @@ Options:
     exit 0
 }
 
+$script:ProgressMode = "plain"
+$script:CurrentPercent = -1
+$script:ProgressActive = $false
+$script:LastProgressLen = 0
+$script:SavedOutputEncoding = $null
+
+function Get-ProgressMode {
+    $NoColor = -not [string]::IsNullOrEmpty([Environment]::GetEnvironmentVariable("NO_COLOR"))
+    if ($NoColor) {
+        return "plain"
+    }
+    $IsInteractive = $false
+    try {
+        $IsInteractive = -not [Console]::IsOutputRedirected
+    } catch {
+        $IsInteractive = $false
+    }
+    if (-not $IsInteractive) {
+        return "plain"
+    }
+    $HasWtSession = -not [string]::IsNullOrEmpty([Environment]::GetEnvironmentVariable("WT_SESSION"))
+    $IsUtf8 = $false
+    try {
+        $IsUtf8 = ([Console]::OutputEncoding.CodePage -eq 65001)
+    } catch {
+        $IsUtf8 = $false
+    }
+    if ($IsUtf8) {
+        return "unicode"
+    }
+    if ($HasWtSession) {
+        try {
+            $script:SavedOutputEncoding = [Console]::OutputEncoding
+            [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false
+            return "unicode"
+        } catch {
+            $script:SavedOutputEncoding = $null
+            return "ascii"
+        }
+    }
+    return "ascii"
+}
+
+function Close-ProgressLine {
+    if ($script:ProgressActive) {
+        [Console]::WriteLine()
+        $script:ProgressActive = $false
+        $script:LastProgressLen = 0
+    }
+}
+
+function Write-OutputLine([string]$Text) {
+    if ($script:ProgressMode -eq "plain") {
+        Write-Output $Text
+    } else {
+        [Console]::WriteLine($Text)
+    }
+}
+
+function Write-WarnLine([string]$Message) {
+    Close-ProgressLine
+    [Console]::Error.WriteLine("Warning: $Message")
+}
+
+function Write-ProgressHeader([string]$Label) {
+    $script:ProgressMode = Get-ProgressMode
+    $script:CurrentPercent = -1
+    $script:ProgressActive = $false
+    $script:LastProgressLen = 0
+    Write-OutputLine "study-plan installer ($Label)"
+}
+
+function Write-ProgressStep([int]$Percent, [string]$Label) {
+    $Clamped = [Math]::Max(0, [Math]::Min(100, $Percent))
+    if ($Clamped -lt $script:CurrentPercent) {
+        return
+    }
+    # After a warning closes an active interactive bar (e.g. ZIP -> source fallback at 20%),
+    # re-open the bar below the warning; in plain mode skip duplicate percentage lines.
+    if ($Clamped -eq $script:CurrentPercent) {
+        if ($script:ProgressMode -eq "plain" -or $script:ProgressActive) {
+            return
+        }
+    }
+    $script:CurrentPercent = $Clamped
+    if ($script:ProgressMode -eq "plain") {
+        Write-Output "$Clamped%  $Label"
+        return
+    }
+    if ($script:ProgressMode -eq "unicode") {
+        $Width = 20
+        $FillChar = [string][char]0x2588
+        $EmptyChar = [string][char]0x2591
+    } else {
+        $Width = 10
+        $FillChar = "#"
+        $EmptyChar = "-"
+    }
+    $Filled = [int][Math]::Round(($Clamped / 100.0) * $Width)
+    $Bar = ($FillChar * $Filled) + ($EmptyChar * ($Width - $Filled))
+    $Line = "[{0}] {1}%  {2}" -f $Bar, $Clamped, $Label
+    $Pad = if ($script:LastProgressLen -gt $Line.Length) { " " * ($script:LastProgressLen - $Line.Length) } else { "" }
+    [Console]::Write("`r$Line$Pad")
+    if ($Clamped -ge 100) {
+        [Console]::WriteLine()
+        $script:ProgressActive = $false
+        $script:LastProgressLen = 0
+    } else {
+        $script:ProgressActive = $true
+        $script:LastProgressLen = $Line.Length
+    }
+}
+
 function Fail([string]$Message) {
+    Close-ProgressLine
     throw "Error: $Message"
 }
 
@@ -163,7 +277,7 @@ function Test-StudyPlanInstall([string]$Dir) {
 
 function Invoke-Backup([string]$SourceDir, [string]$BackupRoot, [string]$BaseName, [string]$Label, [string]$Stamp) {
     if ($NoBackup) {
-        return
+        return $null
     }
     $Dest = Join-Path -Path $BackupRoot -ChildPath ("{0}-{1}-{2}" -f $BaseName, $Label, $Stamp)
     $Suffix = 1
@@ -173,7 +287,7 @@ function Invoke-Backup([string]$SourceDir, [string]$BackupRoot, [string]$BaseNam
     }
     New-Item -ItemType Directory -Path $BackupRoot -Force | Out-Null
     Copy-Item -LiteralPath $SourceDir -Destination $Dest -Recurse -Force
-    Write-Output "Backup saved to: $Dest"
+    return $Dest
 }
 
 function Find-SkillRoot([string]$SearchDir) {
@@ -256,26 +370,44 @@ if ($Uninstall) {
     if (-not (Test-StudyPlanInstall $TargetDir)) {
         Fail "Refusing to uninstall '$TargetDir': it does not appear to be a study-plan installation."
     }
-    Invoke-Backup -SourceDir $TargetDir -BackupRoot $BackupRoot -BaseName $TargetBase -Label "uninstall" -Stamp $Timestamp
+    $UninstallBackup = Invoke-Backup -SourceDir $TargetDir -BackupRoot $BackupRoot -BaseName $TargetBase -Label "uninstall" -Stamp $Timestamp
+    if ($UninstallBackup) {
+        Write-Output "Backup saved to: $UninstallBackup"
+    }
     Remove-Item -LiteralPath $TargetDir -Recurse -Force
     Write-Output "Uninstalled study-plan from: $TargetDir"
     exit 0
 }
 
-$TempDir = Join-Path -Path ([System.IO.Path]::GetTempPath()) -ChildPath ("study-plan-install-" + [Guid]::NewGuid().ToString("N"))
-New-Item -ItemType Directory -Path $TempDir -Force | Out-Null
+$SavedLocalProgressPreference = $ProgressPreference
+$SavedGlobalProgressPreference = $global:ProgressPreference
+$TempDir = ""
 
 try {
+    # Set both local and global scopes: compiled cmdlets read caller scope, while script modules
+    # such as Microsoft.PowerShell.Archive\Expand-Archive resolve preference vars via global scope.
+    $ProgressPreference = 'SilentlyContinue'
+    $global:ProgressPreference = 'SilentlyContinue'
+
+    $HeaderLabel = if ($Source) { "local" } else { $Ref }
+    Write-ProgressHeader $HeaderLabel
+    Write-ProgressStep -Percent 0 -Label "Starting..."
+
+    $TempDir = Join-Path -Path ([System.IO.Path]::GetTempPath()) -ChildPath ("study-plan-install-" + [Guid]::NewGuid().ToString("N"))
+    New-Item -ItemType Directory -Path $TempDir -Force | Out-Null
     $PayloadSource = ""
     if ($Source) {
+        Write-ProgressStep -Percent 20 -Label "Locating source..."
         $FullSource = [System.IO.Path]::GetFullPath($Source)
         if (Test-Path -LiteralPath $FullSource -PathType Container) {
             $PayloadSource = Find-SkillRoot $FullSource
             if (-not $PayloadSource) {
                 Fail "Source directory '$FullSource' does not contain a valid study-plan skill (missing SKILL.md)."
             }
+            Write-ProgressStep -Percent 60 -Label "Staging files..."
         } elseif (Test-Path -LiteralPath $FullSource -PathType Leaf) {
             if ($FullSource.ToLowerInvariant().EndsWith(".zip")) {
+                Write-ProgressStep -Percent 60 -Label "Extracting & staging..."
                 $ExtractDir = Join-Path $TempDir "extracted"
                 Expand-Archive -LiteralPath $FullSource -DestinationPath $ExtractDir -Force
                 $PayloadSource = Find-SkillRoot $ExtractDir
@@ -296,10 +428,11 @@ try {
             $ZipUrl = "https://github.com/$RepoOwner/$RepoName/releases/download/$Ref/$ZipName"
             $SumsUrl = "https://github.com/$RepoOwner/$RepoName/releases/download/$Ref/SHA256SUMS.txt"
             $ZipPath = Join-Path $TempDir $ZipName
-            Write-Output "Downloading release archive: $ZipUrl"
+            Write-ProgressStep -Percent 20 -Label "Downloading release archive..."
             try {
                 Invoke-DownloadFile -Uri $ZipUrl -OutFile $ZipPath
                 if (-not $SkipChecksum) {
+                    Write-ProgressStep -Percent 40 -Label "Verifying SHA-256..."
                     $SumsPath = Join-Path $TempDir "SHA256SUMS.txt"
                     Invoke-DownloadFile -Uri $SumsUrl -OutFile $SumsPath
                     $Expected = ""
@@ -318,15 +451,15 @@ try {
                     if ($Actual -ne $Expected) {
                         Fail "SHA-256 mismatch for $ZipName (expected $Expected, got $Actual)"
                     }
-                    Write-Output "Verified SHA-256 checksum for $ZipName"
                 }
+                Write-ProgressStep -Percent 60 -Label "Extracting & staging..."
                 Expand-Archive -LiteralPath $ZipPath -DestinationPath $ExtractDir -Force
                 $Downloaded = $true
             } catch {
                 if (Test-Path -LiteralPath $ZipPath) {
                     throw
                 }
-                Write-Warning "Release ZIP not available at $ZipUrl; falling back to GitHub source archive."
+                Write-WarnLine "Release ZIP not available at $ZipUrl; falling back to GitHub source archive."
             }
         }
 
@@ -337,8 +470,9 @@ try {
                 "https://github.com/$RepoOwner/$RepoName/archive/refs/heads/$Ref.zip"
             }
             $ZipPath = Join-Path $TempDir "source.zip"
-            Write-Output "Downloading source archive: $ZipUrl"
+            Write-ProgressStep -Percent 20 -Label "Downloading source archive..."
             Invoke-DownloadFile -Uri $ZipUrl -OutFile $ZipPath
+            Write-ProgressStep -Percent 60 -Label "Extracting & staging..."
             Expand-Archive -LiteralPath $ZipPath -DestinationPath $ExtractDir -Force
         }
 
@@ -375,7 +509,7 @@ try {
     $Utf8NoBom = New-Object System.Text.UTF8Encoding $false
     [System.IO.File]::WriteAllText((Join-Path $StageDir ".study-plan-install.json"), $ManifestJson, $Utf8NoBom)
 
-    $PyVerifiedMessage = ""
+    Write-ProgressStep -Percent 80 -Label "Checking Python 3.10+..."
     $PyCmd = @(Find-PythonCommand)
     if ($PyCmd.Count -gt 0) {
         $PyExe = $PyCmd[0]
@@ -387,16 +521,28 @@ try {
         if ($PyHelpers.Count -gt 0) {
             $CheckCode = "import pathlib, sys; [compile(pathlib.Path(p).read_bytes(), p, 'exec') for p in sys.argv[1:]]"
             $PyArgs += @("-c", $CheckCode) + $PyHelpers
-            & $PyExe @PyArgs
-            if ($LASTEXITCODE -ne 0) {
+            $PrevEap = $ErrorActionPreference
+            $ErrorActionPreference = "Continue"
+            try {
+                $PyOutput = @(& $PyExe @PyArgs 2>&1)
+                $PyExit = $LASTEXITCODE
+            } finally {
+                $ErrorActionPreference = $PrevEap
+            }
+            if ($PyExit -ne 0) {
+                Close-ProgressLine
+                foreach ($ErrItem in $PyOutput) {
+                    [Console]::Error.WriteLine($ErrItem.ToString())
+                }
                 Fail "Python syntax verification failed for staged helper scripts."
             }
-            $PyVerifiedMessage = "Verified $($PyHelpers.Count) Python 3.10+ helper scripts with $($PyCmd -join ' ')."
         }
     } else {
-        Write-Warning "Python 3.10+ not found on PATH. Install Python 3.10+ to run the local helper scripts."
+        Write-WarnLine "Python 3.10+ not found on PATH. Install Python 3.10+ to run the local helper scripts."
     }
 
+    Write-ProgressStep -Percent 90 -Label "Installing..."
+    $BackupPath = $null
     if (Test-Path -LiteralPath $TargetDir) {
         $Item = Get-Item -LiteralPath $TargetDir -Force
         if (-not $Item.PSIsContainer -or ($Item.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) {
@@ -405,21 +551,28 @@ try {
         if (-not (Test-StudyPlanInstall $TargetDir) -and -not $Force) {
             Fail "Target '$TargetDir' exists and does not look like a study-plan installation. Pass -Force to back it up and replace it, or choose another -Target."
         }
-        Invoke-Backup -SourceDir $TargetDir -BackupRoot $BackupRoot -BaseName $TargetBase -Label "backup" -Stamp $Timestamp
+        $BackupPath = Invoke-Backup -SourceDir $TargetDir -BackupRoot $BackupRoot -BaseName $TargetBase -Label "backup" -Stamp $Timestamp
         Remove-Item -LiteralPath $TargetDir -Recurse -Force
     }
 
     New-Item -ItemType Directory -Path $ParentDir -Force | Out-Null
     Copy-Item -LiteralPath $StageDir -Destination $TargetDir -Recurse -Force
 
-    Write-Output "Installed study-plan v$InstalledVersion to: $TargetDir"
-    if ($PyVerifiedMessage) {
-        Write-Output $PyVerifiedMessage
+    Write-ProgressStep -Percent 100 -Label "Done (v$InstalledVersion)"
+    Write-OutputLine 'Done! Open your subject folder in your agent and run: $study-plan'
+    if ($BackupPath) {
+        Write-OutputLine "Backup saved to: $BackupPath"
     }
-
-    Write-Output 'Next step: open your subject folder in your agent and run $study-plan'
 } finally {
-    if (Test-Path -LiteralPath $TempDir) {
+    Close-ProgressLine
+    $ProgressPreference = $SavedLocalProgressPreference
+    $global:ProgressPreference = $SavedGlobalProgressPreference
+    if ($null -ne $script:SavedOutputEncoding) {
+        try {
+            [Console]::OutputEncoding = $script:SavedOutputEncoding
+        } catch {}
+    }
+    if ($TempDir -and (Test-Path -LiteralPath $TempDir)) {
         Remove-Item -LiteralPath $TempDir -Recurse -Force -ErrorAction SilentlyContinue
     }
 }
