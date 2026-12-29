@@ -39,6 +39,131 @@ PINNED_URL_PATTERNS = [
 
 PINNED_ARCHIVE_RE = re.compile(r"\bstudy-plan-(?:web-skill-)?(v\d+\.\d+\.\d+)\.zip\b")
 
+LOCAL_TRACK2_PATHS: frozenset[str] = frozenset({
+    "SKILL.md",
+    "agents/openai.yaml",
+    "references/intake.md",
+    "references/planning.md",
+    "references/outputs.md",
+    "references/delegation.md",
+})
+EXAMPLE_TRACK2_PREFIX = "examples/"
+TRACK2_TEXT_SUFFIXES: frozenset[str] = frozenset({".md", ".txt", ".yaml", ".yml"})
+
+LOCAL_STRATEGY_REGRESSION_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\b(?:80/20\s+or\s+excellence|excellence\s+or\s+80/20)\b", re.I), "selectable 80/20 vs Excellence strategy"),
+    (re.compile(r"\b(?:80/20\s+(?:strategy|mode|example)|excellence\s+(?:strategy|mode))\b", re.I), "retired 80/20 or Excellence mode/strategy"),
+    (re.compile(r"\bchoose\b[^\n]{0,40}\b80/20\b", re.I), "selectable 80/20 choice prompt"),
+    (re.compile(r"\b(?:a\s+80/20|b\s+excellence|80/20\s*\(a\)|excellence\s*\(b\))\b", re.I), "selectable A/B strategy option"),
+    (re.compile(r"\bstudy\s+strategy\b", re.I), "study strategy intake prompt"),
+    (re.compile(r"\bcapture\b[^\n]{0,40}\bstrategy\b", re.I), "strategy capture requirement"),
+    (re.compile(r"\bstrategy[_\s]+fit\b", re.I), "retired strategy_fit review area"),
+    (re.compile(r"(?:##\s*optional\s+work|\boptional\s+work\b)", re.I), "retired Optional work grouping"),
+)
+
+LOCAL_LANGUAGE_REGRESSION_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\b(?:d\s+custom\s+mix|custom\s+mix|custom\s+mixed-language)\b", re.I), "retired custom mixed-language option"),
+    (re.compile(r"\blanguage_mix_instructions\b", re.I), "retired language_mix_instructions prompt/field"),
+    (re.compile(r"\bmixing\s+instructions\b", re.I), "retired mixing instructions prompt/field"),
+)
+
+BIDI_CONTROL_CHAR_RE = re.compile(r"[\u200e\u200f\u2066-\u2069]")
+LOCAL_BIDI_RULE_RE = re.compile(
+    r"\b(?:emit|insert|add|wrap|inject|surround|prefix|suffix|generate)\b[^\n]{0,40}\b(?:RLM|LRM|LRI|RLI|FSI|PDI|bidi\s+(?:control|isolate|marker)s?|RTL\s+markers?)\b",
+    re.I,
+)
+_CLAUSE_NEGATION_RE = re.compile(r"\b(?:never|not|no|zero|without|avoid|forbid|reject|stop|don't)\b", re.I)
+
+PREVIEW_GATE_REQUIRED_DOCS: frozenset[str] = frozenset({
+    "SKILL.md",
+    "references/outputs.md",
+})
+PREVIEW_GATE_REQUIRED_TOKENS: tuple[str, ...] = ("zed_preview.py", "zed-preview.json")
+LOCAL_RETIRED_UNDO_RE = re.compile(r'checklist\.py"?\s+undo\b', re.I)
+
+
+def _iter_local_track2_files(root: Path, tracked_files: list[Path], *, include_examples: bool = True) -> list[tuple[str, Path]]:
+    selected: list[tuple[str, Path]] = []
+    for p in tracked_files:
+        rel = p.relative_to(root).as_posix()
+        if p.suffix not in TRACK2_TEXT_SUFFIXES:
+            continue
+        if rel in LOCAL_TRACK2_PATHS or (include_examples and rel.startswith(EXAMPLE_TRACK2_PREFIX)):
+            selected.append((rel, p))
+    return selected
+
+
+def audit_local_strategy_contract(root: Path, tracked_files: list[Path], errors: list[str]) -> None:
+    """Reject stale selectable 80/20 vs Excellence strategy wording in tracked local assets and examples."""
+    for rel, path in _iter_local_track2_files(root, tracked_files, include_examples=True):
+        try:
+            text = path.read_text(encoding="utf-8")
+        except UnicodeDecodeError:
+            continue
+        for lineno, line in enumerate(text.splitlines(), start=1):
+            for pat, label in LOCAL_STRATEGY_REGRESSION_PATTERNS:
+                if pat.search(line):
+                    errors.append(
+                        f"{rel}:{lineno}: local strategy contract violation ({label}): {line.strip()[:120]}"
+                    )
+
+
+def audit_local_language_contract(root: Path, tracked_files: list[Path], errors: list[str]) -> None:
+    """Reject retired custom mixed-language wording in tracked local assets and examples."""
+    for rel, path in _iter_local_track2_files(root, tracked_files, include_examples=True):
+        try:
+            text = path.read_text(encoding="utf-8")
+        except UnicodeDecodeError:
+            continue
+        for lineno, line in enumerate(text.splitlines(), start=1):
+            for pat, label in LOCAL_LANGUAGE_REGRESSION_PATTERNS:
+                if pat.search(line):
+                    errors.append(
+                        f"{rel}:{lineno}: local language contract violation ({label}): {line.strip()[:120]}"
+                    )
+
+
+def audit_local_bidi_contract(root: Path, tracked_files: list[Path], errors: list[str]) -> None:
+    """Reject literal Unicode bidi controls and generated RTL-marker rules in tracked local assets and examples."""
+    for rel, path in _iter_local_track2_files(root, tracked_files, include_examples=True):
+        try:
+            text = path.read_text(encoding="utf-8")
+        except UnicodeDecodeError:
+            continue
+        for lineno, line in enumerate(text.splitlines(), start=1):
+            ctrl = BIDI_CONTROL_CHAR_RE.search(line)
+            if ctrl:
+                errors.append(
+                    f"{rel}:{lineno}: local bidi contract violation (literal U+{ord(ctrl.group(0)):04X} control)"
+                )
+            for match in LOCAL_BIDI_RULE_RE.finditer(line):
+                clause_prefix = re.split(r"[.;!]", line[: match.start()])[-1]
+                if _CLAUSE_NEGATION_RE.search(clause_prefix):
+                    continue
+                errors.append(
+                    f"{rel}:{lineno}: local bidi contract violation (generated RTL-marker rule): {line.strip()[:120]}"
+                )
+
+
+def audit_local_preview_and_manual_contract(root: Path, tracked_files: list[Path], errors: list[str]) -> None:
+    """Require Zed preview gate references and reject retired checklist.py undo workflows in tracked local assets."""
+    for rel, path in _iter_local_track2_files(root, tracked_files, include_examples=True):
+        try:
+            text = path.read_text(encoding="utf-8")
+        except UnicodeDecodeError:
+            continue
+        if rel in PREVIEW_GATE_REQUIRED_DOCS:
+            for token in PREVIEW_GATE_REQUIRED_TOKENS:
+                if token not in text:
+                    errors.append(
+                        f"{rel}: local preview gate contract violation (missing required reference {token!r})"
+                    )
+        for lineno, line in enumerate(text.splitlines(), start=1):
+            if LOCAL_RETIRED_UNDO_RE.search(line):
+                errors.append(
+                    f"{rel}:{lineno}: local preview/manual contract violation (retired checklist.py undo workflow): {line.strip()[:120]}"
+                )
+
 
 def sha256_file(path: Path) -> str:
     h = hashlib.sha256()
@@ -402,6 +527,11 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.dist_dir and manifest and version:
         audit_dist_dir(root, Path(args.dist_dir).resolve(), manifest, version, errors)
+
+    audit_local_strategy_contract(root, tracked_files, errors)
+    audit_local_language_contract(root, tracked_files, errors)
+    audit_local_bidi_contract(root, tracked_files, errors)
+    audit_local_preview_and_manual_contract(root, tracked_files, errors)
 
     # License consistency checks
     license_path = root / "LICENSE"

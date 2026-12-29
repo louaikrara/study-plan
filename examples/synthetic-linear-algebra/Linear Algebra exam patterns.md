@@ -1,15 +1,37 @@
-# Linear Algebra exam patterns
+# Linear Algebra Exam Patterns
 
-One readable 2025 exam in two files. Instructor and syllabus continuity are unknown. No upcoming guidance was supplied. A single sitting cannot establish recurrence.
+Detailed question-type recurrence, variants, and linked past-exam evidence.
+Historical recurrence counts are reported separately from upcoming exam guidance.
 
-## Basis test
+## Upcoming exam guidance
 
-Core · 1/1 · [2025 exam, Question 1](exams/exam-2025.md)
+- No upcoming exam guidance supplied; priorities rely on historical evidence alone.
 
-Decide whether three vectors form a basis. The question also asks for coordinates in that basis. No second sitting is available to compare variations.
+## Historical evidence by topic
 
-## Parameter-dependent systems
+- Vectors: **1/1 exams**
+- Matrices: **1/1 exams**
 
-Core · 1/1 · [2025 exam, Question 2](exams/exam-2025-question-2.md)
+## Question types
 
-Solve a system by elimination and identify the parameter values that preserve invertibility. No second sitting is available to compare variations.
+### 1. Basis test
+
+- Topic: Vectors
+- Priority: Core — single readable sitting (no second sitting to establish recurrence)
+- Historical evidence: **1/1 exams**
+- Years: 2025
+- Upcoming exam guidance: none affecting this question type.
+- Typical formulation: Given three vectors in ℝ³, determine whether they form a basis and express a fourth vector in that basis if possible.
+- Meaningful variants: single observed formulation
+- Linked evidence: [2025 exam, Question 1](exams/exam-2025.md)
+
+### 2. Parameter-dependent systems
+
+- Topic: Matrices
+- Priority: Core — single readable sitting (no second sitting to establish recurrence)
+- Historical evidence: **1/1 exams**
+- Years: 2025
+- Upcoming exam guidance: none affecting this question type.
+- Typical formulation: Solve a parameterized 3×3 linear system using row reduction and determine all parameter values for which the coefficient matrix is invertible.
+- Meaningful variants: single observed formulation
+- Linked evidence: [2025 exam, Question 2](exams/exam-2025-question-2.md)
