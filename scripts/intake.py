@@ -7,7 +7,7 @@ import json
 import re
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 try:
     from scripts import markdown_lint, subject_state
@@ -88,15 +88,27 @@ _TD_TP_ROLES = frozenset({"td", "tp"})
 _VISUAL_CLASSIFICATIONS = frozenset({
     "scanned",
     "scan",
+    "ordinary_scan",
     "handwritten",
+    "dense_handwritten",
     "scanned_handwritten",
     "scanned_or_handwritten",
     "diagram_heavy",
     "diagram",
     "diagrams",
     "mixed",
+    "image",
     "image_heavy",
+    "photo",
 })
+
+
+class _InventoryRoleStatus(NamedTuple):
+    has_courses: bool
+    has_td_tp: bool
+    has_exams: bool
+    needs_visual: bool
+    non_exam_visual: bool
 _GENERIC_FOLDER_NAMES = frozenset({
     "tmp",
     "temp",
@@ -219,7 +231,12 @@ def _entry_needs_visual_escalation(entry: dict[str, Any]) -> bool:
         return True
     if entry.get("needs_visual_escalation") is False:
         return False
-    if entry.get("scanned") is True or entry.get("handwritten") is True or entry.get("diagram_heavy") is True:
+    if (
+        entry.get("needs_vision") is True
+        or entry.get("scanned") is True
+        or entry.get("handwritten") is True
+        or entry.get("diagram_heavy") is True
+    ):
         return True
     for field in ("classification", "doc_class", "content_class"):
         raw = entry.get(field)
@@ -233,15 +250,15 @@ def _entry_needs_visual_escalation(entry: dict[str, Any]) -> bool:
 def _inventory_role_status(
     inventory: dict[str, Any] | None,
     profile: dict[str, Any],
-) -> tuple[bool, bool, bool, bool, bool]:
-    """Return (has_courses, has_td_tp, has_exams, needs_visual, non_exam_needs_visual)."""
+) -> _InventoryRoleStatus:
+    """Return role presence and visual-escalation flags from inventory and profile."""
     explicit_no_exams = profile.get("has_exams") is False or profile.get("no_previous_exams") is True
     files = (inventory or {}).get("files") if isinstance(inventory, dict) else None
     if not isinstance(files, dict) or not files:
         has_exams = False if explicit_no_exams else bool(profile.get("has_exams", False))
         needs_visual = bool(profile.get("needs_visual_escalation", False))
         non_exam_visual = needs_visual and not has_exams
-        return (True, True, has_exams, needs_visual, non_exam_visual)
+        return _InventoryRoleStatus(True, True, has_exams, needs_visual, non_exam_visual)
 
     has_course_file = False
     has_td_tp_file = False
@@ -273,10 +290,14 @@ def _inventory_role_status(
     non_exam_visual = any(_entry_needs_visual_escalation(entry) for entry in non_exam_entries)
 
     if explicit_no_exams or not exam_entries:
-        return (has_courses, has_td_tp, False, non_exam_visual, non_exam_visual)
+        return _InventoryRoleStatus(has_courses, has_td_tp, False, non_exam_visual, non_exam_visual)
 
     exam_visual = any(_entry_needs_visual_escalation(entry) for entry in exam_entries)
-    return (has_courses, has_td_tp, True, non_exam_visual or exam_visual, non_exam_visual)
+    return _InventoryRoleStatus(has_courses, has_td_tp, True, non_exam_visual or exam_visual, non_exam_visual)
+
+
+def _stale_roles_without_exams(non_exam_visual: bool) -> tuple[str, ...]:
+    return ("exam_reader",) if non_exam_visual else ("exam_reader", "difficult_scan")
 
 
 def _applicable_roles(
@@ -303,7 +324,7 @@ def _applicable_roles(
 def _normalize_tier(value: Any, allowed: dict[str, int]) -> str | None:
     if not isinstance(value, str):
         return None
-    norm = _normalize_effort_label(value)
+    norm = value.strip().casefold()
     return norm if norm in allowed else None
 
 
@@ -385,7 +406,10 @@ def _match_effort(entry: dict[str, Any] | None, requested: str) -> tuple[str | N
         )
 
     chosen: str | None = None
-    if target_rank >= _EFFORT_LADDER_RANK["high"]:
+    same_rank = [item for item in ranked if item[0] == target_rank]
+    if same_rank:
+        chosen = same_rank[0][2]
+    elif target_rank >= _EFFORT_LADDER_RANK["high"]:
         higher = [item for item in ranked if item[0] > target_rank]
         if higher:
             chosen = min(higher, key=lambda item: (item[0] - target_rank, item[1]))[2]
@@ -410,22 +434,15 @@ def _match_effort(entry: dict[str, Any] | None, requested: str) -> tuple[str | N
     )
 
 
-def _pick_effort(entry: dict[str, Any] | None, preference: str) -> str | None:
-    chosen, _ = _match_effort(entry, preference)
-    return chosen
-
-
 def _tier_rank(
     entry: dict[str, Any],
     field: str = "cost_tier",
     order: dict[str, int] = _COST_TIER_ORDER,
-    *,
-    high_first: bool = False,
 ) -> tuple[int, int]:
     tier = entry.get(field)
     if isinstance(tier, str) and tier in order:
         val = order[tier]
-        return (0, -val if high_first else val)
+        return (0, val if field == "cost_tier" else -val)
     return (1, 0)
 
 
@@ -452,7 +469,6 @@ def _select_candidate(
     pool: list[dict[str, Any]],
     *,
     role: str = "course_reader",
-    high_first: bool = False,
     require_vision: bool = False,
     prefer_vision: bool = False,
     prefer_different_from: str | None = None,
@@ -469,10 +485,10 @@ def _select_candidate(
         consent_penalty = 1 if (same_provider_first and entry["requires_sharing_consent"]) else 0
         vision_penalty = 0 if (not prefer_vision or entry.get("vision") is True) else 1
         same_model_penalty = 1 if (prefer_different_from and entry["model_id"] == prefer_different_from) else 0
-        reasoning_key = _tier_rank(entry, "reasoning_tier", _REASONING_TIER_ORDER, high_first=True)
-        extraction_key = _tier_rank(entry, "extraction_reliability", _EXTRACTION_TIER_ORDER, high_first=True)
+        reasoning_key = _tier_rank(entry, "reasoning_tier", _REASONING_TIER_ORDER)
+        extraction_key = _tier_rank(entry, "extraction_reliability", _EXTRACTION_TIER_ORDER)
         context_key = _context_rank(entry)
-        cost_key = _tier_rank(entry, "cost_tier", _COST_TIER_ORDER, high_first=high_first)
+        cost_key = _tier_rank(entry, "cost_tier", _COST_TIER_ORDER)
 
         if role in {"exam_reader", "difficult_scan"}:
             return (consent_penalty, vision_penalty, reasoning_key, extraction_key, context_key, cost_key, idx)
@@ -487,8 +503,6 @@ def _select_candidate(
                 cost_key,
                 idx,
             )
-        if role == "final_checker":
-            return (consent_penalty, vision_penalty, extraction_key, context_key, cost_key, reasoning_key, idx)
         return (consent_penalty, vision_penalty, extraction_key, context_key, cost_key, reasoning_key, idx)
 
     return min(enumerate(candidates), key=sort_key)[1]
@@ -554,12 +568,34 @@ def _suggest_roles(
         assign("final_checker", checker_choice)
         if checker_choice is None or checker_choice.get("vision") is not True:
             extra_limits.append("final_checker_manual_preview_required")
-            if suggestions.get("final_checker") is not None:
-                suggestions["final_checker"]["manual_preview_check_required"] = True
-            add_disclosure(
-                "No vision-capable model is available for Final checker; "
-                "assigned the best non-vision candidate at medium effort — manual preview check is required."
-            )
+            fc_pair = suggestions.get("final_checker")
+            if fc_pair is not None:
+                fc_pair["manual_preview_check_required"] = True
+                effort_desc = (
+                    f"{fc_pair['effort']} effort" if fc_pair.get("effort") else "provider default effort"
+                )
+                has_cross_provider_vision = any(
+                    e["available"] and e.get("vision") is True and e.get("requires_sharing_consent")
+                    for e in catalog
+                )
+                if has_cross_provider_vision:
+                    add_disclosure(
+                        "No same-provider vision-capable model was selected for Final checker "
+                        "(a vision model exists on another provider requiring sharing consent); "
+                        f"assigned the best same-provider non-vision candidate at {effort_desc} "
+                        "— manual preview check is required."
+                    )
+                else:
+                    add_disclosure(
+                        "No vision-capable model is available for Final checker; "
+                        f"assigned the best non-vision candidate at {effort_desc} "
+                        "— manual preview check is required."
+                    )
+            else:
+                add_disclosure(
+                    "No vision-capable model is available for Final checker; "
+                    "manual preview check is required."
+                )
 
     return (suggestions, extra_limits, disclosures)
 
@@ -1136,7 +1172,11 @@ def build_intake_form(
 
     conditional_exam_settings: list[str] = []
     if not has_exams and promised_future_exams:
-        conditional_exam_settings = ["role_exam_reader", "role_difficult_scan", "instructor_continuity"]
+        conditional_exam_settings = (
+            ["role_exam_reader", "instructor_continuity"]
+            if non_exam_visual
+            else ["role_exam_reader", "role_difficult_scan", "instructor_continuity"]
+        )
 
     form: dict[str, Any] = {
         "schema_version": subject_state.SCHEMA_VERSION,
@@ -1761,7 +1801,7 @@ def parse_intake_reply(
 
     non_exam_visual = bool(form.get("non_exam_visual_escalation", False))
     if not has_exams:
-        stale_roles = ("exam_reader",) if non_exam_visual else ("exam_reader", "difficult_scan")
+        stale_roles = _stale_roles_without_exams(non_exam_visual)
         for stale in stale_roles:
             if stale in role_selections:
                 role_selections.pop(stale, None)
@@ -1784,7 +1824,7 @@ def parse_intake_reply(
             continue
         if key.startswith("role_"):
             rname = key.split("role_", 1)[1]
-            if not has_exams and (rname == "exam_reader" or (rname == "difficult_scan" and not non_exam_visual)):
+            if not has_exams and rname in _stale_roles_without_exams(non_exam_visual):
                 continue
             if rname in role_selections:
                 continue
@@ -1980,7 +2020,7 @@ def _check_pair(
             "role": role,
             "provider": provider,
             "model_id": model_id,
-            "effort": effort,
+            "effort": resolved_effort,
             "is_fallback": is_fallback,
             "detail": (
                 f"Model '{entry['display_name']}' lacks visual support for difficult_scan; "
