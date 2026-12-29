@@ -183,6 +183,363 @@ class TestBashInstaller(unittest.TestCase):
             self.assertNotEqual(r2.returncode, 0, "Installer must reject syntax error in scripts/updates.py")
             self.assertEqual((target / "scripts" / "updates.py").read_bytes(), good_updates_bytes)
 
+    @unittest.skipIf(os.name == "nt" or shutil.which("bash") is None, "Bash installer tests run on POSIX")
+    def test_pipe_progress_header_completion_backup_and_uninstall(self) -> None:
+        import re
+
+        install_sh = ROOT / "install.sh"
+        version = (ROOT / "VERSION").read_text(encoding="utf-8").strip()
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            target = base / "skills" / "study-plan"
+            backup_dir = base / "backups"
+
+            # 1. Fresh local directory install over non-TTY pipe
+            r1 = subprocess.run(
+                ["bash", str(install_sh), "--source", str(ROOT), "--target", str(target), "--backup-dir", str(backup_dir)],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            )
+            self.assertEqual(r1.returncode, 0, r1.stdout + r1.stderr)
+            self.assertNotIn("\r", r1.stdout)
+            self.assertNotIn("█", r1.stdout)
+            self.assertNotIn("░", r1.stdout)
+
+            lines = r1.stdout.splitlines()
+            self.assertGreaterEqual(len(lines), 2, r1.stdout)
+            self.assertEqual(lines[0], "study-plan installer (local)")
+            self.assertIn("0%", lines[1])
+
+            pcts = [int(m) for m in re.findall(r"\[[#\-]+\]\s+(\d+)%", r1.stdout)]
+            self.assertEqual(pcts, [0, 20, 60, 80, 90, 100], r1.stdout)
+            done_bar_line = next(line for line in lines if "100%" in line)
+            self.assertIn(f"v{version}", done_bar_line)
+            self.assertEqual(
+                lines[-1],
+                "Done! Open your subject folder in your agent and run: $study-plan",
+            )
+            self.assertNotIn("Backup saved", r1.stdout)
+
+            # 2. Update from portable release ZIP -> appends one concise backup line
+            artifacts = build_release.build_release(base / "dist")
+            r2 = subprocess.run(
+                ["bash", str(install_sh), "--source", str(artifacts["zip"]), "--target", str(target), "--backup-dir", str(backup_dir)],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            )
+            self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
+            self.assertNotIn("\r", r2.stdout)
+            update_lines = r2.stdout.splitlines()
+            self.assertEqual(
+                update_lines[-2],
+                "Done! Open your subject folder in your agent and run: $study-plan",
+                r2.stdout,
+            )
+            backups = list(backup_dir.iterdir())
+            self.assertEqual(len(backups), 1)
+            self.assertIn(str(backups[0]), update_lines[-1])
+            self.assertTrue(update_lines[-1].startswith("Backup saved to:"), update_lines[-1])
+
+            # 3. Uninstall stays concise with no progress bar
+            r3 = subprocess.run(
+                ["bash", str(install_sh), "--uninstall", "--target", str(target), "--backup-dir", str(backup_dir)],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            )
+            self.assertEqual(r3.returncode, 0, r3.stdout + r3.stderr)
+            self.assertIsNone(re.search(r"\[[#\-█░]+\]\s*\d+%", r3.stdout), r3.stdout)
+            self.assertNotIn("study-plan installer", r3.stdout)
+
+    @staticmethod
+    def _run_in_pty(cmd: list[str], env: dict[str, str], merge_stderr: bool = True) -> tuple[int, str, str]:
+        import errno
+        import pty
+        import select
+        import termios
+
+        master, slave = pty.openpty()
+        attrs = termios.tcgetattr(slave)
+        attrs[1] &= ~termios.OPOST
+        termios.tcsetattr(slave, termios.TCSANOW, attrs)
+
+        stderr_target = slave if merge_stderr else subprocess.PIPE
+        proc = subprocess.Popen(
+            cmd,
+            stdin=slave,
+            stdout=slave,
+            stderr=stderr_target,
+            env=env,
+            close_fds=True,
+        )
+        os.close(slave)
+
+        chunks: list[bytes] = []
+        stderr_chunks: list[bytes] = []
+        try:
+            while True:
+                rlist = [master]
+                if not merge_stderr and proc.stderr is not None:
+                    rlist.append(proc.stderr)
+                ready, _, _ = select.select(rlist, [], [], 5.0)
+                if not ready:
+                    if proc.poll() is not None:
+                        break
+                    continue
+                if master in ready:
+                    try:
+                        data = os.read(master, 4096)
+                    except OSError as exc:
+                        if exc.errno == errno.EIO:
+                            break
+                        raise
+                    if not data:
+                        break
+                    chunks.append(data)
+                if not merge_stderr and proc.stderr is not None and proc.stderr in ready:
+                    data = os.read(proc.stderr.fileno(), 4096)
+                    if data:
+                        stderr_chunks.append(data)
+            if not merge_stderr and proc.stderr is not None:
+                rem = proc.stderr.read()
+                if rem:
+                    stderr_chunks.append(rem)
+            rc = proc.wait(timeout=10)
+        finally:
+            os.close(master)
+            if not merge_stderr and proc.stderr is not None:
+                proc.stderr.close()
+
+        return (
+            rc,
+            b"".join(chunks).decode("utf-8", errors="replace"),
+            b"".join(stderr_chunks).decode("utf-8", errors="replace"),
+        )
+
+    @unittest.skipIf(os.name == "nt" or shutil.which("bash") is None, "Bash installer tests run on POSIX")
+    def test_tty_utf8_ascii_and_no_color_fallbacks(self) -> None:
+        import re
+
+        install_sh = ROOT / "install.sh"
+        version = (ROOT / "VERSION").read_text(encoding="utf-8").strip()
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+
+            # 1. Interactive UTF-8 TTY -> Unicode blocks + in-place \r updates
+            utf8_env = dict(os.environ)
+            utf8_env.pop("NO_COLOR", None)
+            utf8_env["LC_ALL"] = "C.UTF-8"
+            utf8_env["LANG"] = "C.UTF-8"
+            utf8_env["TERM"] = "xterm-256color"
+            rc, out, _ = self._run_in_pty(
+                ["bash", str(install_sh), "--source", str(ROOT), "--target", str(base / "utf8" / "study-plan")],
+                utf8_env,
+            )
+            self.assertEqual(rc, 0, out)
+            self.assertIn("study-plan installer (local)", out)
+            self.assertIn("█", out)
+            self.assertIn("░", out)
+            self.assertIn("\r", out)
+            pcts = [int(m) for m in re.findall(r"\[[█░]+\]\s+(\d+)%", out)]
+            self.assertEqual(pcts, [0, 20, 60, 80, 90, 100], repr(out))
+            self.assertIn(f"v{version}", out)
+            self.assertTrue(
+                out.endswith("Done! Open your subject folder in your agent and run: $study-plan\n"),
+                repr(out),
+            )
+
+            # 2. Interactive non-UTF-8 TTY -> ASCII [#-] + in-place \r updates, no Unicode blocks
+            ascii_env = dict(os.environ)
+            ascii_env.pop("NO_COLOR", None)
+            ascii_env["LC_ALL"] = "C"
+            ascii_env["LC_CTYPE"] = "C"
+            ascii_env["LANG"] = "C"
+            ascii_env["TERM"] = "xterm"
+            rc, out, _ = self._run_in_pty(
+                ["bash", str(install_sh), "--source", str(ROOT), "--target", str(base / "ascii" / "study-plan")],
+                ascii_env,
+            )
+            self.assertEqual(rc, 0, out)
+            self.assertNotIn("█", out)
+            self.assertNotIn("░", out)
+            self.assertIn("[####", out)
+            self.assertIn("\r", out)
+            pcts = [int(m) for m in re.findall(r"\[[#\-]+\]\s+(\d+)%", out)]
+            self.assertEqual(pcts, [0, 20, 60, 80, 90, 100], repr(out))
+
+            # 3. NO_COLOR=1 on UTF-8 TTY -> clean milestone lines, zero \r, no Unicode blocks
+            nocolor_env = dict(utf8_env)
+            nocolor_env["NO_COLOR"] = "1"
+            rc, out, _ = self._run_in_pty(
+                ["bash", str(install_sh), "--source", str(ROOT), "--target", str(base / "nocolor" / "study-plan")],
+                nocolor_env,
+            )
+            self.assertEqual(rc, 0, out)
+            self.assertNotIn("\r", out)
+            self.assertNotIn("█", out)
+            self.assertNotIn("░", out)
+            pcts = [int(m) for m in re.findall(r"\[[#\-]+\]\s+(\d+)%", out)]
+            self.assertEqual(pcts, [0, 20, 60, 80, 90, 100], repr(out))
+
+    @unittest.skipIf(os.name == "nt" or shutil.which("bash") is None, "Bash installer tests run on POSIX")
+    def test_tty_warnings_and_errors_terminate_progress_line_before_stderr(self) -> None:
+        install_sh = ROOT / "install.sh"
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            env = dict(os.environ)
+            env.pop("NO_COLOR", None)
+            env["LC_ALL"] = "C.UTF-8"
+            env["LANG"] = "C.UTF-8"
+            env["TERM"] = "xterm-256color"
+
+            # 1. Warning mid-install (no python3/python on PATH)
+            no_py_bin = base / "no-py-bin"
+            no_py_bin.mkdir()
+            for tool in ("bash", "dirname", "basename", "date", "mktemp", "mkdir", "cp", "mv", "rm", "tr", "cat", "grep"):
+                tool_path = shutil.which(tool)
+                if tool_path:
+                    (no_py_bin / tool).symlink_to(tool_path)
+            warn_env = dict(env)
+            warn_env["PATH"] = str(no_py_bin)
+            rc, out, _ = self._run_in_pty(
+                ["bash", str(install_sh), "--source", str(ROOT), "--target", str(base / "warn-target" / "study-plan")],
+                warn_env,
+            )
+            self.assertEqual(rc, 0, repr(out))
+            self.assertIn("\nWarning:", out, repr(out))
+            warn_idx = out.index("Warning:")
+            self.assertEqual(out[warn_idx - 1], "\n", repr(out[max(0, warn_idx - 40):warn_idx + 20]))
+
+            # 2. Fatal error mid-install via die() (unrecognized target without --force)
+            unrelated = base / "unrelated"
+            unrelated.mkdir()
+            (unrelated / "keep.txt").write_text("safe", encoding="utf-8")
+            rc, out, _ = self._run_in_pty(
+                ["bash", str(install_sh), "--source", str(ROOT), "--target", str(unrelated)],
+                env,
+            )
+            self.assertNotEqual(rc, 0, repr(out))
+            self.assertIn("\nError:", out, repr(out))
+            err_idx = out.index("Error:")
+            self.assertEqual(out[err_idx - 1], "\n", repr(out[max(0, err_idx - 40):err_idx + 20]))
+
+            # 3. Fatal error mid-install from child Python syntax check
+            bad_src = base / "bad-source"
+            for rel in build_release.load_local_files():
+                dst = bad_src / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(ROOT / rel, dst)
+            (bad_src / "scripts" / "updates.py").write_text("def broken(:\n    pass\n", encoding="utf-8")
+            rc, out, _ = self._run_in_pty(
+                ["bash", str(install_sh), "--source", str(bad_src), "--target", str(base / "bad-target" / "study-plan")],
+                env,
+            )
+            self.assertNotEqual(rc, 0, repr(out))
+            self.assertIn("\nTraceback", out, repr(out))
+            tb_idx = out.index("Traceback")
+            self.assertEqual(out[tb_idx - 1], "\n", repr(out[max(0, tb_idx - 40):tb_idx + 20]))
+
+    @unittest.skipIf(os.name == "nt" or shutil.which("bash") is None, "Bash installer tests run on POSIX")
+    def test_remote_six_stages_and_fallback_monotonic_progress(self) -> None:
+        import re
+        import stat
+        import tarfile
+
+        install_sh = ROOT / "install.sh"
+        version = (ROOT / "VERSION").read_text(encoding="utf-8").strip()
+        ref = f"v{version}"
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            artifacts = build_release.build_release(base / "dist")
+            zip_path = artifacts["zip"]
+            sums_path = base / "dist" / "SHA256SUMS.txt"
+
+            # Build a real source tarball mirroring GitHub's archive/refs/tags/<ref>.tar.gz layout
+            tar_path = base / f"source-{ref}.tar.gz"
+            with tarfile.open(tar_path, "w:gz") as tf:
+                for rel in build_release.load_local_files():
+                    tf.add(ROOT / rel, arcname=f"study-plan-{version}/{rel}")
+
+            stub_bin = base / "stub-bin"
+            stub_bin.mkdir()
+            curl_stub = stub_bin / "curl"
+            curl_stub.write_text(
+                "#!/usr/bin/env bash\n"
+                "set -euo pipefail\n"
+                'url=""\n'
+                'out=""\n'
+                'while [ "$#" -gt 0 ]; do\n'
+                '  case "$1" in\n'
+                '    -o) out="$2"; shift 2 ;;\n'
+                '    http://*|https://*) url="$1"; shift ;;\n'
+                '    --retry|--connect-timeout) shift 2 ;;\n'
+                '    *) shift ;;\n'
+                '  esac\n'
+                'done\n'
+                'case "$url" in\n'
+                '  *.zip)\n'
+                '    if [ "${STUB_FAIL_ZIP:-0}" = "1" ]; then exit 22; fi\n'
+                f'    cp "{zip_path}" "$out"\n'
+                '    ;;\n'
+                '  *SHA256SUMS.txt)\n'
+                f'    cp "{sums_path}" "$out"\n'
+                '    ;;\n'
+                '  *.tar.gz)\n'
+                f'    cp "{tar_path}" "$out"\n'
+                '    ;;\n'
+                '  *) exit 22 ;;\n'
+                'esac\n',
+                encoding="utf-8",
+            )
+            curl_stub.chmod(curl_stub.stat().st_mode | stat.S_IXUSR)
+
+            base_env = dict(os.environ)
+            base_env["PATH"] = f"{stub_bin}:{base_env.get('PATH', '')}"
+
+            # 1. Release ZIP + SHA-256 -> all 6 stages (0/20/40/60/80/90/100)
+            r1 = subprocess.run(
+                ["bash", str(install_sh), "--ref", ref, "--target", str(base / "remote" / "study-plan")],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                env=base_env,
+            )
+            self.assertEqual(r1.returncode, 0, r1.stdout + r1.stderr)
+            self.assertEqual(r1.stdout.splitlines()[0], f"study-plan installer ({ref})")
+            pcts = [int(m) for m in re.findall(r"\[[#\-]+\]\s+(\d+)%", r1.stdout)]
+            self.assertEqual(pcts, [0, 20, 40, 60, 80, 90, 100], r1.stdout)
+            self._assert_matches_manifest(base / "remote" / "study-plan")
+
+            # 2. Missing release ZIP -> fallback to source tarball stays monotonic (>= 20%)
+            fb_env = dict(base_env)
+            fb_env.pop("NO_COLOR", None)
+            fb_env["LC_ALL"] = "C.UTF-8"
+            fb_env["LANG"] = "C.UTF-8"
+            fb_env["TERM"] = "xterm-256color"
+            fb_env["STUB_FAIL_ZIP"] = "1"
+            rc, out, _ = self._run_in_pty(
+                ["bash", str(install_sh), "--ref", ref, "--target", str(base / "fallback" / "study-plan")],
+                fb_env,
+            )
+            self.assertEqual(rc, 0, repr(out))
+            self.assertIn(f"study-plan installer ({ref})", out)
+            self.assertIn("\nWarning:", out, repr(out))
+            fb_pcts = [int(m) for m in re.findall(r"\[[█░]+\]\s+(\d+)%", out)]
+            self.assertEqual(fb_pcts, sorted(fb_pcts), repr(fb_pcts))
+            self.assertEqual(fb_pcts[0], 0, repr(fb_pcts))
+            self.assertEqual(fb_pcts[-1], 100, repr(fb_pcts))
+            self.assertIn(60, fb_pcts)
+            self.assertIn(80, fb_pcts)
+            self.assertIn(90, fb_pcts)
+            self.assertNotIn(40, fb_pcts)
+            self._assert_matches_manifest(base / "fallback" / "study-plan")
+
 
 class TestPowerShellInstaller(unittest.TestCase):
     @staticmethod
