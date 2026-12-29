@@ -214,9 +214,9 @@ class TestValidationAndRelease(unittest.TestCase):
     def test_local_workflow_uses_module_outputs_without_legacy_planning_steps(self) -> None:
         skill = (ROOT / "SKILL.md").read_text(encoding="utf-8")
         outputs = (ROOT / "references/outputs.md").read_text(encoding="utf-8")
-        for retired in ("schedule.py", "mock_isolation.py", "availability-window schedules", "disable-solutions"):
+        for retired in ("schedule.py", "mock_isolation.py", "availability-window schedules", "disable-solutions", 'checklist.py" undo'):
             self.assertNotIn(retired, skill + outputs)
-        for operation in ("publish-module", "verify", "import-progress", "undo"):
+        for operation in ("publish-module", "verify", "import-progress"):
             self.assertIn(f'checklist.py" {operation}', outputs)
         self.assertNotIn('checklist.py" build', outputs)
 
@@ -606,6 +606,262 @@ class TestValidationAndRelease(unittest.TestCase):
                     resolved.exists(),
                     f"Broken relative link in {md.relative_to(ROOT).as_posix()}: {target}",
                 )
+
+    def test_domain_docs_declared_and_architecture_counts_match_manifest(self) -> None:
+        manifest = json.loads((ROOT / "distribution-manifest.json").read_text(encoding="utf-8"))
+        files = manifest["files"]
+        non_pkg_exact = manifest["non_packaged"]["exact"]
+        domain_docs = (
+            "GLOSSARY.md",
+            "docs/adr/0001-progressive-two-section-plan.md",
+            "docs/adr/0002-native-bidi-no-rtl-markers.md",
+            "docs/adr/0003-zed-preview-and-unicode-math.md",
+        )
+        for rel in domain_docs:
+            self.assertTrue((ROOT / rel).is_file(), f"Missing domain doc: {rel}")
+            self.assertNotIn(rel, files, f"Domain doc must not be packaged: {rel}")
+            self.assertEqual(non_pkg_exact.get(rel), "documentation", f"Domain doc missing explicit manifest declaration: {rel}")
+
+        local_files = [rel for rel, entry in files.items() if entry.get("local")]
+        py_helpers = [rel for rel in local_files if rel.endswith(".py")]
+        arch = (ROOT / "docs" / "architecture.md").read_text(encoding="utf-8")
+        self.assertIn(f"{len(local_files)} files including all {len(py_helpers)} Python helpers", arch)
+        self.assertIn("zed-preview.json", arch)
+        self.assertNotIn("with explicit undo", arch)
+
+    def _copy_tracked_repo(self, dest: Path) -> list[str]:
+        raw_tracked = subprocess.run(
+            ["git", "ls-files", "-z", "--cached"],
+            cwd=ROOT,
+            capture_output=True,
+            check=True,
+        ).stdout
+        tracked_rel = [p.decode("utf-8") for p in raw_tracked.split(b"\0") if p]
+        for rel in tracked_rel:
+            src = ROOT / rel
+            if src.is_file():
+                target = dest / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src, target)
+        subprocess.run(["git", "init", "-q"], cwd=dest, check=True)
+        subprocess.run(["git", "add", "."], cwd=dest, check=True)
+        return tracked_rel
+
+    def _run_repo_audit(self, repo_dir: Path) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, str(ROOT / "tools" / "audit_repo.py"), "--root", str(repo_dir)],
+            cwd=repo_dir,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+
+    def test_local_strategy_audit_guard_mutations(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+
+            failing_cases = [
+                ("agents/openai.yaml", "\n# Regression: prepare an 80/20 or Excellence study plan\n", "agents/openai.yaml"),
+                ("SKILL.md", "\nCapture **strategy** (`A 80/20` / `B Excellence`).\n", "SKILL.md"),
+                ("references/intake.md", "\nCapture study strategy (`A 80/20` / `B Excellence`).\n", "references/intake.md"),
+                ("references/planning.md", "\nCheck strategy fit (80/20 vs. Excellence).\n", "references/planning.md"),
+                ("references/outputs.md", "\nPut extra work under `## Optional work`.\n", "references/outputs.md"),
+                (
+                    "examples/synthetic-linear-algebra/README.md",
+                    "\nAsk your agent for `$study-plan`, choose English and 80/20.\n",
+                    "examples/synthetic-linear-algebra/README.md",
+                ),
+            ]
+            for idx, (rel, snippet, expected_token) in enumerate(failing_cases):
+                repo = base / f"strat-fail-{idx}"
+                self._copy_tracked_repo(repo)
+                target = repo / rel
+                target.write_text(target.read_text(encoding="utf-8") + snippet, encoding="utf-8")
+                res = self._run_repo_audit(repo)
+                self.assertNotEqual(res.returncode, 0, f"Strategy regression in {rel} must fail audit")
+                self.assertIn(expected_token, res.stderr)
+                self.assertIn("strategy", res.stderr.lower())
+
+            # Untracked local .scratch notes and exempt ADR/CHANGELOG entries must stay exempt from strategy guard.
+            exempt_repo = base / "strat-exempt"
+            self._copy_tracked_repo(exempt_repo)
+            scratch = exempt_repo / ".scratch" / "design.md"
+            scratch.parent.mkdir(parents=True)
+            scratch.write_text("Old note: A 80/20 / B Excellence strategy fit under Optional work.\n", encoding="utf-8")
+            adr = exempt_repo / "docs" / "adr" / "0001-progressive-two-section-plan.md"
+            adr.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(ROOT / "docs" / "adr" / "0001-progressive-two-section-plan.md", adr)
+            subprocess.run(["git", "add", "docs/adr/0001-progressive-two-section-plan.md"], cwd=exempt_repo, check=True)
+            res = self._run_repo_audit(exempt_repo)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertNotIn("docs/adr/0001-progressive-two-section-plan.md", res.stderr)
+
+    def test_synthetic_linear_algebra_example_track2_contract(self) -> None:
+        sys.path.insert(0, str(ROOT / "scripts"))
+        import checklist  # noqa: E402
+        import markdown_lint  # noqa: E402
+
+        ex_dir = ROOT / "examples" / "synthetic-linear-algebra"
+        plan_path = ex_dir / "Linear Algebra plan.md"
+        mobile_path = ex_dir / "Linear Algebra plan mobile.txt"
+        report_path = ex_dir / "Linear Algebra exam patterns.md"
+        readme_path = ex_dir / "README.md"
+
+        plan_text = plan_path.read_text(encoding="utf-8")
+        mobile_text = mobile_path.read_text(encoding="utf-8")
+        report_text = report_path.read_text(encoding="utf-8")
+        readme_text = readme_path.read_text(encoding="utf-8")
+
+        for path in (plan_path, report_path):
+            lint_res = markdown_lint.lint_file(path, root=ex_dir)
+            self.assertTrue(lint_res["ok"], f"{path.name} failed markdown lint: {lint_res['violations']}")
+        for path, text in ((plan_path, plan_text), (mobile_path, mobile_text), (report_path, report_text), (readme_path, readme_text)):
+            self.assertIsNone(markdown_lint.find_bidi_control(text), f"{path.name} contains a Unicode bidi control")
+
+        parity = checklist.validate_module_parity(plan_text, mobile_text)
+        self.assertTrue(parity["ok"], f"Example parity failed: {parity['violations']}")
+
+        self.assertIn("## Essential — 80/20", plan_text)
+        self.assertIn("## Beyond 80/20 — Road to Excellence", plan_text)
+        self.assertIn("- [ ] Essential — 80/20 complete", plan_text)
+        self.assertIn("### 3. Vectors", plan_text)
+        self.assertIn("### 4. Matrices", plan_text)
+        self.assertNotIn("Optional work", plan_text)
+
+        for idx, line in enumerate(mobile_text.splitlines(), start=1):
+            self.assertLessEqual(len(line), 44, f"Mobile example line {idx} exceeds 44 chars ({len(line)}): {line!r}")
+
+        self.assertIn("Historical recurrence", report_text)
+        self.assertIn("Upcoming exam guidance", report_text)
+        self.assertNotIn("80/20 example", readme_text.lower())
+        self.assertNotIn("choose english and 80/20", readme_text.lower())
+
+    def test_local_language_audit_guard_mutations(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+
+            failing_cases = [
+                ("SKILL.md", "\nOutput language: Arabic, English, French, or custom mix with instructions.\n"),
+                ("references/intake.md", "\nOption: `D Custom mix` with mixing instructions.\n"),
+                (
+                    "references/outputs.md",
+                    "\nKeep the confirmed module name, language, mixing instructions and exam guidance.\n",
+                ),
+                ("examples/synthetic-linear-algebra/README.md", "\nAsk for custom mixed-language output.\n"),
+                ("agents/openai.yaml", "\n# Ask for language_mix_instructions during intake\n"),
+            ]
+            for idx, (rel, snippet) in enumerate(failing_cases):
+                repo = base / f"lang-fail-{idx}"
+                self._copy_tracked_repo(repo)
+                target = repo / rel
+                target.write_text(target.read_text(encoding="utf-8") + snippet, encoding="utf-8")
+                res = self._run_repo_audit(repo)
+                self.assertNotEqual(res.returncode, 0, f"Custom language regression in {rel} must fail audit")
+                self.assertIn(rel, res.stderr)
+                self.assertIn("local language", res.stderr.lower())
+
+            exempt_repo = base / "lang-exempt"
+            self._copy_tracked_repo(exempt_repo)
+            scratch = exempt_repo / ".scratch" / "language-notes.md"
+            scratch.parent.mkdir(parents=True)
+            scratch.write_text("Old note: D Custom mix with language_mix_instructions.\n", encoding="utf-8")
+            adr = exempt_repo / "docs" / "adr" / "0002-native-bidi-no-rtl-markers.md"
+            adr.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(ROOT / "docs" / "adr" / "0002-native-bidi-no-rtl-markers.md", adr)
+            subprocess.run(["git", "add", "docs/adr/0002-native-bidi-no-rtl-markers.md"], cwd=exempt_repo, check=True)
+            cl = exempt_repo / "CHANGELOG.md"
+            cl.write_text(cl.read_text(encoding="utf-8") + "\nHistorical: D Custom mix removed.\n", encoding="utf-8")
+            res = self._run_repo_audit(exempt_repo)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
+    def test_local_bidi_audit_guard_mutations(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+
+            failing_cases = [
+                ("examples/synthetic-linear-algebra/Linear Algebra plan.md", "\n\u200fArabic line\n"),
+                ("SKILL.md", "\n\u2066isolated token\u2069\n"),
+                ("references/outputs.md", "\nInsert RLM/LRI/PDI markers around Latin tokens.\n"),
+                ("references/planning.md", "\nEmit RTL markers for Arabic headings.\n"),
+                ("examples/synthetic-linear-algebra/README.md", "\nWrap Latin words in bidi isolate controls.\n"),
+            ]
+            for idx, (rel, snippet) in enumerate(failing_cases):
+                repo = base / f"bidi-fail-{idx}"
+                self._copy_tracked_repo(repo)
+                target = repo / rel
+                target.write_text(target.read_text(encoding="utf-8") + snippet, encoding="utf-8")
+                res = self._run_repo_audit(repo)
+                self.assertNotEqual(res.returncode, 0, f"Bidi regression in {rel} must fail audit")
+                self.assertIn(rel, res.stderr)
+                self.assertIn("local bidi", res.stderr.lower())
+
+            exempt_repo = base / "bidi-exempt"
+            self._copy_tracked_repo(exempt_repo)
+            scratch = exempt_repo / ".scratch" / "bidi-notes.md"
+            scratch.parent.mkdir(parents=True)
+            scratch.write_text("Old note: \u200f Insert RLM/LRI/PDI markers around Latin tokens.\n", encoding="utf-8")
+            adr = exempt_repo / "docs" / "adr" / "0002-native-bidi-no-rtl-markers.md"
+            adr.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(ROOT / "docs" / "adr" / "0002-native-bidi-no-rtl-markers.md", adr)
+            subprocess.run(["git", "add", "docs/adr/0002-native-bidi-no-rtl-markers.md"], cwd=exempt_repo, check=True)
+            out_ref = exempt_repo / "references" / "outputs.md"
+            out_ref.write_text(
+                out_ref.read_text(encoding="utf-8") + "\nNever insert RLM or generate RTL markers.\n",
+                encoding="utf-8",
+            )
+            res = self._run_repo_audit(exempt_repo)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
+    def test_local_preview_and_manual_audit_guard_mutations(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+
+            # 1. Removing zed_preview.py reference from SKILL.md fails audit
+            r1 = base / "prev-skill"
+            self._copy_tracked_repo(r1)
+            skill = r1 / "SKILL.md"
+            skill.write_text(skill.read_text(encoding="utf-8").replace("zed_preview.py", "removed"), encoding="utf-8")
+            res1 = self._run_repo_audit(r1)
+            self.assertNotEqual(res1.returncode, 0)
+            self.assertIn("SKILL.md", res1.stderr)
+            self.assertIn("local preview", res1.stderr.lower())
+
+            # 2. Removing zed-preview.json reference from references/outputs.md fails audit
+            r2 = base / "prev-outputs"
+            self._copy_tracked_repo(r2)
+            outputs = r2 / "references" / "outputs.md"
+            outputs.write_text(outputs.read_text(encoding="utf-8").replace("zed-preview.json", "removed.json"), encoding="utf-8")
+            res2 = self._run_repo_audit(r2)
+            self.assertNotEqual(res2.returncode, 0)
+            self.assertIn("references/outputs.md", res2.stderr)
+            self.assertIn("local preview", res2.stderr.lower())
+
+            # 3. Reintroducing checklist.py undo workflow in references/outputs.md fails audit
+            r3 = base / "prev-undo"
+            self._copy_tracked_repo(r3)
+            outputs3 = r3 / "references" / "outputs.md"
+            outputs3.write_text(
+                outputs3.read_text(encoding="utf-8") + '\nRun `python3 "$S/scripts/checklist.py" undo --task T01`.\n',
+                encoding="utf-8",
+            )
+            res3 = self._run_repo_audit(r3)
+            self.assertNotEqual(res3.returncode, 0)
+            self.assertIn("references/outputs.md", res3.stderr)
+            self.assertIn("local preview", res3.stderr.lower())
+
+            # 4. Untracked .scratch notes and ADR 0001 remain exempt
+            exempt_repo = base / "prev-exempt"
+            self._copy_tracked_repo(exempt_repo)
+            scratch = exempt_repo / ".scratch" / "preview.md"
+            scratch.parent.mkdir(parents=True)
+            scratch.write_text("Old note: run checklist.py undo --task T01.\n", encoding="utf-8")
+            adr = exempt_repo / "docs" / "adr" / "0001-progressive-two-section-plan.md"
+            adr.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(ROOT / "docs" / "adr" / "0001-progressive-two-section-plan.md", adr)
+            subprocess.run(["git", "add", "docs/adr/0001-progressive-two-section-plan.md"], cwd=exempt_repo, check=True)
+            res_ok = self._run_repo_audit(exempt_repo)
+            self.assertEqual(res_ok.returncode, 0, res_ok.stdout + res_ok.stderr)
 
 
 if __name__ == "__main__":
