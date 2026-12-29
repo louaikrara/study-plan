@@ -36,7 +36,7 @@ MATERIAL_CHANGE_KINDS: frozenset[str] = frozenset({
     "scope", "priority_order", "held_set", "answer_content", "core_membership",
     "instructional_method", "core_task_duration", "deadline_reduction_dropping_core",
     "generate_solutions", "edit_solutions", "source_added", "source_changed",
-    "source_removed", "first_past_paper", "exam_guidance", "strategy",
+    "source_removed", "first_past_paper", "exam_guidance",
 })
 LIGHTWEIGHT_CHANGE_KINDS: frozenset[str] = frozenset({
     "checkbox_sync", "rename", "window_move", "layout_refresh", "disable_solutions",
@@ -58,7 +58,6 @@ _MATERIAL_REASONS: dict[str, str] = {
     "source_removed": "removed source retires stale claims",
     "first_past_paper": "first past paper transitions evidence regime and priorities",
     "exam_guidance": "exam guidance change alters priorities or scope",
-    "strategy": "strategy change alters core/optional selection and coverage",
 }
 _ESCALATION_EFFECTS: tuple[tuple[str, str], ...] = (
     ("coverage_changed", "lightweight change alters coverage; escalated to material"),
@@ -748,7 +747,7 @@ def build_handoff(root: str | Path, **fields: Any) -> dict[str, Any]:
     remaining_text = f"{remaining} min" if isinstance(remaining, int) else "unavailable"
 
     approved: dict[str, Any] = {}
-    keys = ["strategy", "execution", "output_language", "final_check_policy", "max_workers", "retry_limit"]
+    keys = ["execution", "output_language", "final_check_policy", "max_workers", "retry_limit"]
     if not module_plan:
         keys.extend(["solution_depth", "answer_visibility", "render_retention"])
     for key in keys:

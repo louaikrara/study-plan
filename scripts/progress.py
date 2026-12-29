@@ -26,6 +26,9 @@ _MD_TASK_RE = re.compile(r"^- \[([xX ])\] (" + _ID + r") \((\d+) min\) (.+)$")
 _TXT_TASK_RE = re.compile(r"^\[([xX ])\] (" + _ID + r") \((\d+) min\) (.+)$")
 _MODULE_MD_TASK_RE = re.compile(r"^- \[([xX ])\] (" + _MOD_ID + r") (.+)$")
 _MODULE_TXT_TASK_RE = re.compile(r"^\[([xX ])\] (" + _MOD_ID + r") (.+)$")
+_MILESTONE_MD_RE = re.compile(r"^- \[([xX ])\] (?!" + _MOD_ID + r"\s)(.+)$")
+_MILESTONE_TXT_RE = re.compile(r"^\[([xX ])\] (?!" + _MOD_ID + r"\s)(.+)$")
+_RAW_MD_CHECKBOX_RE = re.compile(r"^- \[[xX ]\] ")
 _REV_LINE_RE = re.compile(r"^Revision: ([1-9]\d*)$")
 _MD_LINK_RE = re.compile(r"^\[[^\]]*\]\([^)]*\)(\s.*)?$")
 _REF_EXT_RE = re.compile(r"\.(?:md|txt|pdf|png|jpe?g|gif|bmp|webp|csv|json|tex|html?)$", re.I)
@@ -69,6 +72,24 @@ def _is_ref_line(body: str) -> bool:
     if re.search(r"STUDY_(?:MOCK|MARKING)_[A-Za-z0-9][A-Za-z0-9._-]*\.md$", stripped):
         return True
     return False
+
+
+def parse_essential_milestone_checked(text: str) -> bool | None:
+    """Return True/False if a framed manual Essential milestone checkbox is present, else None."""
+    lines = _clean_text(text).splitlines()
+    non_empty = [_BIDI_RE.sub("", ln).strip() for ln in lines if ln.strip()]
+    for pos, clean in enumerate(non_empty):
+        m = _MILESTONE_MD_RE.match(clean) or _MILESTONE_TXT_RE.match(clean)
+        if not m:
+            continue
+        if pos == 0 or pos + 1 >= len(non_empty):
+            continue
+        if non_empty[pos - 1] != "---" or non_empty[pos + 1] != "---":
+            continue
+        if "80/20" not in m.group(2):
+            continue
+        return m.group(1).strip() != ""
+    return None
 
 
 def parse_checklist_progress(
@@ -146,7 +167,13 @@ def parse_checklist_progress(
             if line.startswith("#"):
                 current = None
                 continue
-            if current is None or not line.strip() or line.strip() == "---":
+            if line.strip() == "---":
+                current = None
+                continue
+            if _RAW_MD_CHECKBOX_RE.match(_BIDI_RE.sub("", line)):
+                current = None
+                continue
+            if current is None or not line.strip():
                 continue
             if line.startswith("  - "):
                 body = line[4:]

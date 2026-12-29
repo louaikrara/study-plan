@@ -358,7 +358,7 @@ class TestGuidanceAndPriorityRanking(unittest.TestCase):
 
 
 class TestStudyPlanStrategies(unittest.TestCase):
-    def test_compare_80_20_and_excellence_on_identical_materials(self) -> None:
+    def test_progressive_two_section_plan_ignores_retired_strategy_and_groups_followups(self) -> None:
         course_map, reconciled = _make_six_paper_fixture()
         guidance = {
             "professor_messages": "Serialization is excluded this year.",
@@ -371,6 +371,11 @@ class TestStudyPlanStrategies(unittest.TestCase):
             exam_guidance=guidance,
         )
 
+        plan_default = synthesis.build_study_plan(
+            synth,
+            course_map=course_map,
+            exam_guidance=guidance,
+        )
         plan_80_20 = synthesis.build_study_plan(
             synth,
             strategy="80/20",
@@ -384,79 +389,81 @@ class TestStudyPlanStrategies(unittest.TestCase):
             exam_guidance=guidance,
         )
 
-        # 1. Strategy normalization & budget-free guarantee (no retired features)
-        self.assertEqual(plan_80_20["strategy"], "80/20")
-        self.assertEqual(plan_exc["strategy"], "Excellence")
-        for plan in (plan_80_20, plan_exc):
-            self.assertFalse(plan["requires_time_budget"])
-            for retired_key in ("budget_by_day", "daily_totals", "availability_windows", "mocks", "reserved_questions", "solutions", "diagnostics"):
-                self.assertNotIn(retired_key, plan)
-            for task in plan["tasks"] + plan["optional_tasks"]:
-                self.assertNotIn(task["kind"], {"diagnostic", "mock", "solution", "marking_guide", "reserved_mock"})
-                self.assertNotIn("duration_min", task)
-                self.assertNotIn("day", task)
-                self.assertNotIn("window", task)
+        # 1. Retired strategy values are ignored; every call emits the identical progressive plan
+        self.assertEqual(plan_default, plan_80_20)
+        self.assertEqual(plan_default, plan_exc)
+        plan = plan_default
+        self.assertNotIn("strategy", plan)
+        self.assertEqual(plan["plan_model"], "progressive")
+        self.assertFalse(plan["requires_time_budget"])
+        for retired_key in ("budget_by_day", "daily_totals", "availability_windows", "mocks", "reserved_questions", "solutions", "diagnostics"):
+            self.assertNotIn(retired_key, plan)
+        for task in plan["tasks"] + plan["optional_tasks"]:
+            self.assertNotIn(task["kind"], {"diagnostic", "mock", "solution", "marking_guide", "reserved_mock"})
+            self.assertNotIn("duration_min", task)
+            self.assertNotIn("day", task)
+            self.assertNotIn("window", task)
 
         # 2. Exclusions respected without changing historical counts
-        self.assertIn("TOP-SERIAL", [e["topic_id"] for e in plan_80_20["excluded"]])
-        self.assertIn("TOP-SERIAL", [e["topic_id"] for e in plan_exc["excluded"]])
-        self.assertNotIn("TOP-SERIAL", [t["topic_id"] for t in plan_80_20["core_topics"] + plan_80_20["optional_topics"]])
-        self.assertNotIn("TOP-SERIAL", [t["topic_id"] for t in plan_exc["core_topics"] + plan_exc["optional_topics"]])
+        self.assertIn("TOP-SERIAL", [e["topic_id"] for e in plan["excluded"]])
+        self.assertNotIn("TOP-SERIAL", [t["topic_id"] for t in plan["core_topics"] + plan["optional_topics"]])
         self.assertEqual(synth["frequency_matrix"]["by_topic"]["TOP-SERIAL"]["total_present_sittings"], 4)
 
-        # 3. Prerequisite placed immediately before dependent work in both strategies
-        core_ids_80 = [t["topic_id"] for t in plan_80_20["core_topics"]]
-        self.assertIn("TOP-CLASSES", core_ids_80)
-        self.assertIn("TOP-INHERIT", core_ids_80)
-        self.assertEqual(core_ids_80.index("TOP-CLASSES") + 1, core_ids_80.index("TOP-INHERIT"))
+        # 3. Prerequisite placed immediately before dependent work in Essential (80/20)
+        core_ids = [t["topic_id"] for t in plan["core_topics"]]
+        self.assertIn("TOP-CLASSES", core_ids)
+        self.assertIn("TOP-INHERIT", core_ids)
+        self.assertEqual(core_ids.index("TOP-CLASSES") + 1, core_ids.index("TOP-INHERIT"))
 
-        exc_ids = [t["topic_id"] for t in plan_exc["core_topics"]]
-        self.assertEqual(exc_ids[: len(core_ids_80)], core_ids_80)
-        self.assertEqual(exc_ids.index("TOP-CLASSES") + 1, exc_ids.index("TOP-INHERIT"))
+        # 4. Continuous numbering 1..N across both sections
+        all_blocks = plan["core_topics"] + plan["optional_topics"]
+        self.assertEqual([b["order"] for b in all_blocks], list(range(1, len(all_blocks) + 1)))
 
-        # 4. 80/20 separates smallest useful core from ranked optional work
-        opt_ids_80 = [t["topic_id"] for t in plan_80_20["optional_topics"]]
-        self.assertNotIn("TOP-GENERICS", core_ids_80)
-        self.assertNotIn("TOP-EXCEPT", core_ids_80)
-        self.assertIn("TOP-GENERICS", opt_ids_80)
-        self.assertIn("TOP-EXCEPT", opt_ids_80)
+        # 5. Section 2 contains grouped follow-ups for Section 1 topics plus remaining in-scope topics,
+        #    with ZERO ungrouped orphan tail tasks and NO repeated prerequisites/readings on follow-ups.
+        opt_block_task_ids = [
+            t["id"] for blk in plan["optional_topics"] for t in blk["tasks"]
+        ]
+        self.assertEqual([t["id"] for t in plan["optional_tasks"]], opt_block_task_ids)
 
-        # 5. Excellence extends the core through the full in-scope syllabus including uncommon & harder variants
-        self.assertEqual(plan_exc["optional_topics"], [])
-        self.assertIn("TOP-GENERICS", exc_ids)
-        self.assertIn("TOP-EXCEPT", exc_ids)
-        self.assertGreater(len(plan_exc["tasks"]), len(plan_80_20["tasks"]))
+        inherit_followup = next(
+            b for b in plan["optional_topics"] if b["topic_id"] == "TOP-INHERIT"
+        )
+        self.assertTrue(inherit_followup["is_followup"])
+        self.assertEqual(inherit_followup["title"], "Inheritance")
+        self.assertEqual(inherit_followup["prerequisites"], [])
+        self.assertNotIn("read", {t["kind"] for t in inherit_followup["tasks"]})
+        for t in inherit_followup["tasks"]:
+            self.assertFalse(t["title"].startswith("Optional "))
 
-        # Harder / distinct variants are included in Excellence active tasks for FAM-OVERRIDE and FAM-CTOR
-        exc_override_variants = {
+        opt_ids = [t["topic_id"] for t in plan["optional_topics"]]
+        self.assertNotIn("TOP-GENERICS", core_ids)
+        self.assertNotIn("TOP-EXCEPT", core_ids)
+        self.assertIn("TOP-GENERICS", opt_ids)
+        self.assertIn("TOP-EXCEPT", opt_ids)
+
+        # Essential picks 1 representative variant for FAM-OVERRIDE; Road to Excellence follow-up holds harder variant
+        core_override_variants = {
             t["variant_id"]
-            for t in plan_exc["tasks"]
+            for t in plan["tasks"]
             if t["kind"] == "exam_practice" and t["family_id"] == "FAM-OVERRIDE"
         }
-        self.assertEqual(exc_override_variants, {"VAR-STD", "VAR-HARD-DISPATCH"})
-        exc_ctor_variants = {
+        self.assertEqual(core_override_variants, {"VAR-STD"})
+        followup_override_variants = {
             t["variant_id"]
-            for t in plan_exc["tasks"]
+            for t in inherit_followup["tasks"]
+            if t["kind"] == "exam_practice" and t["family_id"] == "FAM-OVERRIDE"
+        }
+        self.assertEqual(followup_override_variants, {"VAR-HARD-DISPATCH"})
+        followup_ctor_variants = {
+            t["variant_id"]
+            for t in inherit_followup["tasks"]
             if t["kind"] == "exam_practice" and t["family_id"] == "FAM-CTOR"
         }
-        self.assertEqual(exc_ctor_variants, {"VAR-CTOR-BASE", "VAR-CTOR-MULTI"})
-
-        # 80/20 core avoids dumping all 5 repetitions of FAM-OVERRIDE (picks 1 representative core question)
-        core_override_tasks = [
-            t for t in plan_80_20["tasks"]
-            if t["kind"] == "exam_practice" and t["family_id"] == "FAM-OVERRIDE"
-        ]
-        self.assertEqual(len(core_override_tasks), 1)
-        # The additional distinct variant is available under optional_tasks in 80/20
-        opt_override_variants = {
-            t["variant_id"]
-            for t in plan_80_20["optional_tasks"]
-            if t["kind"] == "exam_practice" and t["family_id"] == "FAM-OVERRIDE"
-        }
-        self.assertTrue(len(opt_override_variants) >= 1)
+        self.assertEqual(followup_ctor_variants, {"VAR-CTOR-MULTI"})
 
         # 6. Precise readings, introductory TD/TP, representative past questions retain page/exercise/subpart evidence
-        inherit_topic = next(t for t in plan_80_20["core_topics"] if t["topic_id"] == "TOP-INHERIT")
+        inherit_topic = next(t for t in plan["core_topics"] if t["topic_id"] == "TOP-INHERIT")
         kinds_in_order = [task["kind"] for task in inherit_topic["tasks"]]
         self.assertEqual(kinds_in_order[0], "read")
         self.assertIn("td_tp", kinds_in_order)
@@ -482,10 +489,43 @@ class TestStudyPlanStrategies(unittest.TestCase):
         self.assertIsNotNone(exam_task["year"])
 
         # 7. Gaps are explicitly flagged (missing reading & TD/TP on TOP-EXCEPT + indeterminate 2019 paper)
-        gap_kinds = {g["kind"] for g in plan_exc["gaps"]}
+        gap_kinds = {g["kind"] for g in plan["gaps"]}
         self.assertIn("missing_reading_evidence", gap_kinds)
         self.assertIn("missing_td_tp_practice", gap_kinds)
         self.assertIn("indeterminate_exam_evidence", gap_kinds)
+
+    def test_legacy_excellence_previous_plan_resplits_preserving_task_ids(self) -> None:
+        course_map, reconciled = _make_six_paper_fixture()
+        synth = synthesis.synthesize_evidence(reconciled, course_map=course_map)
+        progressive = synthesis.build_study_plan(synth, course_map=course_map)
+        # Simulate a legacy v2.0.0 Excellence plan where all tasks sat in core_topics
+        legacy_exc = copy.deepcopy(progressive)
+        legacy_exc["strategy"] = "Excellence"
+        legacy_exc["tasks"] = progressive["tasks"] + progressive["optional_tasks"]
+        legacy_exc["optional_tasks"] = []
+        legacy_exc["optional_topics"] = []
+
+        rebuilt = synthesis.build_study_plan(synth, course_map=course_map, previous_plan=legacy_exc)
+        self.assertNotIn("strategy", rebuilt)
+        self.assertTrue(rebuilt["core_topics"])
+        self.assertTrue(rebuilt["optional_topics"])
+        self.assertEqual(rebuilt["task_id_map"], legacy_exc["task_id_map"])
+        old_ids = {t["task_key"]: t["id"] for t in legacy_exc["tasks"]}
+        new_ids = {t["task_key"]: t["id"] for t in rebuilt["tasks"] + rebuilt["optional_tasks"]}
+        self.assertEqual(new_ids, old_ids)
+
+    def test_narrow_scope_fits_in_essential_leaving_section_2_empty(self) -> None:
+        course_map, _ = _make_six_paper_fixture()
+        course_map["topics"] = [course_map["topics"][0]]
+        regime = {"regime": "course_td_tp", "is_no_exam": True}
+        curr_pri = curriculum.derive_curriculum_priorities(course_map, regime, profile={})
+        synth = synthesis.synthesize_evidence(
+            None, course_map=course_map, curriculum_priorities=curr_pri, regime=regime
+        )
+        plan = synthesis.build_study_plan(synth, course_map=course_map)
+        self.assertEqual([b["topic_id"] for b in plan["core_topics"]], ["TOP-CLASSES"])
+        self.assertEqual(plan["optional_topics"], [])
+        self.assertEqual(plan["optional_tasks"], [])
 
     def test_changed_guidance_re_ranks_and_updates_selection_without_changing_counts(self) -> None:
         course_map, reconciled = _make_six_paper_fixture()
@@ -574,13 +614,14 @@ class TestStudyPlanStrategies(unittest.TestCase):
         self.assertIn("TOP-CLASSES", core_80)
         self.assertEqual(core_80.index("TOP-CLASSES") + 1, core_80.index("TOP-INHERIT"))
 
-        # 80/20 separates optional supporting topics; Excellence covers full in-scope syllabus
+        # Progressive no-exam plan matches regardless of retired strategy and numbers continuously
+        self.assertEqual(plan_80, plan_exc)
         self.assertTrue(len(plan_80["optional_topics"]) >= 1)
-        self.assertEqual(plan_exc["optional_topics"], [])
-        exc_ids = [t["topic_id"] for t in plan_exc["core_topics"]]
-        self.assertEqual(exc_ids[: len(core_80)], core_80)
-        self.assertIn("TOP-GENERICS", exc_ids)
-        self.assertNotIn("TOP-SERIAL", exc_ids)
+        all_blocks = plan_80["core_topics"] + plan_80["optional_topics"]
+        self.assertEqual([b["order"] for b in all_blocks], list(range(1, len(all_blocks) + 1)))
+        opt_ids = [t["topic_id"] for t in plan_80["optional_topics"]]
+        self.assertIn("TOP-GENERICS", opt_ids)
+        self.assertNotIn("TOP-SERIAL", core_80 + opt_ids)
 
     def test_unreadable_papers_only_flags_missing_denominator_without_fabricating_ratio(self) -> None:
         course_map, reconciled = _make_six_paper_fixture()
@@ -661,7 +702,9 @@ class TestBudgetFreePlanningAndReviewFlow(unittest.TestCase):
                 write=True,
             )
             self.assertEqual(brief["planning_mode"], "simplified")
-            self.assertEqual(brief["strategy"], "80/20")
+            self.assertNotIn("strategy", brief)
+            self.assertNotIn("strategy", brief["study_plan_summary"])
+            self.assertEqual(brief["study_plan_summary"]["plan_model"], "progressive")
             self.assertIn("TOP-INHERIT", brief["topic_recurrence"])
             self.assertEqual(brief["requested_outputs"], ["POO plan.md", "POO plan mobile.txt", "POO exam patterns.md"])
             self.assertEqual(brief["retired_features_dropped"], ["scheduling", "time_budgets", "diagnostics", "solutions", "mocks", "reserved_questions"])
@@ -863,7 +906,6 @@ class TestBudgetFreePlanningAndReviewFlow(unittest.TestCase):
             form = intake.build_intake_form({}, inventory, caps, root=root, persist=True)
             reply = (
                 "accept suggestions, "
-                "strategy 80/20, "
                 "execution autonomous, "
                 "language English, "
                 "professor messages: Focus on Inheritance, "
@@ -886,8 +928,9 @@ class TestBudgetFreePlanningAndReviewFlow(unittest.TestCase):
 
             # #21 Synthesis + #22 Study Plan directly from #19 effective_settings
             synth = synthesis.synthesize_evidence(reconciled, course_map=course_map, profile=eff)
-            plan = synthesis.build_study_plan(synth, strategy=eff["strategy"], course_map=course_map, profile=eff, root=root, write=True)
-            self.assertEqual(plan["strategy"], "80/20")
+            plan = synthesis.build_study_plan(synth, course_map=course_map, profile=eff, root=root, write=True)
+            self.assertNotIn("strategy", plan)
+            self.assertEqual(plan["plan_model"], "progressive")
             self.assertIn("TOP-SERIAL", [e["topic_id"] for e in plan["excluded"]])
             self.assertTrue((root / ".exam-prep" / "planning" / "study-plan.json").is_file())
 

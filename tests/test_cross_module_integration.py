@@ -19,12 +19,12 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 
 class TestStudyPlanWorkflow(unittest.TestCase):
     def test_mixed_interactive_plan(self):
-        self.run_subject(True, "80/20", "interactive", "French")
+        self.run_subject(True, "interactive", "French")
 
     def test_course_only_autonomous_plan(self):
-        self.run_subject(False, "Excellence", "autonomous", "Arabic")
+        self.run_subject(False, "autonomous", "Arabic")
 
-    def run_subject(self, mixed, strategy, execution, language):
+    def run_subject(self, mixed, execution, language):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name) / "Algebra"
@@ -42,7 +42,7 @@ class TestStudyPlanWorkflow(unittest.TestCase):
         form = intake.build_intake_form({}, inv, caps, root=root, persist=True)
         self.assertEqual(form["has_exams"], mixed)
         parsed = intake.parse_intake_reply(
-            form, f"accept suggestions, strategy {strategy}, execution {execution}, "
+            form, f"accept suggestions, execution {execution}, "
             f"language {language}, professor messages: Focus on Rank"
             + (", instructor continuity: same teacher" if mixed else ""), {}, caps)
         self.assertFalse(parsed["unresolved_required"])
@@ -142,11 +142,16 @@ class TestStudyPlanWorkflow(unittest.TestCase):
 
         run_cli("synthesis.py", "plan", "--write", "--json")
         plan = json.loads((state / "planning/study-plan.json").read_text(encoding="utf-8"))
-        self.assertEqual(plan["strategy"], strategy)
+        self.assertNotIn("strategy", plan)
+        self.assertEqual(plan["plan_model"], "progressive")
+        opt_topic_ids = [t["id"] for blk in plan["optional_topics"] for t in blk["tasks"]]
+        self.assertEqual([t["id"] for t in plan["optional_tasks"]], opt_topic_ids)
         self.assertEqual({t["kind"] for t in plan["tasks"] + plan["optional_tasks"]},
                          {"read", "td_tp"} | ({"exam_practice"} if mixed else set()))
         brief = run_cli("synthesis.py", "brief", "--write", "--json")
-        self.assertEqual(brief["study_plan_summary"]["strategy"], strategy)
+        self.assertNotIn("strategy", brief)
+        self.assertNotIn("strategy", brief["study_plan_summary"])
+        self.assertEqual(brief["study_plan_summary"]["plan_model"], "progressive")
         self.assertEqual(brief["exam_guidance"]["professor_messages"], "Focus on Rank")
         if mixed:
             self.assertEqual(brief["effective_profile"]["instructor_continuity"], "same teacher")
@@ -227,10 +232,17 @@ class TestStudyPlanWorkflow(unittest.TestCase):
         self.assertIn("%5D.pdf#page=1", md)
         self.assertIn("TD%201.pdf#page=1", md)
         self.assertIn("Exercise 1", md)
+        self.assertIs(progress.parse_essential_milestone_checked(md), False)
+        self.assertIs(progress.parse_essential_milestone_checked(mobile.read_text(encoding="utf-8")), False)
         if mixed:
+            self.assertIn("Essentiel — 80/20", md)
+            self.assertIn("Au-delà du 80/20 — Vers l'excellence", md)
             self.assertIn("1/1", md)
             self.assertIn("final_2024.pdf#page=1", report.read_text(encoding="utf-8"))
         else:
+            md_plain = md.replace("\u2066", "").replace("\u2069", "")
+            self.assertIn("الأساسي — 80/20", md_plain)
+            self.assertIn("ما بعد 80/20 — نحو التميز", md_plain)
             self.assertIn("ص.", md)
             self.assertNotIn("0/0", md)
         mobile.write_text(mobile.read_text(encoding="utf-8").replace("[ ]", "[x]", 1), encoding="utf-8")
@@ -510,7 +522,6 @@ class TestIntakeToDownstreamContracts(unittest.TestCase):
             reply = (
                 "accept suggestions, "
                 "reviewer Alpha Deep high, "
-                "strategy Excellence, "
                 "execution interactive, "
                 "language Arabic, "
                 "professor messages: Focus on inheritance, "
@@ -533,7 +544,7 @@ class TestIntakeToDownstreamContracts(unittest.TestCase):
             )
             self.assertTrue(validated["ok"], validated["blockers"])
             self.assertEqual(validated["effective_settings"]["module_name"], "POO")
-            self.assertEqual(validated["effective_settings"]["strategy"], "B")
+            self.assertNotIn("strategy", validated["effective_settings"])
             self.assertEqual(validated["effective_settings"]["output_language"], "arabic")
             self.assertEqual(validated["effective_settings"]["exclusions"], "Serialization")
 

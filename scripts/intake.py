@@ -811,21 +811,6 @@ def build_intake_form(
         ))
 
     # Study preferences and exam guidance.
-    if is_settled("strategy"):
-        record_reused("strategy")
-    else:
-        questions.append(_make_question(
-            key="strategy",
-            section="Study preferences and exam guidance",
-            prompt="Study strategy?",
-            kind="single_choice",
-            options=_choice_options([
-                ("A", "80/20", "A"),
-                ("B", "Excellence", "B"),
-            ]),
-            default=None,
-            required=True,
-        ))
     if is_settled("execution"):
         record_reused("execution")
     else:
@@ -1076,7 +1061,7 @@ _CLAUSE_PREFIX_RE = (
     r"accept\s+(?:all|defaults?|suggestions?|suggested(?:\s+roles?)?)|(?:use|keep)\s+suggestions?|suggestions?\s+ok|"
     r"no\s+(?:previous|past)\s+(?:exams?|papers?)|no\s+exams?|without\s+(?:previous\s+|past\s+)?exams?|"
     r"will\s+upload|promise[sd]?|plan\s+to\s+upload|"
-    r"module(?:\s+name)?|subject|strategy|execution|output\s+language|language|mix(?:ing)?|"
+    r"module(?:\s+name)?|subject|execution|output\s+language|language|mix(?:ing)?|"
     r"professor(?:\s+messages?)?|instructor(?:\s+messages?)?|announcements?|hints?|"
     r"scope(?:\s+topics?)?|topics?|exclusions?|exclud(?:e|ed)|exam\s+format|format|continuity|"
     r"override\s+|"
@@ -1317,17 +1302,6 @@ def _match_natural_language(clause: str, catalog: list[dict[str, Any]]) -> list[
         pairs.append(("scope_topics", m_scope.group(1).strip()))
         return pairs
 
-    m_strat = re.match(r"^strategy\s*[:=]?\s*(.+)$", clause, re.I)
-    if m_strat:
-        val = m_strat.group(1).strip().casefold()
-        if val in {"a", "80/20", "strict 80/20", "triage"}:
-            pairs.append(("strategy", "A"))
-        elif val in {"b", "excellence"}:
-            pairs.append(("strategy", "B"))
-        else:
-            pairs.append(("strategy", m_strat.group(1).strip()))
-        return pairs
-
     m_exec = re.match(r"^execution\s*[:=]?\s*(.+)$", clause, re.I)
     if m_exec:
         val = m_exec.group(1).strip().casefold()
@@ -1454,6 +1428,7 @@ def parse_intake_reply(
     # Reuse settled profile values for keys not explicitly overridden or conflicted.
     reused_keys: list[str] = []
     skip_profile_keys = {
+        "strategy",
         "grants",
         "promised_future_uploads",
         "promised_future_exams",
@@ -2007,7 +1982,6 @@ def validate_model_and_consent(
 
     effective_settings = {
         "module_name": selections.get("module_name") or selections.get("subject"),
-        "strategy": selections.get("strategy"),
         "execution": selections.get("execution"),
         "output_language": selections.get("output_language"),
         "language_mix_instructions": selections.get("language_mix_instructions"),

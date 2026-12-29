@@ -469,6 +469,32 @@ class TestModulePublication(unittest.TestCase):
             mobile_txt = (root / "POO plan mobile.txt").read_text(encoding="utf-8")
             report_md = (root / "POO exam patterns.md").read_text(encoding="utf-8")
 
+            # Progressive two-section layout, continuous numbering, no strategy in title, framed manual milestone
+            self.assertEqual(plan_md.splitlines()[0], "# POO Study Plan")
+            self.assertEqual(mobile_txt.splitlines()[0], "POO Study Plan")
+            self.assertIn("## Essential — 80/20", plan_md)
+            self.assertIn("## Beyond 80/20 — Road to Excellence", plan_md)
+            self.assertIn("Essential — 80/20", mobile_txt)
+            self.assertIn("Beyond 80/20 — Road to Excellence", mobile_txt)
+            self.assertNotIn("Optional work", plan_md)
+            self.assertNotIn("Optional work", mobile_txt)
+            milestone_md_block = (
+                "---\n\n"
+                "- [ ] Essential — 80/20 complete (stop here or continue with Beyond 80/20 — Road to Excellence below)\n\n"
+                "---"
+            )
+            milestone_txt_block = (
+                "---\n\n"
+                "[ ] Essential — 80/20 complete (stop here or continue with Beyond 80/20 — Road to Excellence below)\n\n"
+                "---"
+            )
+            self.assertIn(milestone_md_block, plan_md)
+            self.assertIn(milestone_txt_block, mobile_txt)
+            self.assertLess(plan_md.index("## Essential — 80/20"), plan_md.index(milestone_md_block))
+            self.assertLess(plan_md.index(milestone_md_block), plan_md.index("## Beyond 80/20 — Road to Excellence"))
+            self.assertLess(mobile_txt.index("Essential — 80/20"), mobile_txt.index(milestone_txt_block))
+            self.assertLess(mobile_txt.index(milestone_txt_block), mobile_txt.index("Beyond 80/20 — Road to Excellence"))
+
             # Short recurrence line sits immediately between topic heading and first checkbox
             plan_lines = plan_md.splitlines()
             inh_idx = next(i for i, ln in enumerate(plan_lines) if ln.startswith("### ") and "Inheritance" in ln)
@@ -711,6 +737,8 @@ class TestModulePublication(unittest.TestCase):
             self.assertFalse(checklist.validate_module_parity(plan_md, mobile_txt.replace("[ ] T01", "[x] T01", 1))["ok"])
             self.assertFalse(checklist.validate_module_parity(plan_md, mobile_txt + "\n[x](foo.pdf)\n")["ok"])
             self.assertFalse(checklist.validate_module_parity(plan_md + "\n.exam-prep/secret.json\n", mobile_txt)["ok"])
+            self.assertFalse(checklist.validate_module_parity(plan_md, mobile_txt.replace("---\n\n[ ] ", "[ ] ", 1))["ok"])
+            self.assertFalse(checklist.validate_module_parity(plan_md.replace("- [ ] Essential", "- [ ] T99 Essential", 1), mobile_txt)["ok"])
 
             # Source collision rejected before overwriting
             inv_path = root / ".exam-prep" / "inventory.json"
@@ -744,6 +772,163 @@ class TestModulePublication(unittest.TestCase):
             )
             self.assertFalse((root / "البرمجة [S2] exam patterns.md").exists())
             self.assertIn("البرمجة [S2] exam patterns.md", res2["retired_outputs"])
+
+    def test_progressive_followups_empty_section_2_localization_and_manual_milestone(self) -> None:
+        from scripts import progress
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            course_map, products, profile = _build_poo_fixture(root, with_exams=True)
+            # Add a second distinct topic in Section 2 and a legacy ungrouped orphan task for Inheritance
+            plan_data = synthesis.build_study_plan(
+                products, course_map=course_map, exam_guidance=profile["exam_guidance"], profile=profile
+            )
+            # Confirm continuous numbering 1..N when follow-ups exist
+            orphan_task = {
+                "id": "T90",
+                "task_key": "exam:orphan-var",
+                "kind": "exam_practice",
+                "section": "optional",
+                "topic_id": "inheritance",
+                "title": "Harder inheritance variation",
+                "source_locator": "Exams/2025 exam (S1).pdf",
+                "pages": [2, 3],
+                "year": 2025,
+                "exercise": "exercise 1",
+                "subpart": "parts 2–3",
+            }
+            plan_with_orphan = json.loads(json.dumps(plan_data))
+            plan_with_orphan["optional_tasks"] = list(plan_with_orphan["optional_tasks"]) + [orphan_task]
+            # Remove any existing follow-up block to specifically exercise legacy ungrouped optional_tasks grouping
+            plan_with_orphan["optional_topics"] = [
+                b for b in plan_with_orphan["optional_topics"] if b.get("topic_id") != "inheritance"
+            ]
+            outputs, _ = checklist.render_module_outputs(
+                module_name="POO",
+                study_plan=plan_with_orphan,
+                synthesis_products=products,
+                root=root,
+                output_language="english",
+            )
+            plan_md = outputs["POO plan.md"]
+            mobile_txt = outputs["POO plan mobile.txt"]
+            sec2_md = plan_md.split("## Beyond 80/20 — Road to Excellence", 1)[1]
+            # Follow-up task must sit under a continuously numbered ### N. Inheritance heading (no orphan task!)
+            self.assertRegex(sec2_md, r"### 2\. Inheritance\n")
+            self.assertIn("- [ ] T90 ", sec2_md)
+            self.assertNotIn("Courses/Course 03", sec2_md)  # no repeated Section 1 reading!
+            self.assertTrue(checklist.validate_module_parity(plan_md, mobile_txt)["ok"])
+
+            # Empty Section 2 (all in-scope tasks fit inside Essential 80/20) in EN, FR, AR
+            _, no_exam_products, _ = _build_poo_fixture(root, with_exams=False)
+            small_course = {"schema_version": "1.2.0", "topics": [course_map["topics"][0]]}
+            small_syn = synthesis.synthesize_evidence(
+                {"assessments": [], "question_bank": [], "exclusions": [], "unreadable_sources": []},
+                course_map=small_course,
+                write=False,
+            )
+            small_plan = synthesis.build_study_plan(small_syn, course_map=small_course)
+            self.assertEqual(small_plan["optional_topics"], [])
+            for lang, h1_sub, s1, s2, ms_sub, empty_sub in (
+                ("english", "POO Study Plan", "Essential — 80/20", "Beyond 80/20 — Road to Excellence", "Essential — 80/20 complete", "no extra in-scope work remains"),
+                ("french", "Plan d'étude POO", "Essentiel — 80/20", "Au-delà du 80/20 — Vers l'excellence", "Essentiel — 80/20 terminé", "aucun travail supplémentaire"),
+                ("arabic", "خطة دراسة POO", "الأساسي — 80/20", "ما بعد 80/20 — نحو التميز", "اكتمل الأساسي — 80/20", "لا يوجد عمل إضافي"),
+            ):
+                with self.subTest(lang=lang):
+                    out, _ = checklist.render_module_outputs(
+                        module_name="POO",
+                        study_plan=small_plan,
+                        synthesis_products=small_syn,
+                        root=root,
+                        output_language=lang,
+                    )
+                    md_text = out["POO plan.md"]
+                    txt_text = out["POO plan mobile.txt"]
+                    self.assertIn(h1_sub, md_text.replace("\u2066", "").replace("\u2069", ""))
+                    self.assertNotIn("(80/20)", md_text.splitlines()[0])
+                    self.assertIn(s1, md_text.replace("\u2066", "").replace("\u2069", ""))
+                    self.assertIn(s2, md_text.replace("\u2066", "").replace("\u2069", ""))
+                    self.assertIn(ms_sub, md_text.replace("\u2066", "").replace("\u2069", ""))
+                    self.assertIn(empty_sub, md_text.lower())
+                    self.assertIn(s1, txt_text.replace("\u2066", "").replace("\u2069", ""))
+                    self.assertIn(s2, txt_text.replace("\u2066", "").replace("\u2069", ""))
+                    self.assertIn(empty_sub, txt_text.lower())
+                    parsed_md = progress.parse_checklist_progress(md_text)
+                    parsed_txt = progress.parse_checklist_progress(txt_text)
+                    self.assertEqual(parsed_md["task_ids"], [t["id"] for t in small_plan["tasks"]])
+                    self.assertEqual(parsed_txt["task_ids"], [t["id"] for t in small_plan["tasks"]])
+                    self.assertEqual(parsed_md["notes"], {})
+                    self.assertEqual(parsed_txt["notes"], {})
+                    self.assertIs(progress.parse_essential_milestone_checked(md_text), False)
+                    self.assertIs(progress.parse_essential_milestone_checked(txt_text), False)
+                    self.assertTrue(checklist.validate_module_parity(md_text, txt_text)["ok"])
+
+            # Manual Essential milestone: never auto-checked when all Section 1 tasks are [x],
+            # never auto-cleared when manually checked on disk, and cleared when manually unchecked.
+            state_dir = subject_state.ensure_state_dir(root)
+            (state_dir / "planning").mkdir(parents=True, exist_ok=True)
+            (state_dir / "synthesis").mkdir(parents=True, exist_ok=True)
+            subject_state.atomic_write_json(state_dir / "student-profile.json", {"module_name": "POO"})
+            subject_state.atomic_write_json(state_dir / "planning" / "study-plan.json", small_plan)
+            for key, fname in synthesis.SYNTHESIS_FILENAMES.items():
+                subject_state.atomic_write_json(state_dir / "synthesis" / fname, small_syn[key])
+            review_for_publication(root)
+            all_s1_ids = [t["id"] for t in small_plan["tasks"]]
+            checklist.publish_module_outputs(
+                root,
+                module_name="POO",
+                study_plan=small_plan,
+                synthesis_products=small_syn,
+                completed_ids=all_s1_ids,
+            )
+            plan_path = root / "POO plan.md"
+            mob_path = root / "POO plan mobile.txt"
+            self.assertIn("- [ ] Essential — 80/20 complete", plan_path.read_text(encoding="utf-8"))
+            self.assertIn("[ ] Essential — 80/20 complete", mob_path.read_text(encoding="utf-8"))
+            self.assertTrue(checklist.verify_module_outputs(root, module_name="POO")["ok"])
+
+            # Student manually checks the milestone on desktop; republish preserves [x] without creating a task ID
+            plan_path.write_text(
+                plan_path.read_text(encoding="utf-8").replace(
+                    "- [ ] Essential — 80/20 complete", "- [x] Essential — 80/20 complete", 1
+                ),
+                encoding="utf-8",
+            )
+            review_for_publication(root)
+            pub_checked = checklist.publish_module_outputs(
+                root,
+                module_name="POO",
+                study_plan=small_plan,
+                synthesis_products=small_syn,
+            )
+            self.assertEqual(set(pub_checked["preserved_checked"]), set(all_s1_ids))
+            self.assertIn("- [x] Essential — 80/20 complete", plan_path.read_text(encoding="utf-8"))
+            self.assertIn("[x] Essential — 80/20 complete", mob_path.read_text(encoding="utf-8"))
+            self.assertTrue(checklist.verify_module_outputs(root, module_name="POO")["ok"])
+
+            # Student manually unchecks both copies on disk; republish stays [ ] (no stale override)
+            plan_path.write_text(
+                plan_path.read_text(encoding="utf-8").replace(
+                    "- [x] Essential — 80/20 complete", "- [ ] Essential — 80/20 complete", 1
+                ),
+                encoding="utf-8",
+            )
+            mob_path.write_text(
+                mob_path.read_text(encoding="utf-8").replace(
+                    "[x] Essential — 80/20 complete", "[ ] Essential — 80/20 complete", 1
+                ),
+                encoding="utf-8",
+            )
+            review_for_publication(root)
+            checklist.publish_module_outputs(
+                root,
+                module_name="POO",
+                study_plan=small_plan,
+                synthesis_products=small_syn,
+            )
+            self.assertIn("- [ ] Essential — 80/20 complete", plan_path.read_text(encoding="utf-8"))
+            self.assertIn("[ ] Essential — 80/20 complete", mob_path.read_text(encoding="utf-8"))
+            self.assertTrue(checklist.verify_module_outputs(root, module_name="POO")["ok"])
 
 
 if __name__ == "__main__":

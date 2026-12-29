@@ -1538,7 +1538,7 @@ def _sanitize_module_text(text: Any) -> str:
 
 _MODULE_TEXT: dict[str, dict[str, str]] = {
     "english": {
-        "title": "{module} Study Plan ({strategy})",
+        "title": "{module} Study Plan",
         "mix_note": "Language mix: {instructions}",
         "no_exam_notice": "No past exams available; recurrence is unavailable and priorities follow curriculum emphasis.",
         "unusable_notice": "Past papers were found ({count} assessment(s)), but none are readable and comparable enough to establish a denominator; recurrence is unavailable.",
@@ -1548,14 +1548,17 @@ _MODULE_TEXT: dict[str, dict[str, str]] = {
         "verb_read": "Read",
         "verb_solve": "Solve",
         "year_exam": "{year} exam",
-        "h_optional": "Optional work",
+        "h_essential": "Essential — 80/20",
+        "h_excellence": "Beyond 80/20 — Road to Excellence",
+        "milestone": "Essential — 80/20 complete (stop here or continue with Beyond 80/20 — Road to Excellence below)",
+        "no_extra_work": "All in-scope syllabus topics and variations are already covered in Essential (80/20); no extra in-scope work remains.",
         "h_excluded": "Excluded by exam guidance",
         "h_gaps": "Evidence gaps",
         "note": "Note",
         "hist_suffix": " (historical: {present}/{readable} exams)",
     },
     "french": {
-        "title": "Plan d'étude {module} ({strategy})",
+        "title": "Plan d'étude {module}",
         "mix_note": "Mélange linguistique : {instructions}",
         "no_exam_notice": "Aucun examen antérieur disponible ; la récurrence est indisponible et les priorités suivent l'accent du programme.",
         "unusable_notice": "Des sujets antérieurs ont été trouvés ({count} épreuve(s)), mais aucun n'est suffisamment lisible et comparable pour établir un dénominateur ; la récurrence est indisponible.",
@@ -1565,14 +1568,17 @@ _MODULE_TEXT: dict[str, dict[str, str]] = {
         "verb_read": "Lire",
         "verb_solve": "Résoudre",
         "year_exam": "examen {year}",
-        "h_optional": "Travail optionnel",
+        "h_essential": "Essentiel — 80/20",
+        "h_excellence": "Au-delà du 80/20 — Vers l'excellence",
+        "milestone": "Essentiel — 80/20 terminé (arrêtez-vous ici ou continuez avec Au-delà du 80/20 — Vers l'excellence ci-dessous)",
+        "no_extra_work": "Tous les sujets et variantes au programme sont déjà couverts dans Essentiel (80/20) ; aucun travail supplémentaire au programme ne reste.",
         "h_excluded": "Exclu selon les consignes d'examen",
         "h_gaps": "Lacunes de preuves",
         "note": "Remarque",
         "hist_suffix": " (historique : {present}/{readable} examens)",
     },
     "arabic": {
-        "title": "خطة دراسة {module} ({strategy})",
+        "title": "خطة دراسة {module}",
         "mix_note": "مزيج اللغة: {instructions}",
         "no_exam_notice": "لا توجد امتحانات سابقة متاحة؛ التكرار غير متاح والأولويات تتبع تركيز المنهج.",
         "unusable_notice": "تم العثور على أوراق امتحانات سابقة ({count})، لكن لا توجد أوراق مقروءة وقابلة للمقارنة بما يكفي لتحديد مقام؛ التكرار غير متاح.",
@@ -1582,7 +1588,10 @@ _MODULE_TEXT: dict[str, dict[str, str]] = {
         "verb_read": "اقرأ",
         "verb_solve": "حلّ",
         "year_exam": "امتحان {year}",
-        "h_optional": "عمل اختياري",
+        "h_essential": "الأساسي — 80/20",
+        "h_excellence": "ما بعد 80/20 — نحو التميز",
+        "milestone": "اكتمل الأساسي — 80/20 (توقف هنا أو تابع مع ما بعد 80/20 — نحو التميز أدناه)",
+        "no_extra_work": "جميع مواضيع المنهج وتنويعاته مغطاة بالفعل في الأساسي (80/20)؛ لا يوجد عمل إضافي متبقٍ ضمن المنهج.",
         "h_excluded": "مستبعد وفق توجيهات الامتحان",
         "h_gaps": "فجوات في الأدلة",
         "note": "ملاحظة",
@@ -1712,7 +1721,11 @@ def _format_module_task_row(
     return (f"- [{mark}] {tid} {verb} {md_ref}", f"[{mark}] {tid} {verb} {txt_ref}")
 
 
-def _extract_module_structure(text: str, *, is_md: bool) -> tuple[str, int | None, list[str], list[tuple[bool, str]]]:
+def _extract_module_structure(
+    text: str,
+    *,
+    is_md: bool,
+) -> tuple[str, int | None, list[str], list[str], list[tuple[bool, str, bool]], list[tuple[bool, str]], list[str]]:
     lines = text.splitlines()
     title = ""
     revision: int | None = None
@@ -1723,23 +1736,58 @@ def _extract_module_structure(text: str, *, is_md: bool) -> tuple[str, int | Non
         rev_m = _REV_LINE_RE.match(markdown_lint.strip_bidi_controls(lines[1]).strip())
         if rev_m:
             revision = int(rev_m.group(1))
+    sections: list[str] = []
     headings: list[str] = []
+    milestones: list[tuple[bool, str, bool]] = []
     tasks: list[tuple[bool, str]] = []
+    orphan_tasks: list[str] = []
     task_pat = _MD_TASK_RE if is_md else _TXT_TASK_RE
-    alt_pat = re.compile(r"^(?:- )?\[([xX ])\] (" + ID + r") ")
-    for line in lines[2:]:
+    alt_pat = re.compile(r"^(?:- )?\[([xX ])\] (" + progress._MOD_ID + r") ")
+    ms_pat = re.compile(r"^- \[([xX ])\] (.+)$") if is_md else re.compile(r"^\[([xX ])\] (.+)$")
+    current_topic: str | None = None
+    body_non_empty = [
+        (i, markdown_lint.strip_bidi_controls(ln).strip())
+        for i, ln in enumerate(lines[2:], start=2)
+        if ln.strip()
+    ]
+    non_empty_pos = {line_idx: pos for pos, (line_idx, _) in enumerate(body_non_empty)}
+    for line_idx in range(2, len(lines)):
+        line = lines[line_idx]
         clean_line = markdown_lint.strip_bidi_controls(line)
+        if is_md and line.startswith("## "):
+            sections.append(clean_line[3:].strip())
+            current_topic = None
+            continue
         if is_md and line.startswith("### "):
-            headings.append(clean_line[4:].strip())
+            heading = clean_line[4:].strip()
+            headings.append(heading)
+            current_topic = heading
             continue
         if not is_md and re.match(r"^\d+\.\s+", clean_line):
-            headings.append(clean_line.strip())
+            heading = clean_line.strip()
+            headings.append(heading)
+            current_topic = heading
             continue
         tm = task_pat.match(clean_line) or alt_pat.match(clean_line)
         if tm and (not is_md or line.startswith("- [")):
             if is_md or line.startswith("["):
-                tasks.append((tm.group(1).strip() != "", tm.group(2)))
-    return title, revision, headings, tasks
+                tid = tm.group(2)
+                tasks.append((tm.group(1).strip() != "", tid))
+                if is_md and current_topic is None:
+                    orphan_tasks.append(tid)
+                continue
+        mm = ms_pat.match(clean_line)
+        if mm:
+            pos = non_empty_pos.get(line_idx)
+            framed = (
+                pos is not None
+                and pos > 0
+                and pos + 1 < len(body_non_empty)
+                and body_non_empty[pos - 1][1] == "---"
+                and body_non_empty[pos + 1][1] == "---"
+            )
+            milestones.append((mm.group(1).strip() != "", mm.group(2).strip(), framed))
+    return title, revision, sections, headings, milestones, tasks, orphan_tasks
 
 
 def validate_module_parity(
@@ -1748,7 +1796,7 @@ def validate_module_parity(
     *,
     raise_on_error: bool = False,
 ) -> dict[str, Any]:
-    """Verify title, revision, topic order, task IDs, order, completion status, bidi balance, and plain-text mobile rules."""
+    """Verify title, revision, sections, topic order, milestone framing, task IDs, bidi balance, and plain-text mobile rules."""
     violations: list[str] = []
     if "](" in mobile_txt:
         violations.append("mobile checklist must not contain Markdown links")
@@ -1759,15 +1807,32 @@ def validate_module_parity(
         if bidi_err:
             violations.append(f"{name} unbalanced bidi isolate ({bidi_err})")
 
-    md_title, md_rev, md_headings, md_tasks = _extract_module_structure(plan_md, is_md=True)
-    txt_title, txt_rev, txt_headings, txt_tasks = _extract_module_structure(mobile_txt, is_md=False)
+    md_title, md_rev, md_sections, md_headings, md_milestones, md_tasks, md_orphans = _extract_module_structure(plan_md, is_md=True)
+    txt_title, txt_rev, _txt_sections, txt_headings, txt_milestones, txt_tasks, _txt_orphans = _extract_module_structure(mobile_txt, is_md=False)
 
     if md_title != txt_title:
         violations.append(f"title mismatch: plan={md_title!r} mobile={txt_title!r}")
     if md_rev != txt_rev:
         violations.append(f"revision mismatch: plan={md_rev!r} mobile={txt_rev!r}")
+    if md_sections:
+        mobile_plain_lines = [markdown_lint.strip_bidi_controls(ln).strip() for ln in mobile_txt.splitlines()]
+        cursor = 0
+        for sec in md_sections:
+            try:
+                cursor = mobile_plain_lines.index(sec, cursor) + 1
+            except ValueError:
+                violations.append(f"section heading missing or out of order on mobile: {sec!r}")
+                break
     if md_headings != txt_headings:
         violations.append(f"topic headings mismatch: plan={md_headings!r} mobile={txt_headings!r}")
+    if md_orphans:
+        violations.append(f"ungrouped orphan tasks in plan: {md_orphans!r}")
+    for name, entries in (("plan", md_milestones), ("mobile", txt_milestones)):
+        for _, _, framed in entries:
+            if not framed:
+                violations.append(f"{name} essential milestone must be framed between --- horizontal rules")
+    if md_milestones != txt_milestones:
+        violations.append(f"essential milestone mismatch: plan={md_milestones!r} mobile={txt_milestones!r}")
     if md_tasks != txt_tasks:
         violations.append(f"task order/status mismatch: plan={md_tasks!r} mobile={txt_tasks!r}")
 
@@ -1855,12 +1920,16 @@ def _collect_module_progress(
         root / module_names["mobile"],
     ]
     parsed_imports: list[dict[str, Any]] = []
+    milestone_states: list[bool] = []
     for path in candidate_files:
         if path.is_file():
             try:
                 raw = path.read_text(encoding="utf-8-sig")
             except OSError:
                 continue
+            ms_checked = progress.parse_essential_milestone_checked(raw)
+            if ms_checked is not None:
+                milestone_states.append(ms_checked)
             parsed = progress.parse_checklist_progress(raw)
             parsed["source"] = path.name
             translate = legacy_id if path.name in {"STUDY_CHECKLIST.md", "STUDY_CHECKLIST_MOBILE.txt"} else saved_id
@@ -1887,6 +1956,7 @@ def _collect_module_progress(
         "notes": {k: v for k, v in notes_by_id.items() if v},
         "conflicts": conflicts,
         "ignored_stale_undo": ignored_stale_undo,
+        "essential_milestone_checked": any(milestone_states),
     }
 
 
@@ -1935,6 +2005,7 @@ def render_module_outputs(
     root: Path | None = None,
     checked_ids: set[str] | frozenset[str] | None = None,
     notes_by_id: dict[str, list[str]] | None = None,
+    essential_milestone_checked: bool = False,
     revision: int = 1,
     output_language: str | None = None,
     language_mix_instructions: str | None = None,
@@ -2001,10 +2072,8 @@ def render_module_outputs(
             note_body = _base_line(f"{tx['note']} — {note_disp}")
             plan_lines.append(f"  - {note_body}")
             mobile_lines.append(f"  {note_body}")
-    strategy_label = _sanitize_module_text(study_plan.get("strategy") or "80/20")
     mod_disp = markdown_lint.bidi_format_mixed(clean_module, rtl=base_rtl)
-    strat_disp = markdown_lint.bidi_format_mixed(strategy_label, rtl=base_rtl)
-    title = _base_line(tx["title"].format(module=mod_disp, strategy=strat_disp))
+    title = _base_line(tx["title"].format(module=mod_disp))
 
     revision_line = _base_line(markdown_lint.bidi_format_mixed(f"Revision: {revision}", rtl=base_rtl))
     plan_lines: list[str] = [f"# {title}", revision_line, ""]
@@ -2029,8 +2098,8 @@ def render_module_outputs(
         plan_lines.extend([_base_line(note), ""])
         mobile_lines.extend([_base_line(note), ""])
 
-    def _emit_topics(topics: list[dict[str, Any]]) -> None:
-        for idx, block in enumerate(topics, start=1):
+    def _emit_topics(topics: list[dict[str, Any]], *, start_index: int = 1) -> None:
+        for idx, block in enumerate(topics, start=start_index):
             t_title = _sanitize_module_text(block.get("title") or block.get("topic_id") or f"Topic {idx}")
             heading_text = _head_line(markdown_lint.bidi_numbered_heading(idx, t_title, rtl=head_rtl))
             rec_md = _format_topic_recurrence_line(
@@ -2050,7 +2119,16 @@ def render_module_outputs(
 
     core_topics = [t for t in (study_plan.get("core_topics") or ()) if isinstance(t, dict)]
     opt_topics = [t for t in (study_plan.get("optional_topics") or ()) if isinstance(t, dict)]
-    _emit_topics(core_topics)
+
+    h_essential = _head_line(markdown_lint.bidi_format_mixed(tx_h["h_essential"], rtl=head_rtl))
+    plan_lines.extend([f"## {h_essential}", ""])
+    mobile_lines.extend([h_essential, ""])
+    _emit_topics(core_topics, start_index=1)
+
+    ms_mark = "x" if essential_milestone_checked else " "
+    ms_body = _base_line(markdown_lint.bidi_format_mixed(tx["milestone"], rtl=base_rtl))
+    plan_lines.extend(["---", "", f"- [{ms_mark}] {ms_body}", "", "---", ""])
+    mobile_lines.extend(["---", "", f"[{ms_mark}] {ms_body}", "", "---", ""])
 
     opt_tasks_flat = [t for t in (study_plan.get("optional_tasks") or ()) if isinstance(t, dict)]
     assigned_opt_ids = {
@@ -2060,17 +2138,46 @@ def render_module_outputs(
         if isinstance(t, dict)
     }
     extra_opt_tasks = [t for t in opt_tasks_flat if str(t.get("id") or "") not in assigned_opt_ids]
-    if opt_topics or extra_opt_tasks:
-        h_opt = _head_line(tx_h["h_optional"])
-        plan_lines.extend([f"## {h_opt}", ""])
-        mobile_lines.extend([h_opt, ""])
-        if opt_topics:
-            _emit_topics(opt_topics)
-        if extra_opt_tasks:
-            for task in extra_opt_tasks:
-                _append_task_with_notes(task)
-            plan_lines.append("")
-            mobile_lines.append("")
+    core_by_tid = {
+        str(b.get("topic_id") or "").strip(): b
+        for b in core_topics
+        if str(b.get("topic_id") or "").strip()
+    }
+    opt_blocks_to_emit = [dict(b, tasks=list(b.get("tasks") or ())) for b in opt_topics]
+    opt_by_tid = {
+        str(b.get("topic_id") or "").strip(): b
+        for b in opt_blocks_to_emit
+        if str(b.get("topic_id") or "").strip()
+    }
+    for task in extra_opt_tasks:
+        tid = str(task.get("topic_id") or "").strip()
+        if tid and tid in opt_by_tid:
+            opt_by_tid[tid]["tasks"].append(task)
+        else:
+            src_block = core_by_tid.get(tid) or {}
+            new_block = {
+                "topic_id": tid,
+                "title": src_block.get("title") or tid or tx_h["h_excellence"],
+                "section": "optional",
+                "is_followup": True,
+                "prerequisites": [],
+                "recurrence": src_block.get("recurrence") if src_block else ("unavailable" if is_no_exam else {}),
+                "question_types": list(src_block.get("question_types") or ()),
+                "tasks": [task],
+            }
+            opt_blocks_to_emit.append(new_block)
+            if tid:
+                opt_by_tid[tid] = new_block
+
+    h_excellence = _head_line(markdown_lint.bidi_format_mixed(tx_h["h_excellence"], rtl=head_rtl))
+    plan_lines.extend([f"## {h_excellence}", ""])
+    mobile_lines.extend([h_excellence, ""])
+    if opt_blocks_to_emit:
+        _emit_topics(opt_blocks_to_emit, start_index=len(core_topics) + 1)
+    else:
+        empty_note = _base_line(markdown_lint.bidi_format_mixed(tx["no_extra_work"], rtl=base_rtl))
+        plan_lines.extend([empty_note, ""])
+        mobile_lines.extend([empty_note, ""])
 
     excluded = [e for e in (study_plan.get("excluded") or ()) if isinstance(e, dict)]
     if excluded:
@@ -2227,6 +2334,7 @@ def publish_module_outputs(
     )
     preserved_checked = set(collected["checked"])
     preserved_notes = dict(collected["notes"])
+    milestone_checked = bool(collected["essential_milestone_checked"])
     outputs, meta = render_module_outputs(
         module_name=module_name,
         study_plan=study_plan,
@@ -2235,6 +2343,7 @@ def publish_module_outputs(
         root=canonical_root,
         checked_ids=preserved_checked,
         notes_by_id=preserved_notes,
+        essential_milestone_checked=milestone_checked,
         revision=eff_rev,
         output_language=eff_lang,
         language_mix_instructions=eff_mix,
@@ -2292,6 +2401,7 @@ def publish_module_outputs(
     prog_doc = progress.load_progress(base)
     prog_doc["exported_revision"] = eff_rev
     prog_doc["exported_checked"] = sorted(preserved_checked)
+    prog_doc["essential_milestone_checked"] = milestone_checked
     prog_doc["notes"] = preserved_notes
     prog_doc["conflicts"] = list(collected["conflicts"])
     merged_id_map = dict(prog_doc.get("task_id_map") or {})
@@ -2367,6 +2477,7 @@ def verify_module_outputs(root: Path, *, module_name: str | None = None) -> dict
     expected, meta = render_module_outputs(
         root=root, **load_module_inputs(base, module_name), revision=exported["exported_revision"],
         checked_ids=set(exported["exported_checked"]), notes_by_id=exported.get("notes"),
+        essential_milestone_checked=bool(exported.get("essential_milestone_checked", False)),
     )
     for name, body in expected.items():
         actual = (root / name).read_text(encoding="utf-8-sig")

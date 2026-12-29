@@ -243,6 +243,7 @@ class TestIntakeForm(unittest.TestCase):
 
             # Retired questions and roles must never appear
             retired = {
+                "strategy",
                 "model_setup",
                 "role_solution_specialist",
                 "availability_windows",
@@ -268,7 +269,6 @@ class TestIntakeForm(unittest.TestCase):
             # Required guidance/preference keys exist
             for req_key in (
                 "module_name",
-                "strategy",
                 "execution",
                 "output_language",
                 "professor_messages",
@@ -299,8 +299,9 @@ class TestIntakeForm(unittest.TestCase):
             self.assertNotIn("Quick", rendered)
             self.assertNotIn("Advanced", rendered)
             self.assertNotIn("solution specialist", rendered.lower())
-            self.assertIn("80/20", rendered)
-            self.assertIn("Excellence", rendered)
+            self.assertNotIn("Study strategy?", rendered)
+            self.assertNotIn("80/20", rendered)
+            self.assertNotIn("Excellence", rendered)
             self.assertIn("Arabic", rendered)
             self.assertIn("English", rendered)
             self.assertIn("French", rendered)
@@ -310,7 +311,7 @@ class TestIntakeForm(unittest.TestCase):
             saved = intake.load_intake_map(root)
             self.assertIsNotNone(saved)
             self.assertEqual(saved["inferred_module_name"], "POO")
-            self.assertEqual(saved["key_to_number"]["strategy"], form["key_to_number"]["strategy"])
+            self.assertNotIn("strategy", saved["key_to_number"])
 
     def test_conditional_roles_conflicts_unavailable_models_and_resume(self) -> None:
         caps = make_base_capabilities()
@@ -393,10 +394,10 @@ class TestIntakeForm(unittest.TestCase):
             # Unrelated file untouched
             self.assertEqual((root / "STUDY_PLAN.md").read_text(encoding="utf-8"), "# Other\n")
 
-        # Resume suppresses settled choices and asks ONLY unresolved blockers
+        # Resume ignores retired saved strategy and asks ONLY unresolved blockers
         settled_profile = {
             "module_name": "POO",
-            "strategy": "A",
+            "strategy": "legacy_excellence",
             "execution": "autonomous",
             "output_language": "arabic",
             "professor_messages": "Focus on polymorphism",
@@ -419,7 +420,8 @@ class TestIntakeForm(unittest.TestCase):
         resumed_clean = intake.build_intake_form(settled_profile, course_only, caps)
         self.assertEqual(resumed_clean["questions"], [])
         self.assertFalse(resumed_clean["follow_up_required"])
-        self.assertIn("strategy", {s["key"] for s in resumed_clean["suppressed_keys"]})
+        self.assertNotIn("strategy", resumed_clean["key_to_number"])
+        self.assertNotIn("strategy", resumed_clean["reused_keys"])
         self.assertIn("role_course_reader", {s["key"] for s in resumed_clean["suppressed_keys"]})
 
         # Adding a past exam on resume asks ONLY exam_reader (plus instructor_continuity)
@@ -444,7 +446,6 @@ class TestIntakeParsing(unittest.TestCase):
                 "accept suggestions, "
                 "reviewer Beta Review high, "
                 "td/tp reader Alpha Core medium, "
-                "strategy 80/20, "
                 "execution autonomous, "
                 "language custom: Arabic prose with French technical terms and English code, "
                 "professor messages: Exam focuses on polymorphism and tracing output, "
@@ -458,7 +459,7 @@ class TestIntakeParsing(unittest.TestCase):
             roles = parsed["role_selections"]
 
             self.assertEqual(ans["module_name"], "POO")
-            self.assertEqual(ans["strategy"], "A")
+            self.assertNotIn("strategy", ans)
             self.assertEqual(ans["execution"], "autonomous")
             self.assertEqual(ans["output_language"], "custom")
             self.assertEqual(
@@ -495,12 +496,12 @@ class TestIntakeParsing(unittest.TestCase):
             ):
                 lp = intake.parse_intake_reply(
                     form,
-                    f"accept suggestions, strategy Excellence, execution interactive, {lang_reply}",
+                    f"accept suggestions, execution interactive, {lang_reply}",
                     {},
                     caps,
                 )
                 self.assertEqual(lp["answers"]["output_language"], expected)
-                self.assertEqual(lp["answers"]["strategy"], "B")
+                self.assertNotIn("strategy", lp["answers"])
                 self.assertEqual(lp["answers"]["execution"], "interactive")
 
     def test_partial_reply_custom_mix_without_instructions_conflicts_and_resume(self) -> None:
@@ -512,26 +513,26 @@ class TestIntakeParsing(unittest.TestCase):
         # Missing required decisions + bare "custom" without mix instructions stay unresolved
         partial = intake.parse_intake_reply(form, "accept suggestions, language custom", profile, caps)
         unresolved = {item["key"] for item in partial["unresolved_required"]}
-        self.assertEqual(unresolved, {"strategy", "execution", "language_mix_instructions"})
-        self.assertEqual(set(partial["follow_ups_needed"]), {"strategy", "execution", "language_mix_instructions"})
+        self.assertEqual(unresolved, {"execution", "language_mix_instructions"})
+        self.assertEqual(set(partial["follow_ups_needed"]), {"execution", "language_mix_instructions"})
 
         # Conflicting values are surfaced instead of silently overwritten
-        snum = form["key_to_number"]["strategy"]
-        conflict = intake.parse_intake_reply(form, f"{snum} A, {snum} B", profile, caps)
+        enum = form["key_to_number"]["execution"]
+        conflict = intake.parse_intake_reply(form, f"{enum} A, {enum} B", profile, caps)
         self.assertEqual(len(conflict["conflicts"]), 1)
-        self.assertEqual(conflict["conflicts"][0]["key"], "strategy")
+        self.assertEqual(conflict["conflicts"][0]["key"], "execution")
 
         # Model codes like M4 are NOT resolved as catalog entries
         code_reply = intake.parse_intake_reply(
             form,
-            "accept suggestions, reviewer M4 medium, strategy A, execution A, language English",
+            "accept suggestions, reviewer M4 medium, execution A, language English",
             profile,
             caps,
         )
         self.assertEqual(code_reply["role_selections"]["reviewer"]["model_id"], "M4")
         self.assertNotIn("provider", code_reply["role_selections"]["reviewer"])
 
-        # Resume reuses settled choices including role_selections
+        # Resume ignores retired saved strategy and reuses settled choices including role_selections
         settled = {
             "module_name": "Algorithms",
             "strategy": "B",
@@ -547,10 +548,10 @@ class TestIntakeParsing(unittest.TestCase):
         }
         resumed = intake.parse_intake_reply(form, "exclusions: Dynamic programming", settled, caps)
         self.assertEqual(resumed["answers"]["exclusions"], "Dynamic programming")
-        self.assertEqual(resumed["answers"]["strategy"], "B")
+        self.assertNotIn("strategy", resumed["answers"])
         self.assertEqual(resumed["answers"]["output_language"], "french")
         self.assertEqual(resumed["role_selections"]["reviewer"]["effort"], "high")
-        self.assertIn("strategy", resumed["reused_keys"])
+        self.assertNotIn("strategy", resumed["reused_keys"])
         self.assertIn("exclusions", resumed["explicit_keys"])
         self.assertEqual(resumed["conflicts"], [])
 
@@ -564,7 +565,7 @@ class TestNoExamAndClarifications(unittest.TestCase):
         parsed = intake.parse_intake_reply(
             form,
             "accept suggestions, exam reader Alpha Lite low, no previous exams, "
-            "will upload past papers later, workers 1, retries 0, strategy A, execution A, language English",
+            "will upload past papers later, workers 1, retries 0, execution A, language English",
             {"module_name": "Algorithms"},
             caps,
         )
@@ -635,8 +636,8 @@ class TestModelValidationAndConsent(unittest.TestCase):
         self.assertNotIn("solution_depth", eff)
         self.assertNotIn("answer_visibility", eff)
         self.assertNotIn("diagnostic", eff)
+        self.assertNotIn("strategy", eff)
         self.assertEqual(eff["module_name"], "POO")
-        self.assertEqual(eff["strategy"], "A")
         self.assertEqual(eff["execution"], "autonomous")
         self.assertEqual(eff["output_language"], "arabic")
         self.assertEqual(eff["professor_messages"], "Focus on polymorphism")
@@ -955,7 +956,7 @@ class TestIntakeCLI(unittest.TestCase):
             res2 = subprocess.run(
                 [sys.executable, script, "--root", str(root),
                  "--capabilities", str(caps_path), "--inventory", str(inv_path),
-                 "--reply", "accept suggestions, strategy 80/20, execution interactive, language Arabic",
+                 "--reply", "accept suggestions, execution interactive, language Arabic",
                  "--validate", "--json"],
                 capture_output=True, text=True, encoding="utf-8",
             )

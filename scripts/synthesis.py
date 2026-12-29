@@ -3625,15 +3625,6 @@ def render_module_exam_patterns_md(
     return md
 
 
-def _normalize_strategy(strategy: str | None) -> str:
-    raw = str(strategy or "80/20").strip().casefold()
-    if raw in {"a", "80/20", "80_20", "80-20", "core"}:
-        return "80/20"
-    if raw in {"b", "excellence", "full", "comprehensive"}:
-        return "Excellence"
-    raise ValueError(f"Unsupported strategy {strategy!r}; expected '80/20' (A) or 'Excellence' (B).")
-
-
 def _order_topics_prereq_first(
     topic_ids: list[str],
     prereqs_by_tid: dict[str, list[str]],
@@ -3803,7 +3794,7 @@ def _matches_exam_format(item: dict, requested: str) -> bool:
 def build_study_plan(
     synthesis_products: dict[str, dict[str, Any]],
     *,
-    strategy: str = "80/20",
+    strategy: str | None = None,
     course_map: dict[str, Any] | None = None,
     exam_guidance: dict[str, Any] | None = None,
     profile: dict[str, Any] | None = None,
@@ -3813,13 +3804,13 @@ def build_study_plan(
     write: bool = False,
     owner_role: str = "parent",
 ) -> dict[str, Any]:
-    """Build a budget-free, prerequisite-ordered 80/20 or Excellence study plan from synthesis & materials (#22)."""
+    """Build a budget-free progressive two-section study plan (Essential 80/20 + Road to Excellence)."""
+    del strategy  # Retired setting: always ignored in favor of the progressive two-section plan.
     if write:
         checkpoints.require_parent_writer(owner_role, "study plan")
         if root is None:
             raise ValueError("root is required when write=True")
 
-    norm_strategy = _normalize_strategy(strategy)
     tp = synthesis_products.get("topic_priorities") or {}
     freq = synthesis_products.get("frequency_matrix") or {}
     td_tp = synthesis_products.get("td_tp_mapping") or {}
@@ -4003,13 +3994,6 @@ def build_study_plan(
     core_ordered = _order_topics_prereq_first(core_ranked, prereqs_by_tid, rank_index)
     remaining_ranked = [tid for tid in ranked_in_scope if tid not in core_seed]
     remaining_ordered = _order_topics_prereq_first(remaining_ranked, prereqs_by_tid, rank_index)
-
-    if norm_strategy == "Excellence":
-        active_topic_order = core_ordered + remaining_ordered
-        optional_topic_order: list[str] = []
-    else:
-        active_topic_order = core_ordered
-        optional_topic_order = remaining_ordered
 
     gaps: list[dict[str, Any]] = []
     seen_gap_keys: set[tuple[str, str]] = set()
@@ -4201,7 +4185,7 @@ def build_study_plan(
                     })
 
         if td_candidates:
-            # In 80/20 select introductory subset (up to 2 targeted exercises); in Excellence include all distinct bridges
+            # Essential (80/20) selects up to 2 targeted exercises; extra distinct exercises move to Road to Excellence
             selected_td = td_candidates if full_variants else td_candidates[:2]
             deferred_td = [] if full_variants else td_candidates[2:]
             for cand in selected_td:
@@ -4217,7 +4201,7 @@ def build_study_plan(
                     "kind": "td_tp",
                     "section": "optional",
                     "topic_id": tid,
-                    "title": f"Optional {cand['exercise'] or cand['source_kind'].upper()} for {title}",
+                    "title": f"Solve {cand['exercise'] or cand['source_kind'].upper()} for {title}",
                     **cand,
                 }))
         elif not prerequisite_only:
@@ -4311,28 +4295,50 @@ def build_study_plan(
     optional_topics: list[dict[str, Any]] = []
     all_active_tasks: list[dict[str, Any]] = []
     all_optional_tasks: list[dict[str, Any]] = []
+    followup_blocks: list[dict[str, Any]] = []
 
-    for pos, tid in enumerate(active_topic_order, start=1):
+    for pos, tid in enumerate(core_ordered, start=1):
         block, extra_opt = _build_topic_block(
             tid,
             section="core",
-            full_variants=(norm_strategy == "Excellence"),
+            full_variants=False,
         )
         block["order"] = pos
         core_topics.append(block)
         all_active_tasks.extend(block["tasks"])
-        all_optional_tasks.extend(extra_opt)
+        if extra_opt:
+            followup_blocks.append({
+                "topic_id": tid,
+                "title": block["title"],
+                "section": "optional",
+                "is_followup": True,
+                "prerequisites": [],
+                "recurrence": copy.deepcopy(block["recurrence"]),
+                "question_types": copy.deepcopy(block["question_types"]),
+                "guidance_notes": list(block["guidance_notes"]),
+                "tasks": extra_opt,
+            })
 
-    for pos, tid in enumerate(optional_topic_order, start=1):
+    followup_blocks.sort(key=lambda b: rank_index.get(b["topic_id"], 9999))
+    next_pos = len(core_topics) + 1
+    for fblock in followup_blocks:
+        fblock["order"] = next_pos
+        next_pos += 1
+        optional_topics.append(fblock)
+        all_optional_tasks.extend(fblock["tasks"])
+
+    for tid in remaining_ordered:
         block, extra_opt = _build_topic_block(
             tid,
             section="optional",
             full_variants=True,
         )
-        block["order"] = pos
+        if extra_opt:
+            block["tasks"].extend(extra_opt)
+        block["order"] = next_pos
+        next_pos += 1
         optional_topics.append(block)
         all_optional_tasks.extend(block["tasks"])
-        all_optional_tasks.extend(extra_opt)
 
     if legacy:
         tasks = all_active_tasks + all_optional_tasks
@@ -4363,7 +4369,7 @@ def build_study_plan(
     plan: dict[str, Any] = {
         "schema_version": SYNTHESIS_SCHEMA_VERSION,
         "planning_mode": "simplified",
-        "strategy": norm_strategy,
+        "plan_model": "progressive",
         "output_language": lang_cfg["mode"],
         "is_no_exam": is_no_exam,
         "requires_time_budget": False,
@@ -4425,13 +4431,13 @@ def build_planner_brief(
         if root is None:
             raise ValueError("root is required when write=True")
 
+    del strategy  # Retired setting: ignored in progressive two-section planning.
     is_simplified = (
         daily_budgets is None
         and protected_ids is None
         and (
             study_plan is not None
             or exam_guidance is not None
-            or strategy is not None
             or bool((profile or {}).get("module_name"))
         )
     )
@@ -4568,12 +4574,6 @@ def build_planner_brief(
         exam_guidance if exam_guidance is not None else tp.get("exam_guidance"),
         prof,
     )
-    resolved_strategy = _normalize_strategy(
-        strategy
-        or (study_plan.get("strategy") if isinstance(study_plan, dict) else None)
-        or prof.get("strategy")
-        or "80/20"
-    )
     module_name = str(prof.get("module_name") or prof.get("subject") or "").strip()
     if requested_outputs is not None:
         resolved_outputs = list(requested_outputs)
@@ -4601,7 +4601,6 @@ def build_planner_brief(
     brief: dict[str, Any] = {
         "schema_version": SYNTHESIS_SCHEMA_VERSION,
         "planning_mode": "simplified" if is_simplified else "legacy",
-        "strategy": resolved_strategy,
         "effective_profile": copy.deepcopy(prof),
         "approved_scope": copy.deepcopy(approved_scope if approved_scope is not None else {}),
         "exam_guidance": norm_guidance,
@@ -4628,7 +4627,7 @@ def build_planner_brief(
         ]
         if isinstance(study_plan, dict):
             brief["study_plan_summary"] = {
-                "strategy": study_plan.get("strategy"),
+                "plan_model": study_plan.get("plan_model") or "progressive",
                 "core_topic_ids": [t.get("topic_id") for t in (study_plan.get("core_topics") or ())],
                 "optional_topic_ids": [t.get("topic_id") for t in (study_plan.get("optional_topics") or ())],
                 "core_task_count": len(study_plan.get("tasks") or ()),
@@ -4645,7 +4644,6 @@ def build_planner_brief(
         "",
         "## Effective Profile",
         f"- Mode: {'no-exam curriculum route' if is_no_exam else 'evidence-synthesized exam route'}",
-        f"- Strategy: {resolved_strategy}",
         f"- Profile keys: {', '.join(sorted(prof.keys())) or 'none supplied'}",
         "",
     ]
@@ -4786,15 +4784,13 @@ def main(argv: list[str] | None = None) -> int:
     p_br = sub.add_parser("brief", help="Build compact planner-brief.json and planner-brief.md.")
     p_br.add_argument("--root", default=None)
     p_br.add_argument("--profile", default=None)
-    p_br.add_argument("--strategy", default=None)
     p_br.add_argument("--guidance", default=None, help="Path to exam guidance JSON.")
     p_br.add_argument("--write", action="store_true")
     p_br.add_argument("--owner-role", default="parent", dest="owner_role")
     p_br.add_argument("--json", action="store_true", dest="as_json")
 
-    p_plan = sub.add_parser("plan", help="Build budget-free 80/20 or Excellence study plan under .exam-prep/planning/.")
+    p_plan = sub.add_parser("plan", help="Build budget-free progressive two-section study plan under .exam-prep/planning/.")
     p_plan.add_argument("--root", default=None)
-    p_plan.add_argument("--strategy", default=None)
     p_plan.add_argument("--course-map", default=None, dest="course_map")
     p_plan.add_argument("--profile", default=None)
     p_plan.add_argument("--guidance", default=None, help="Path to exam guidance JSON.")
@@ -4876,7 +4872,6 @@ def main(argv: list[str] | None = None) -> int:
                 products,
                 study_plan=plan,
                 profile=prof,
-                strategy=args.strategy,
                 exam_guidance=guidance_obj,
                 root=root,
                 write=bool(args.write),
@@ -4894,7 +4889,6 @@ def main(argv: list[str] | None = None) -> int:
             guidance_obj = _load_json_if_exists(Path(args.guidance)) if args.guidance else None
             plan = build_study_plan(
                 products,
-                strategy=args.strategy or (prof or {}).get("strategy") or "80/20",
                 course_map=cm,
                 exam_guidance=guidance_obj,
                 profile=prof,
