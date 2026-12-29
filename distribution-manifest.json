@@ -186,6 +186,12 @@
       "local": true,
       "web": false,
       "release": true
+    },
+    "scripts/zed_preview.py": {
+      "disposition": "runtime_helper",
+      "local": true,
+      "web": false,
+      "release": true
     }
   },
   "non_packaged": {
