@@ -73,7 +73,8 @@ $SkillFiles = @(
     "scripts/subject_state.py",
     "scripts/synthesis.py",
     "scripts/timer.py",
-    "scripts/updates.py"
+    "scripts/updates.py",
+    "scripts/zed_preview.py"
 )
 
 if ($Help) {

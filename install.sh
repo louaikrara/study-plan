@@ -50,6 +50,7 @@ SKILL_FILES=(
   "scripts/synthesis.py"
   "scripts/timer.py"
   "scripts/updates.py"
+  "scripts/zed_preview.py"
 )
 
 usage() {
