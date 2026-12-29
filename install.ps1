@@ -60,6 +60,7 @@ $SkillFiles = @(
     "scripts/checklist.py",
     "scripts/checkpoints.py",
     "scripts/curriculum.py",
+    "scripts/doc_prep.py",
     "scripts/evidence.py",
     "scripts/intake.py",
     "scripts/inventory.py",
