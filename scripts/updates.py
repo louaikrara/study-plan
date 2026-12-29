@@ -937,6 +937,30 @@ def _remove_prior_render_file(canonical: Path, old_locator: str, *, keep: Path) 
     return True
 
 
+def render_locator_for(render_id: str, filename: str) -> str:
+    """Return the canonical POSIX locator for a disposable render entry."""
+    return f"{RENDERS_DIR_REL}/{render_id}/{filename}"
+
+
+def list_active_disposable_renders(root: str | Path) -> dict[str, dict[str, Any]]:
+    """Return active disposable render manifest entries whose files exist safely on disk."""
+    canonical = subject_state.resolve_subject_root(root)
+    if _find_symlink_component(canonical, RENDERS_MANIFEST_REL) is not None:
+        return {}
+    manifest = _load_renders_manifest(canonical)
+    active: dict[str, dict[str, Any]] = {}
+    for render_id, entry in manifest["renders"].items():
+        if not isinstance(entry, dict) or entry.get("status") != "disposable":
+            continue
+        locator = entry.get("locator")
+        parts = _parse_safe_render_locator(locator)
+        if parts is None or _find_symlink_component(canonical, locator) is not None:
+            continue
+        if canonical.joinpath(*parts).is_file():
+            active[render_id] = dict(entry)
+    return active
+
+
 def register_disposable_render(
     root: str | Path,
     *,

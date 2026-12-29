@@ -1062,5 +1062,553 @@ class TestIntakeCLI(unittest.TestCase):
                 self.assertNotIn(vendor, src)
 
 
+class TestEffortMatchingAndCapabilityRanking(unittest.TestCase):
+    def test_exact_effort_label_matching_ignores_list_order_and_case(self) -> None:
+        caps = make_base_capabilities(
+            main_agent={
+                "provider": "alpha",
+                "model_id": "alpha-main",
+                "display_name": "Alpha Main",
+                "effort": "Medium",
+                "observed_effort": "Medium",
+            },
+            providers=[
+                {
+                    "provider": "alpha",
+                    "model_id": "alpha-unordered",
+                    "display_name": "Alpha Unordered",
+                    # Deliberately scrambled order and mixed casing
+                    "supported_efforts": ["XHigh", "Low", "High", "Minimal", "Medium"],
+                    "vision": True,
+                    "reasoning_tier": "high",
+                    "extraction_reliability": "high",
+                    "context_window": 200000,
+                    "cost_tier": "medium",
+                    "available": True,
+                }
+            ],
+        )
+        form = intake.build_intake_form({}, make_exam_inventory(needs_visual=True), caps)
+        sugg = form["suggested_roles"]
+        self.assertEqual(sugg["course_reader"]["effort"], "Medium")
+        self.assertEqual(sugg["td_tp_reader"]["effort"], "Medium")
+        self.assertEqual(sugg["exam_reader"]["effort"], "High")
+        self.assertEqual(sugg["difficult_scan"]["effort"], "High")
+        self.assertEqual(sugg["reviewer"]["effort"], "High")
+        self.assertEqual(sugg["final_checker"]["effort"], "Medium")
+        self.assertEqual(form["disclosures"], [])
+
+        # Validation accepts case-insensitive exact label and preserves catalog casing
+        val = intake.validate_model_and_consent(
+            {
+                "roles": {
+                    "course_reader": {"provider": "alpha", "model_id": "alpha-unordered", "effort": "medium"},
+                    "td_tp_reader": {"provider": "alpha", "model_id": "alpha-unordered", "effort": "MEDIUM"},
+                    "exam_reader": {"provider": "alpha", "model_id": "alpha-unordered", "effort": "high"},
+                    "difficult_scan": {"provider": "alpha", "model_id": "alpha-unordered", "effort": "HIGH"},
+                    "reviewer": {"provider": "alpha", "model_id": "alpha-unordered", "effort": "high"},
+                    "final_checker": {"provider": "alpha", "model_id": "alpha-unordered", "effort": "Medium"},
+                }
+            },
+            caps,
+            {},
+            has_exams=True,
+            needs_visual_escalation=True,
+        )
+        self.assertTrue(val["ok"], val["blockers"])
+        self.assertEqual(val["resolved_roles"]["course_reader"]["resolved"]["effort"], "Medium")
+        self.assertEqual(val["resolved_roles"]["exam_reader"]["resolved"]["effort"], "High")
+
+    def test_effort_ladder_fallbacks_and_empty_efforts_disclosure(self) -> None:
+        # High omitted -> nearest higher tier (xhigh / max), NOT lower (medium)
+        caps_high_gap = make_base_capabilities(
+            main_agent={"provider": "alpha", "model_id": "m", "display_name": "M", "effort": "medium", "observed_effort": "medium"},
+            providers=[
+                {
+                    "provider": "alpha",
+                    "model_id": "m-gap",
+                    "display_name": "Gap Model",
+                    "supported_efforts": ["minimal", "low", "xhigh"],
+                    "vision": True,
+                    "available": True,
+                }
+            ],
+        )
+        form_gap = intake.build_intake_form({}, make_exam_inventory(needs_visual=True), caps_high_gap)
+        self.assertEqual(form_gap["suggested_roles"]["exam_reader"]["effort"], "xhigh")
+        self.assertEqual(form_gap["suggested_roles"]["difficult_scan"]["effort"], "xhigh")
+        self.assertEqual(form_gap["suggested_roles"]["reviewer"]["effort"], "xhigh")
+        # Medium omitted with [minimal, low, xhigh] -> nearest tier is low (dist 1 vs xhigh dist 2)
+        self.assertEqual(form_gap["suggested_roles"]["course_reader"]["effort"], "low")
+        self.assertEqual(form_gap["suggested_roles"]["td_tp_reader"]["effort"], "low")
+        self.assertEqual(form_gap["suggested_roles"]["final_checker"]["effort"], "low")
+        self.assertTrue(any("xhigh" in d and "Gap Model" in d for d in form_gap["disclosures"]))
+        self.assertTrue(any("low" in d and "Gap Model" in d for d in form_gap["disclosures"]))
+
+        # High omitted with only lower tiers -> nearest lower (medium)
+        caps_max_med = make_base_capabilities(
+            main_agent={"provider": "alpha", "model_id": "m", "display_name": "M", "effort": "medium", "observed_effort": "medium"},
+            providers=[
+                {
+                    "provider": "alpha",
+                    "model_id": "m-med",
+                    "display_name": "Med Max",
+                    "supported_efforts": ["minimal", "low", "medium"],
+                    "vision": True,
+                    "available": True,
+                }
+            ],
+        )
+        form_med = intake.build_intake_form({}, make_exam_inventory(needs_visual=True), caps_max_med)
+        self.assertEqual(form_med["suggested_roles"]["exam_reader"]["effort"], "medium")
+        self.assertEqual(form_med["suggested_roles"]["course_reader"]["effort"], "medium")
+
+        # High present alongside max -> picks exact high; Medium equidistant between [low, high] -> tie-breaks to high
+        caps_max_alias = make_base_capabilities(
+            main_agent={"provider": "alpha", "model_id": "m", "display_name": "M", "effort": "medium", "observed_effort": "medium"},
+            providers=[
+                {
+                    "provider": "alpha",
+                    "model_id": "m-max",
+                    "display_name": "Max Model",
+                    "supported_efforts": ["low", "high", "max"],
+                    "vision": True,
+                    "available": True,
+                }
+            ],
+        )
+        form_max = intake.build_intake_form({}, make_exam_inventory(needs_visual=True), caps_max_alias)
+        self.assertEqual(form_max["suggested_roles"]["exam_reader"]["effort"], "high")
+        self.assertEqual(form_max["suggested_roles"]["course_reader"]["effort"], "high")
+
+        # High omitted with max -> picks nearest higher tier (max)
+        caps_high_to_max = make_base_capabilities(
+            main_agent={"provider": "alpha", "model_id": "m", "display_name": "M", "effort": "medium", "observed_effort": "medium"},
+            providers=[
+                {
+                    "provider": "alpha",
+                    "model_id": "m-max-only",
+                    "display_name": "Max Only",
+                    "supported_efforts": ["low", "max"],
+                    "vision": True,
+                    "available": True,
+                }
+            ],
+        )
+        form_high_to_max = intake.build_intake_form({}, make_exam_inventory(needs_visual=True), caps_high_to_max)
+        self.assertEqual(form_high_to_max["suggested_roles"]["exam_reader"]["effort"], "max")
+
+        # Empty supported_efforts -> None (provider default) with explicit disclosure
+        caps_empty = make_base_capabilities(
+            main_agent={"provider": "alpha", "model_id": "m", "display_name": "M", "effort": "medium", "observed_effort": "medium"},
+            providers=[
+                {
+                    "provider": "alpha",
+                    "model_id": "m-empty",
+                    "display_name": "No Efforts",
+                    "supported_efforts": [],
+                    "vision": True,
+                    "available": True,
+                }
+            ],
+        )
+        form_empty = intake.build_intake_form({}, make_exam_inventory(needs_visual=True), caps_empty)
+        for role in form_empty["applicable_roles"]:
+            self.assertIsNone(form_empty["suggested_roles"][role]["effort"])
+        self.assertTrue(
+            any("provider default" in d.lower() and "No Efforts" in d for d in form_empty["disclosures"])
+        )
+        rendered = intake.render_intake_form(form_empty)
+        self.assertIn("provider default", rendered.lower())
+
+    def test_capability_ranking_prioritizes_role_profiles_and_defaults_missing_fields(self) -> None:
+        caps = make_base_capabilities(
+            main_agent={
+                "provider": "alpha",
+                "model_id": "expensive-weak",
+                "display_name": "Expensive Weak",
+                "effort": "medium",
+                "observed_effort": "medium",
+            },
+            providers=[
+                {
+                    # High cost but weak reasoning and extraction
+                    "provider": "alpha",
+                    "model_id": "expensive-weak",
+                    "display_name": "Expensive Weak",
+                    "supported_efforts": ["low", "medium", "high"],
+                    "reasoning_tier": "low",
+                    "vision": False,
+                    "context_window": 32000,
+                    "extraction_reliability": "low",
+                    "cost_tier": "high",
+                    "available": True,
+                },
+                {
+                    # Low cost, high reasoning, no vision -> best for exam_reader and reviewer
+                    "provider": "alpha",
+                    "model_id": "cheap-reasoner",
+                    "display_name": "Cheap Reasoner",
+                    "supported_efforts": ["low", "medium", "high"],
+                    "reasoning_tier": "high",
+                    "vision": False,
+                    "context_window": 128000,
+                    "extraction_reliability": "medium",
+                    "cost_tier": "low",
+                    "available": True,
+                },
+                {
+                    # Medium cost, high extraction + large context, vision -> best for course/td_tp/final_checker
+                    "provider": "alpha",
+                    "model_id": "doc-vision",
+                    "display_name": "Doc Vision",
+                    "supported_efforts": ["low", "medium", "high"],
+                    "reasoning_tier": "medium",
+                    "vision": True,
+                    "context_window": 256000,
+                    "extraction_reliability": "high",
+                    "cost_tier": "medium",
+                    "available": True,
+                },
+                {
+                    # High cost, high reasoning, vision -> best for difficult_scan
+                    "provider": "alpha",
+                    "model_id": "vision-reasoner",
+                    "display_name": "Vision Reasoner",
+                    "supported_efforts": ["medium", "high"],
+                    "reasoning_tier": "high",
+                    "vision": True,
+                    "context_window": 200000,
+                    "extraction_reliability": "high",
+                    "cost_tier": "high",
+                    "available": True,
+                },
+                {
+                    # Legacy host entry omitting newer capability fields
+                    "provider": "alpha",
+                    "model_id": "legacy-entry",
+                    "display_name": "Legacy Entry",
+                    "supported_efforts": ["low", "medium", "high"],
+                    "cost_tier": "low",
+                    "available": True,
+                },
+            ],
+        )
+        form = intake.build_intake_form({}, make_exam_inventory(needs_visual=True), caps)
+        sugg = form["suggested_roles"]
+
+        # Exam reader prioritizes reasoning strength + extraction over cost tier alone (beats expensive-weak & doc-vision)
+        self.assertEqual(sugg["exam_reader"]["model_id"], "vision-reasoner")
+        self.assertEqual(sugg["exam_reader"]["effort"], "high")
+        # Independent reviewer prioritizes reasoning strength (high) and differs from exam_reader when tied
+        self.assertEqual(sugg["reviewer"]["model_id"], "cheap-reasoner")
+        self.assertEqual(sugg["reviewer"]["effort"], "high")
+        # Difficult scan requires vision + prioritizes reasoning & extraction
+        self.assertEqual(sugg["difficult_scan"]["model_id"], "vision-reasoner")
+        self.assertEqual(sugg["difficult_scan"]["effort"], "high")
+        # Course & TD/TP prioritize extraction reliability + context window + cost over weak/missing entries
+        self.assertEqual(sugg["course_reader"]["model_id"], "doc-vision")
+        self.assertEqual(sugg["course_reader"]["effort"], "medium")
+        self.assertEqual(sugg["td_tp_reader"]["model_id"], "doc-vision")
+        self.assertEqual(sugg["td_tp_reader"]["effort"], "medium")
+        # Final checker prefers vision + extraction at Medium (picks doc-vision over vision-reasoner on cost tie/balance)
+        self.assertEqual(sugg["final_checker"]["model_id"], "doc-vision")
+        self.assertEqual(sugg["final_checker"]["effort"], "medium")
+
+        # Catalog exposes normalized optional capability fields with deterministic defaults for legacy entries
+        legacy = next(e for e in form["model_catalog"] if e["model_id"] == "legacy-entry")
+        self.assertEqual(legacy["reasoning_tier"], "low")
+        self.assertIsNone(legacy["vision"])
+        self.assertIsNone(legacy["context_window"])
+        self.assertIsNone(legacy["extraction_reliability"])
+        self.assertEqual(legacy["cost_tier"], "low")
+
+        # Even when a host omits reasoning_tier on ALL models, cost_tier fallback ranks deterministically
+        legacy_caps = make_base_capabilities()
+        legacy_form = intake.build_intake_form({}, make_exam_inventory(needs_visual=True), legacy_caps)
+        ls = legacy_form["suggested_roles"]
+        self.assertEqual(ls["course_reader"]["effort"], "medium")
+        self.assertEqual(ls["td_tp_reader"]["effort"], "medium")
+        self.assertEqual(ls["exam_reader"]["model_id"], "alpha-deep")
+        self.assertEqual(ls["exam_reader"]["effort"], "high")
+        self.assertEqual(ls["difficult_scan"]["model_id"], "alpha-deep")
+        self.assertEqual(ls["difficult_scan"]["effort"], "high")
+        self.assertEqual(ls["reviewer"]["model_id"], "alpha-deep")
+        self.assertEqual(ls["reviewer"]["effort"], "high")
+        self.assertEqual(ls["final_checker"]["effort"], "medium")
+        self.assertNotEqual(ls["final_checker"]["model_id"], "alpha-lite")
+
+    def test_difficult_scan_active_across_all_source_roles_including_no_exam_subjects(self) -> None:
+        caps = make_base_capabilities()
+
+        cases = (
+            ("course_scanned", "course", {"classification": "scanned"}),
+            ("course_diagram_heavy", "course", {"classification": "diagram_heavy"}),
+            ("course_handwritten_flag", "course", {"handwritten": True}),
+            ("course_diagram_flag", "course", {"diagram_heavy": True}),
+            ("course_needs_vision_flag", "course", {"needs_vision": True}),
+            ("course_ordinary_scan_cc", "course", {"content_class": "ordinary_scan"}),
+            ("course_dense_handwritten_cc", "course", {"content_class": "dense_handwritten"}),
+            ("course_photo_cc", "course", {"content_class": "photo"}),
+            ("course_image", "course", {"file_type": "image"}),
+            ("td_scanned", "td", {"classification": "scanned"}),
+            ("tp_diagram_heavy", "tp", {"classification": "diagram_heavy"}),
+            ("course_mixed", "course", {"classification": "mixed"}),
+            ("correction_scanned", "correction", {"classification": "scanned"}),
+        )
+        for name, role, extra in cases:
+            with self.subTest(case=name):
+                entry = {
+                    "source_id": "S001",
+                    "locator": f"{name}.pdf",
+                    "file_type": "pdf",
+                    "role": role,
+                    "role_ambiguous": False,
+                    "pages": 4,
+                    **extra,
+                }
+                form = intake.build_intake_form(
+                    {"module_name": "Signals"},
+                    {"files": {entry["locator"]: entry}},
+                    caps,
+                )
+                self.assertIn("difficult_scan", form["applicable_roles"])
+                self.assertIn("role_difficult_scan", form["key_to_number"])
+                self.assertTrue(form["needs_visual_escalation"])
+                scan_sugg = form["suggested_roles"]["difficult_scan"]
+                self.assertIsNotNone(scan_sugg)
+                self.assertEqual(scan_sugg["effort"], "high")
+                self.assertNotEqual(scan_sugg["model_id"], "alpha-lite")
+
+        # Course-only description mentions all source roles, not only exams
+        course_scan_inv = {
+            "files": {
+                "notes_handwritten.pdf": {
+                    "source_id": "S001",
+                    "locator": "notes_handwritten.pdf",
+                    "file_type": "pdf",
+                    "role": "course",
+                    "classification": "scanned",
+                }
+            }
+        }
+        form_course = intake.build_intake_form(
+            {"module_name": "Optics", "promised_future_exams": True},
+            course_scan_inv,
+            caps,
+        )
+        self.assertEqual(
+            form_course["applicable_roles"],
+            ["course_reader", "difficult_scan", "reviewer", "final_checker"],
+        )
+        # difficult_scan is already active for the scanned course, so do not defer it to future exams
+        self.assertEqual(form_course["conditional_exam_settings"], ["role_exam_reader", "instructor_continuity"])
+        scan_q = next(q for q in form_course["questions"] if q["key"] == "role_difficult_scan")
+        for role_word in ("course", "td", "tp", "exam", "correction"):
+            self.assertIn(role_word, scan_q["description"].lower())
+
+        # Replying "no previous exams" on a mixed folder with a scanned COURSE keeps difficult_scan
+        mixed_inv = make_exam_inventory(needs_visual=False)
+        mixed_inv["files"]["course_ch1.pdf"]["classification"] = "diagram_heavy"
+        form_mixed = intake.build_intake_form({"module_name": "Circuits"}, mixed_inv, caps)
+        self.assertTrue(form_mixed["non_exam_visual_escalation"])
+        parsed_no_exam = intake.parse_intake_reply(
+            form_mixed,
+            "accept suggestions, no previous exams, execution autonomous, language English",
+            {"module_name": "Circuits"},
+            caps,
+        )
+        self.assertIs(parsed_no_exam["has_exams"], False)
+        self.assertNotIn("exam_reader", parsed_no_exam["role_selections"])
+        self.assertIn("difficult_scan", parsed_no_exam["role_selections"])
+        val = intake.validate_model_and_consent(
+            {**parsed_no_exam["answers"], "roles": parsed_no_exam["role_selections"]},
+            caps,
+            parsed_no_exam["grants"],
+            has_courses=True,
+            has_td_tp=True,
+            has_exams=False,
+            needs_visual_escalation=form_mixed["non_exam_visual_escalation"],
+        )
+        self.assertTrue(val["ok"], val["blockers"])
+        self.assertIn("difficult_scan", val["resolved_roles"])
+        self.assertNotIn("exam_reader", val["resolved_roles"])
+
+        # CLI --validate preserves difficult_scan for scanned course when replying "no previous exams"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "Circuits"
+            root.mkdir()
+            caps_path = root / "caps.json"
+            inv_path = root / "inv.json"
+            caps_path.write_text(json.dumps(caps), encoding="utf-8", newline="\n")
+            inv_path.write_text(json.dumps(mixed_inv), encoding="utf-8", newline="\n")
+            cli = subprocess.run(
+                [
+                    sys.executable,
+                    str(REPO_ROOT / "scripts" / "intake.py"),
+                    "--root", str(root),
+                    "--capabilities", str(caps_path),
+                    "--inventory", str(inv_path),
+                    "--reply", "accept suggestions, no previous exams, execution autonomous, language English",
+                    "--validate", "--json",
+                ],
+                capture_output=True, text=True, encoding="utf-8",
+            )
+            self.assertEqual(cli.returncode, 0, cli.stderr)
+            cli_payload = json.loads(cli.stdout)
+            self.assertTrue(cli_payload["validation"]["ok"], cli_payload["validation"]["blockers"])
+            self.assertIn("difficult_scan", cli_payload["validation"]["resolved_roles"])
+            self.assertNotIn("exam_reader", cli_payload["validation"]["resolved_roles"])
+
+        # Backward compatibility: saved profile using internal key "difficult_scan" loads cleanly
+        saved_profile = {
+            "module_name": "Optics",
+            "execution": "autonomous",
+            "output_language": "english",
+            "role_selections": {
+                "course_reader": {"provider": "alpha", "model_id": "alpha-core", "effort": "medium"},
+                "difficult_scan": {"provider": "alpha", "model_id": "alpha-deep", "effort": "high"},
+                "reviewer": {"provider": "alpha", "model_id": "alpha-deep", "effort": "high"},
+                "final_checker": {"provider": "alpha", "model_id": "alpha-core", "effort": "medium"},
+            },
+        }
+        resumed = intake.build_intake_form(saved_profile, course_scan_inv, caps)
+        self.assertIn("role_difficult_scan", resumed["reused_keys"])
+        self.assertNotIn("role_difficult_scan", resumed["key_to_number"])
+
+    def test_missing_vision_discloses_evidence_gaps_and_degrades_final_checker(self) -> None:
+        caps_no_vision = make_base_capabilities(
+            main_agent={
+                "provider": "alpha",
+                "model_id": "nv-fast",
+                "display_name": "NV Fast",
+                "effort": "medium",
+                "observed_effort": "medium",
+            },
+            providers=[
+                {
+                    "provider": "alpha",
+                    "model_id": "nv-fast",
+                    "display_name": "NV Fast",
+                    "supported_efforts": ["low", "medium"],
+                    "vision": False,
+                    "reasoning_tier": "low",
+                    "extraction_reliability": "low",
+                    "context_window": 32000,
+                    "cost_tier": "low",
+                    "available": True,
+                },
+                {
+                    "provider": "alpha",
+                    "model_id": "nv-strong",
+                    "display_name": "NV Strong",
+                    "supported_efforts": ["low", "medium", "high"],
+                    "vision": False,
+                    "reasoning_tier": "high",
+                    "extraction_reliability": "high",
+                    "context_window": 200000,
+                    "cost_tier": "medium",
+                    "available": True,
+                },
+            ],
+        )
+        # Case A: scanned course with no past exams and no vision model
+        scanned_course_inv = {
+            "files": {
+                "ch1_scan.pdf": {
+                    "source_id": "S001",
+                    "locator": "ch1_scan.pdf",
+                    "file_type": "pdf",
+                    "role": "course",
+                    "classification": "scanned",
+                }
+            }
+        }
+        form_scan = intake.build_intake_form({"module_name": "Topology"}, scanned_course_inv, caps_no_vision)
+        self.assertIsNone(form_scan["suggested_roles"]["difficult_scan"])
+        self.assertIn("no_vision_model_available", form_scan["limitations"])
+        self.assertIn("final_checker_manual_preview_required", form_scan["limitations"])
+        self.assertTrue(
+            any("evidence gap" in d.lower() and "difficult scan reader" in d.lower() for d in form_scan["disclosures"]),
+            form_scan["disclosures"],
+        )
+        fc_sugg = form_scan["suggested_roles"]["final_checker"]
+        self.assertIsNotNone(fc_sugg)
+        self.assertEqual(fc_sugg["model_id"], "nv-strong")
+        self.assertEqual(fc_sugg["effort"], "medium")
+        self.assertTrue(fc_sugg.get("manual_preview_check_required"))
+        self.assertTrue(
+            any("manual preview check" in d.lower() and "final checker" in d.lower() for d in form_scan["disclosures"]),
+            form_scan["disclosures"],
+        )
+        rendered = intake.render_intake_form(form_scan)
+        self.assertIn("evidence gap", rendered.lower())
+        self.assertIn("manual preview check", rendered.lower())
+
+        # Case B: text-only course with no vision model still degrades final_checker with manual-preview disclosure
+        form_text = intake.build_intake_form({"module_name": "Logic"}, make_course_only_inventory(), caps_no_vision)
+        self.assertNotIn("difficult_scan", form_text["applicable_roles"])
+        self.assertNotIn("no_vision_model_available", form_text["limitations"])
+        self.assertIn("final_checker_manual_preview_required", form_text["limitations"])
+        self.assertEqual(form_text["suggested_roles"]["final_checker"]["model_id"], "nv-strong")
+        self.assertEqual(form_text["suggested_roles"]["final_checker"]["effort"], "medium")
+        self.assertTrue(form_text["suggested_roles"]["final_checker"].get("manual_preview_check_required"))
+        self.assertTrue(
+            any("manual preview check" in d.lower() and "final checker" in d.lower() for d in form_text["disclosures"]),
+            form_text["disclosures"],
+        )
+
+        # Case C: non-vision final_checker omitting "medium" interpolates actual resolved effort (not hardcoded "medium")
+        caps_nv_no_med = make_base_capabilities(
+            main_agent={"provider": "alpha", "model_id": "nv-hi", "display_name": "NV Hi", "effort": "high", "observed_effort": "high"},
+            providers=[
+                {
+                    "provider": "alpha",
+                    "model_id": "nv-hi",
+                    "display_name": "NV Hi",
+                    "supported_efforts": ["low", "high"],
+                    "vision": False,
+                    "available": True,
+                }
+            ],
+        )
+        form_nv_hi = intake.build_intake_form({"module_name": "Algebra"}, make_course_only_inventory(), caps_nv_no_med)
+        self.assertEqual(form_nv_hi["suggested_roles"]["final_checker"]["effort"], "high")
+        self.assertTrue(
+            any("at high effort" in d.lower() and "manual preview check" in d.lower() for d in form_nv_hi["disclosures"]),
+            form_nv_hi["disclosures"],
+        )
+
+        # Case D: vision model exists only cross-provider -> disclosure explains sharing consent instead of "no vision model"
+        caps_cross_vision = make_base_capabilities(
+            main_agent={"provider": "alpha", "model_id": "nv-a", "display_name": "NV A", "effort": "medium", "observed_effort": "medium"},
+            providers=[
+                {
+                    "provider": "alpha",
+                    "model_id": "nv-a",
+                    "display_name": "NV A",
+                    "supported_efforts": ["low", "medium", "high"],
+                    "vision": False,
+                    "available": True,
+                },
+                {
+                    "provider": "beta",
+                    "model_id": "vis-b",
+                    "display_name": "Vis B",
+                    "supported_efforts": ["medium", "high"],
+                    "vision": True,
+                    "available": True,
+                },
+            ],
+        )
+        form_cross = intake.build_intake_form({"module_name": "Geometry"}, scanned_course_inv, caps_cross_vision)
+        self.assertEqual(form_cross["suggested_roles"]["difficult_scan"]["model_id"], "vis-b")
+        self.assertEqual(form_cross["suggested_roles"]["final_checker"]["model_id"], "nv-a")
+        self.assertTrue(
+            any("sharing consent" in d.lower() and "final checker" in d.lower() for d in form_cross["disclosures"]),
+            form_cross["disclosures"],
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
