@@ -156,7 +156,7 @@ def is_known_formula_span(expr: str) -> bool:
     return bool(_FORMULA_REL_OP_RE.search(clean) and any(ch.isdigit() or ch in "[]" for ch in clean))
 
 
-def canonical_note_key(note: str) -> str:
+def _formula_note_text(note: str) -> str:
     """Normalize away only known generated formula backticks and formula-adjacent periods for deduplication."""
     cleaned = " ".join(_BIDI_RE.sub("", str(note or "")).split()).strip()
     if not cleaned:
@@ -188,7 +188,11 @@ def canonical_note_key(note: str) -> str:
         cleaned = re.sub(r"\.\s+(?=\S)", " ", cleaned)
         if cleaned.endswith("."):
             cleaned = cleaned[:-1].strip()
-    return cleaned.casefold()
+    return cleaned
+
+
+def canonical_note_key(note: str) -> str:
+    return _formula_note_text(note).casefold()
 
 
 @dataclass
@@ -311,12 +315,43 @@ def source_locators(plan: dict[str, Any] | None) -> dict[str, str]:
             if task.get("id") and task.get("source_locator")}
 
 
+def _exported_formula_notes(exported_notes: dict[str, list[str]] | None) -> dict[str, dict[str, str]]:
+    """Index mobile spellings only where rendering removed formula delimiters."""
+    result: dict[str, dict[str, str]] = {}
+    if isinstance(exported_notes, dict):
+        for tid, originals in exported_notes.items():
+            if not isinstance(originals, list):
+                continue
+            for original in originals:
+                if isinstance(original, str) and "`" in original:
+                    mobile = _formula_note_text(original)
+                    if mobile.count("`") < original.count("`"):
+                        result.setdefault(tid, {})[mobile] = original
+    return result
+
+
+def _continues_formula_note(
+    previous: str, line: str, exported: dict[str, str], in_formula_block: bool
+) -> bool:
+    # Two-space prose can follow a short inline formula. Distinguish it
+    # from a separate handwritten note using the last published text.
+    if exported:
+        joined = _formula_note_text(f"{previous} {line}")
+        if any(original.startswith(joined) for original in exported):
+            return True
+    return bool(
+        in_formula_block and "`" not in line
+        and (line[:1].islower() or _FORMULA_CONT_WORD_RE.match(line) or MATH_UNICODE_RE.search(line))
+    )
+
+
 def parse_checklist_progress(
     text: str,
     *,
     labels: dict[str, str] | None = None,
     fmt: str = "auto",
     expected_sources: dict[str, str] | None = None,
+    exported_notes: dict[str, list[str]] | None = None,
 ) -> dict[str, Any]:
     """Parse revision, checked IDs in order, and inline student notes from a desktop or mobile checklist."""
     eff_labels = {**_DEFAULT_LABELS, **(labels or {})}
@@ -420,6 +455,7 @@ def parse_checklist_progress(
             _add_note(current, note)
     else:
         footer_headings = {eff_labels["sources"], eff_labels["marking_guides"]}
+        formulas = _exported_formula_notes(exported_notes)
         st = _MobileTaskState()
         for idx, line in enumerate(lines):
             if _BIDI_RE.sub("", line).strip() in footer_headings:
@@ -476,13 +512,9 @@ def parse_checklist_progress(
                     st.clear_mode()
                 elif (
                     st.mode == "note"
-                    and st.in_formula_block
                     and notes.get(st.current)
-                    and "`" not in note
-                    and (
-                        (note_stripped and note_stripped[0].islower())
-                        or _FORMULA_CONT_WORD_RE.match(note_stripped)
-                        or MATH_UNICODE_RE.search(note)
+                    and _continues_formula_note(
+                        notes[st.current][-1], note_stripped, formulas.get(st.current, {}), st.in_formula_block
                     )
                 ):
                     notes[st.current][-1] = f"{notes[st.current][-1]} {note_stripped}".strip()
@@ -515,7 +547,10 @@ def parse_checklist_progress(
                 continue
             # Any other non-indented line is a section/day heading ending the block.
             st.reset()
-        notes = {tid: [n for n in nlist if n] for tid, nlist in notes.items() if any(nlist)}
+        notes = {
+            tid: [formulas.get(tid, {}).get(_formula_note_text(n), n) for n in nlist if n]
+            for tid, nlist in notes.items() if any(nlist)
+        }
 
     return {
         "format": detected,
@@ -880,7 +915,9 @@ def reconcile_module_progress(
             ms_checked = parse_essential_milestone_checked(raw)
             if ms_checked is not None:
                 milestone_states.append(ms_checked)
-            parsed = parse_checklist_progress(raw, expected_sources=sources)
+            parsed = parse_checklist_progress(
+                raw, expected_sources=sources, exported_notes=prog_doc.get("exported_notes")
+            )
             translate = legacy_id if path.name in {"STUDY_CHECKLIST.md", "STUDY_CHECKLIST_MOBILE.txt"} else saved_id
             file_tids = set(map(translate, parsed["task_ids"]))
             on_disk_task_ids.update(file_tids)
@@ -1210,7 +1247,8 @@ def apply_import(
         if not path.is_file():
             raise FileNotFoundError(f"Checklist to import not found: {path}")
         parsed = parse_checklist_progress(
-            path.read_text(encoding="utf-8-sig"), labels=labels, expected_sources=sources
+            path.read_text(encoding="utf-8-sig"), labels=labels, expected_sources=sources,
+            exported_notes=progress_doc.get("exported_notes"),
         )
         parsed["source"] = path.name
         parsed_imports.append(parsed)

@@ -992,6 +992,8 @@ class TestMobileProgressNotesAndRepeatedRepublish(unittest.TestCase):
             ]
             for task, note_txt in zip(plan["tasks"], edge_notes):
                 task["notes"] = [note_txt]
+            mixed_note = "Check `⟨u, v⟩ = 0` and keep literal `v2.0` tag intact."
+            plan["tasks"][0]["notes"].append(mixed_note)
             # Also add a short-formula-before-comma note and comma-split overlong formula on T03.
             plan["tasks"][2]["notes"].append(f"For `{FORMULA_ALPHA}`, prove `{FORMULA_NORM}`.")
             plan["tasks"][2]["notes"].append("Verify `A = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]`.")
@@ -1012,6 +1014,12 @@ class TestMobileProgressNotesAndRepeatedRepublish(unittest.TestCase):
             self.assertNotIn("\n  , prove", mob1)
             self.assertNotIn("\n    , 13]", mob1)
 
+            self.assertIn("  Note — Check ⟨u, v⟩ = 0\n  and keep literal `v2.0` tag intact.", mob1)
+            subject_state.atomic_write_json(base / "planning/study-plan.json", plan)
+            progress.apply_import(root)
+            imported = progress.load_progress(base)["notes"]["T01"]
+            self.assertEqual(imported, [edge_notes[0], mixed_note])
+
             # Republish twice: zero note duplication or "Note — Note —" corruption.
             checklist.publish_module_outputs(root, module_name="Applied Mathematics", study_plan=plan, synthesis_products=products)
             checklist.publish_module_outputs(root, module_name="Applied Mathematics", study_plan=plan, synthesis_products=products)
@@ -1019,6 +1027,9 @@ class TestMobileProgressNotesAndRepeatedRepublish(unittest.TestCase):
             mob3 = (root / "Applied Mathematics plan mobile.txt").read_text(encoding="utf-8")
             self.assertNotIn("Note — Note —", plan3)
             self.assertNotIn("Note — Note —", mob3)
+            for body in (plan3, mob3):
+                self.assertEqual(body.count("⟨u, v⟩"), 1)
+                self.assertEqual(body.count("`v2.0`"), 1)
             self.assertEqual(plan3.count("Cauchy-Schwarz inequality"), 1)
             self.assertEqual(plan3.count("Vérifier `A = [[2, 1], [1, 2]]`"), 1)
             self.assertEqual(plan3.count("using Cauchy-Schwarz."), 1)
