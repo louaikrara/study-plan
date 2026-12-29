@@ -7,7 +7,7 @@ import json
 import re
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 try:
     from scripts import markdown_lint, subject_state
@@ -24,11 +24,13 @@ ROLES: tuple[str, ...] = (
     "reviewer",
     "final_checker",
 )
+PLANNER_ROLE = "planner"
 ROLE_LABELS: dict[str, str] = {
     "course_reader": "Course reader",
     "td_tp_reader": "TD/TP reader",
     "exam_reader": "Exam reader",
     "difficult_scan": "Difficult scan reader",
+    "planner": "Fresh planner",
     "reviewer": "Independent reviewer",
     "final_checker": "Final checker",
 }
@@ -36,7 +38,14 @@ ROLE_DESCRIPTIONS: dict[str, str] = {
     "course_reader": "Reads course materials to map topics, prerequisites, explanations, and page ranges.",
     "td_tp_reader": "Reads TD and TP sheets to map exercises, subparts, targeted skills, and locators.",
     "exam_reader": "Reads past exams and corrections to extract question types, variants, and citations.",
-    "difficult_scan": "Reads difficult or handwritten exam scans that need visual support.",
+    "difficult_scan": (
+        "Reads difficult, scanned, handwritten, or diagram-heavy sources "
+        "(course, TD, TP, exam, correction) that need visual support."
+    ),
+    "planner": (
+        "Drafts the study plan in a fresh context from the compact planning brief; "
+        "matches the main agent's exact model and thinking effort by default unless explicitly overridden."
+    ),
     "reviewer": "Independently reviews the draft study plan, priorities, recurrence, and references.",
     "final_checker": "Runs the final verification check on staged deliverables.",
 }
@@ -49,8 +58,65 @@ APPROVAL_STAGES: tuple[str, ...] = (
     "checklists",
 )
 _COST_TIER_ORDER: dict[str, int] = {"low": 0, "medium": 1, "high": 2}
+_REASONING_TIER_ORDER: dict[str, int] = {
+    "low": 0,
+    "medium": 1,
+    "high": 2,
+    "xhigh": 3,
+    "max": 3,
+}
+_EXTRACTION_TIER_ORDER: dict[str, int] = {"low": 0, "medium": 1, "high": 2}
+_EFFORT_ALIASES: dict[str, str] = {
+    "x-high": "xhigh",
+    "x_high": "xhigh",
+    "extra_high": "xhigh",
+    "extra high": "xhigh",
+    "x high": "xhigh",
+    "extra-high": "xhigh",
+    "maximum": "max",
+}
+_EFFORT_LADDER_RANK: dict[str, int] = {
+    "minimal": 0,
+    "low": 1,
+    "medium": 2,
+    "high": 3,
+    "xhigh": 4,
+    "max": 4,
+}
+ROLE_TARGET_EFFORTS: dict[str, str] = {
+    "course_reader": "medium",
+    "td_tp_reader": "medium",
+    "exam_reader": "high",
+    "difficult_scan": "high",
+    "reviewer": "high",
+    "final_checker": "medium",
+}
 _EXAM_ROLES = frozenset({"exam", "correction"})
 _TD_TP_ROLES = frozenset({"td", "tp"})
+_VISUAL_CLASSIFICATIONS = frozenset({
+    "scanned",
+    "scan",
+    "ordinary_scan",
+    "handwritten",
+    "dense_handwritten",
+    "scanned_handwritten",
+    "scanned_or_handwritten",
+    "diagram_heavy",
+    "diagram",
+    "diagrams",
+    "mixed",
+    "image",
+    "image_heavy",
+    "photo",
+})
+
+
+class _InventoryRoleStatus(NamedTuple):
+    has_courses: bool
+    has_td_tp: bool
+    has_exams: bool
+    needs_visual: bool
+    non_exam_visual: bool
 _GENERIC_FOLDER_NAMES = frozenset({
     "tmp",
     "temp",
@@ -168,52 +234,78 @@ def infer_module_name(
     return (None, None, [])
 
 
+def _entry_needs_visual_escalation(entry: dict[str, Any]) -> bool:
+    if entry.get("needs_visual_escalation") is True:
+        return True
+    if entry.get("needs_visual_escalation") is False:
+        return False
+    if (
+        entry.get("needs_vision") is True
+        or entry.get("scanned") is True
+        or entry.get("handwritten") is True
+        or entry.get("diagram_heavy") is True
+    ):
+        return True
+    for field in ("classification", "doc_class", "content_class"):
+        raw = entry.get(field)
+        if isinstance(raw, str):
+            norm = raw.strip().casefold().replace("-", "_").replace(" ", "_").replace("/", "_")
+            if norm in _VISUAL_CLASSIFICATIONS:
+                return True
+    return entry.get("file_type") == "image"
+
+
 def _inventory_role_status(
     inventory: dict[str, Any] | None,
     profile: dict[str, Any],
-) -> tuple[bool, bool, bool, bool]:
-    """Return (has_courses, has_td_tp, has_exams, needs_visual_escalation)."""
+) -> _InventoryRoleStatus:
+    """Return role presence and visual-escalation flags from inventory and profile."""
     explicit_no_exams = profile.get("has_exams") is False or profile.get("no_previous_exams") is True
     files = (inventory or {}).get("files") if isinstance(inventory, dict) else None
     if not isinstance(files, dict) or not files:
         has_exams = False if explicit_no_exams else bool(profile.get("has_exams", False))
-        needs_visual = False if not has_exams else bool(profile.get("needs_visual_escalation", False))
-        return (True, True, has_exams, needs_visual)
+        needs_visual = bool(profile.get("needs_visual_escalation", False))
+        non_exam_visual = needs_visual and not has_exams
+        return _InventoryRoleStatus(True, True, has_exams, needs_visual, non_exam_visual)
 
     has_course_file = False
     has_td_tp_file = False
     has_ambiguous = False
     exam_entries: list[dict[str, Any]] = []
+    non_exam_entries: list[dict[str, Any]] = []
     for entry in files.values():
         if not isinstance(entry, dict):
             continue
+        if entry.get("excluded") is True:
+            continue
         role = entry.get("role")
+        if role == "exclude":
+            continue
         if role == "course":
             has_course_file = True
+            non_exam_entries.append(entry)
         elif role in _TD_TP_ROLES:
             has_td_tp_file = True
+            non_exam_entries.append(entry)
         elif role in _EXAM_ROLES:
             exam_entries.append(entry)
         elif role == "ambiguous" or entry.get("role_ambiguous") is True:
             has_ambiguous = True
+            non_exam_entries.append(entry)
 
     has_courses = has_course_file or has_ambiguous
     has_td_tp = has_td_tp_file or has_ambiguous
+    non_exam_visual = any(_entry_needs_visual_escalation(entry) for entry in non_exam_entries)
 
     if explicit_no_exams or not exam_entries:
-        return (has_courses, has_td_tp, False, False)
+        return _InventoryRoleStatus(has_courses, has_td_tp, False, non_exam_visual, non_exam_visual)
 
-    needs_visual = False
-    for entry in exam_entries:
-        if entry.get("needs_visual_escalation") is True:
-            needs_visual = True
-            break
-        if entry.get("needs_visual_escalation") is False:
-            continue
-        if entry.get("file_type") == "image":
-            needs_visual = True
-            break
-    return (has_courses, has_td_tp, True, needs_visual)
+    exam_visual = any(_entry_needs_visual_escalation(entry) for entry in exam_entries)
+    return _InventoryRoleStatus(has_courses, has_td_tp, True, non_exam_visual or exam_visual, non_exam_visual)
+
+
+def _stale_roles_without_exams(non_exam_visual: bool) -> tuple[str, ...]:
+    return ("exam_reader",) if non_exam_visual else ("exam_reader", "difficult_scan")
 
 
 def _applicable_roles(
@@ -230,11 +322,24 @@ def _applicable_roles(
         roles.append("td_tp_reader")
     if has_exams:
         roles.append("exam_reader")
-        if needs_visual:
-            roles.append("difficult_scan")
+    if needs_visual:
+        roles.append("difficult_scan")
     roles.append("reviewer")
     roles.append("final_checker")
     return roles
+
+
+def _normalize_tier(value: Any, allowed: dict[str, int]) -> str | None:
+    if not isinstance(value, str):
+        return None
+    norm = value.strip().casefold()
+    return norm if norm in allowed else None
+
+
+def _normalize_context_window(value: Any) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value if value > 0 else None
 
 
 def _build_model_catalog(capabilities: dict[str, Any]) -> list[dict[str, Any]]:
@@ -248,39 +353,141 @@ def _build_model_catalog(capabilities: dict[str, Any]) -> list[dict[str, Any]]:
         efforts = [str(e) for e in (raw.get("supported_efforts") or [])]
         model_id = str(raw.get("model_id", ""))
         display_name = str(raw.get("display_name") or model_id)
+        cost_tier = _normalize_tier(raw.get("cost_tier"), _COST_TIER_ORDER)
+        reasoning_tier = _normalize_tier(normalize_effort_label(str(raw.get("reasoning_tier"))), _REASONING_TIER_ORDER)
+        if reasoning_tier is None:
+            reasoning_tier = cost_tier
+        vision = raw.get("vision") if isinstance(raw.get("vision"), bool) else None
+        context_window = _normalize_context_window(raw.get("context_window"))
+        extraction_reliability = _normalize_tier(raw.get("extraction_reliability"), _EXTRACTION_TIER_ORDER)
         catalog.append({
             "provider": provider,
             "model_id": model_id,
             "display_name": display_name,
             "supported_efforts": efforts,
-            "vision": raw.get("vision"),
-            "cost_tier": raw.get("cost_tier"),
+            "reasoning_tier": reasoning_tier,
+            "vision": vision,
+            "context_window": context_window,
+            "extraction_reliability": extraction_reliability,
+            "cost_tier": cost_tier,
             "price": raw.get("price"),
             "available": bool(raw.get("available", True)),
             "requires_sharing_consent": bool(main_provider and provider != main_provider),
+            "new_spending_required": bool(raw.get("new_spending_required")),
             "supports_cancellation": raw.get("supports_cancellation"),
         })
     return catalog
 
 
-def _pick_effort(entry: dict[str, Any] | None, preference: str) -> str | None:
+def normalize_effort_label(value: str) -> str:
+    cleaned = value.strip().casefold()
+    return _EFFORT_ALIASES.get(cleaned, cleaned)
+
+
+def reasoning_rank(value: Any) -> int:
+    return _REASONING_TIER_ORDER.get(normalize_effort_label(str(value)), -1)
+
+
+def effort_rank(value: Any) -> int:
+    return _EFFORT_LADDER_RANK.get(normalize_effort_label(str(value)), -1)
+
+
+def efforts_equal(first: Any, second: Any) -> bool:
+    if first is None and second is None:
+        return True
+    if first is None or second is None:
+        return False
+    return normalize_effort_label(str(first)) == normalize_effort_label(str(second))
+
+
+def match_supported_effort(supported_efforts: list[str], requested_effort: str) -> str | None:
+    norm_req = normalize_effort_label(str(requested_effort))
+    return next((s for s in supported_efforts if normalize_effort_label(s) == norm_req), None)
+
+
+def requires_new_spending(pair: dict[str, Any], provider_entry: dict[str, Any] | None = None) -> bool:
+    return bool(pair.get("new_spending_required") or (provider_entry and provider_entry.get("new_spending_required")))
+
+
+def _normalize_effort_label(value: str) -> str:
+    return normalize_effort_label(value)
+
+
+def _match_effort(entry: dict[str, Any] | None, requested: str) -> tuple[str | None, str | None]:
+    """Match requested effort by normalized label or deterministic ladder fallback."""
     if entry is None:
-        return None
-    efforts = entry.get("supported_efforts") or []
+        return (None, None)
+    efforts = [str(e) for e in (entry.get("supported_efforts") or []) if str(e).strip()]
+    display = entry.get("display_name") or entry.get("model_id") or "model"
     if not efforts:
-        return None
-    if preference == "low":
-        return str(efforts[0])
-    if preference == "high":
-        return str(efforts[-1])
-    return str(efforts[len(efforts) // 2])
+        return (
+            None,
+            f"Model '{display}' does not report supported efforts; using provider default for requested '{requested}' effort.",
+        )
+
+    target_norm = _normalize_effort_label(requested)
+    for raw in efforts:
+        if _normalize_effort_label(raw) == target_norm:
+            return (raw, None)
+
+    target_rank = _EFFORT_LADDER_RANK.get(target_norm)
+    ranked: list[tuple[int, int, str]] = []
+    for idx, raw in enumerate(efforts):
+        rank = _EFFORT_LADDER_RANK.get(_normalize_effort_label(raw))
+        if rank is not None:
+            ranked.append((rank, idx, raw))
+
+    if target_rank is None or not ranked:
+        return (
+            None,
+            f"Model '{display}' supported efforts {efforts} do not match '{requested}'; using provider default.",
+        )
+
+    chosen: str | None = None
+    same_rank = [item for item in ranked if item[0] == target_rank]
+    if same_rank:
+        chosen = same_rank[0][2]
+    elif target_rank >= _EFFORT_LADDER_RANK["high"]:
+        higher = [item for item in ranked if item[0] > target_rank]
+        if higher:
+            chosen = min(higher, key=lambda item: (item[0] - target_rank, item[1]))[2]
+        else:
+            lower = [item for item in ranked if item[0] < target_rank]
+            if lower:
+                chosen = min(lower, key=lambda item: (target_rank - item[0], item[1]))[2]
+    else:
+        chosen = min(
+            ranked,
+            key=lambda item: (abs(item[0] - target_rank), 0 if item[0] > target_rank else 1, item[1]),
+        )[2]
+
+    if chosen is None:
+        return (
+            None,
+            f"Model '{display}' supported efforts {efforts} do not match '{requested}'; using provider default.",
+        )
+    return (
+        chosen,
+        f"Requested effort '{requested}' is not listed for '{display}'; selected '{chosen}'.",
+    )
 
 
-def _tier_rank(entry: dict[str, Any], *, high_first: bool = False) -> tuple[int, int]:
-    tier = entry.get("cost_tier")
-    if isinstance(tier, str) and tier in _COST_TIER_ORDER:
-        val = _COST_TIER_ORDER[tier]
-        return (0, -val if high_first else val)
+def _tier_rank(
+    entry: dict[str, Any],
+    field: str = "cost_tier",
+    order: dict[str, int] = _COST_TIER_ORDER,
+) -> tuple[int, int]:
+    tier = entry.get(field)
+    if isinstance(tier, str) and tier in order:
+        val = order[tier]
+        return (0, val if field == "cost_tier" else -val)
+    return (1, 0)
+
+
+def _context_rank(entry: dict[str, Any]) -> tuple[int, int]:
+    ctx = entry.get("context_window")
+    if isinstance(ctx, int) and not isinstance(ctx, bool) and ctx > 0:
+        return (0, -ctx)
     return (1, 0)
 
 
@@ -299,8 +506,9 @@ def _format_role_pair(entry: dict[str, Any] | None, effort: str | None) -> dict[
 def _select_candidate(
     pool: list[dict[str, Any]],
     *,
-    high_first: bool = False,
+    role: str = "course_reader",
     require_vision: bool = False,
+    prefer_vision: bool = False,
     prefer_different_from: str | None = None,
     same_provider_first: bool = True,
 ) -> dict[str, Any] | None:
@@ -310,12 +518,30 @@ def _select_candidate(
     if not candidates:
         return None
 
-    def sort_key(item: tuple[int, dict[str, Any]]) -> tuple[int, int, int, int, int]:
+    def sort_key(item: tuple[int, dict[str, Any]]) -> tuple[Any, ...]:
         idx, entry = item
         consent_penalty = 1 if (same_provider_first and entry["requires_sharing_consent"]) else 0
+        vision_penalty = 0 if (not prefer_vision or entry.get("vision") is True) else 1
         same_model_penalty = 1 if (prefer_different_from and entry["model_id"] == prefer_different_from) else 0
-        tier_unknown, tier_val = _tier_rank(entry, high_first=high_first)
-        return (consent_penalty, same_model_penalty, tier_unknown, tier_val, idx)
+        reasoning_key = _tier_rank(entry, "reasoning_tier", _REASONING_TIER_ORDER)
+        extraction_key = _tier_rank(entry, "extraction_reliability", _EXTRACTION_TIER_ORDER)
+        context_key = _context_rank(entry)
+        cost_key = _tier_rank(entry, "cost_tier", _COST_TIER_ORDER)
+
+        if role in {"exam_reader", "difficult_scan"}:
+            return (consent_penalty, vision_penalty, reasoning_key, extraction_key, context_key, cost_key, idx)
+        if role == "reviewer":
+            return (
+                consent_penalty,
+                vision_penalty,
+                reasoning_key,
+                same_model_penalty,
+                context_key,
+                extraction_key,
+                cost_key,
+                idx,
+            )
+        return (consent_penalty, vision_penalty, extraction_key, context_key, cost_key, reasoning_key, idx)
 
     return min(enumerate(candidates), key=sort_key)[1]
 
@@ -323,33 +549,128 @@ def _select_candidate(
 def _suggest_roles(
     catalog: list[dict[str, Any]],
     applicable_roles: list[str],
-) -> tuple[dict[str, dict[str, Any] | None], list[str]]:
+) -> tuple[dict[str, dict[str, Any] | None], list[str], list[str]]:
     """Suggest an independent supported model name and effort for each applicable role."""
     suggestions: dict[str, dict[str, Any] | None] = {}
     extra_limits: list[str] = []
+    disclosures: list[str] = []
 
-    reader_choice = _select_candidate(catalog, high_first=False)
-    for reader_role in ("course_reader", "td_tp_reader", "exam_reader"):
-        if reader_role in applicable_roles:
-            suggestions[reader_role] = _format_role_pair(reader_choice, _pick_effort(reader_choice, "low"))
+    def add_disclosure(message: str) -> None:
+        if message not in disclosures:
+            disclosures.append(message)
+
+    def assign(role: str, choice: dict[str, Any] | None) -> None:
+        target = ROLE_TARGET_EFFORTS[role]
+        effort, effort_note = _match_effort(choice, target)
+        pair = _format_role_pair(choice, effort)
+        if pair is not None and effort_note:
+            pair["effort_disclosure"] = effort_note
+        suggestions[role] = pair
+        if effort_note:
+            add_disclosure(effort_note)
+
+    course_choice = _select_candidate(catalog, role="course_reader")
+    if "course_reader" in applicable_roles:
+        assign("course_reader", course_choice)
+
+    td_tp_choice = _select_candidate(catalog, role="td_tp_reader")
+    if "td_tp_reader" in applicable_roles:
+        assign("td_tp_reader", td_tp_choice)
+
+    exam_choice: dict[str, Any] | None = None
+    if "exam_reader" in applicable_roles:
+        exam_choice = _select_candidate(catalog, role="exam_reader")
+        assign("exam_reader", exam_choice)
 
     if "difficult_scan" in applicable_roles:
-        scan_choice = _select_candidate(catalog, high_first=False, require_vision=True)
-        suggestions["difficult_scan"] = _format_role_pair(scan_choice, _pick_effort(scan_choice, "medium"))
+        scan_choice = _select_candidate(catalog, role="difficult_scan", require_vision=True)
+        assign("difficult_scan", scan_choice)
         if scan_choice is None:
             extra_limits.append("no_vision_model_available")
+            add_disclosure(
+                "No vision-capable model is available for Difficult scan reader; "
+                "affected scanned, handwritten, or diagram-heavy sources will be surfaced as evidence gaps."
+            )
 
-    reviewer_choice = _select_candidate(
-        catalog,
-        high_first=True,
-        prefer_different_from=reader_choice["model_id"] if reader_choice else None,
-    )
+    ref_model = (exam_choice or course_choice or td_tp_choice)
     if "reviewer" in applicable_roles:
-        suggestions["reviewer"] = _format_role_pair(reviewer_choice, _pick_effort(reviewer_choice, "medium"))
-    if "final_checker" in applicable_roles:
-        suggestions["final_checker"] = _format_role_pair(reviewer_choice, _pick_effort(reviewer_choice, "medium"))
+        reviewer_choice = _select_candidate(
+            catalog,
+            role="reviewer",
+            prefer_different_from=ref_model["model_id"] if ref_model else None,
+        )
+        assign("reviewer", reviewer_choice)
 
-    return (suggestions, extra_limits)
+    if "final_checker" in applicable_roles:
+        checker_choice = _select_candidate(catalog, role="final_checker", prefer_vision=True)
+        assign("final_checker", checker_choice)
+        if checker_choice is None or checker_choice.get("vision") is not True:
+            extra_limits.append("final_checker_manual_preview_required")
+            fc_pair = suggestions.get("final_checker")
+            if fc_pair is not None:
+                fc_pair["manual_preview_check_required"] = True
+                effort_desc = (
+                    f"{fc_pair['effort']} effort" if fc_pair.get("effort") else "provider default effort"
+                )
+                has_cross_provider_vision = any(
+                    e["available"] and e.get("vision") is True and e.get("requires_sharing_consent")
+                    for e in catalog
+                )
+                if has_cross_provider_vision:
+                    add_disclosure(
+                        "No same-provider vision-capable model was selected for Final checker "
+                        "(a vision model exists on another provider requiring sharing consent); "
+                        f"assigned the best same-provider non-vision candidate at {effort_desc} "
+                        "— manual preview check is required."
+                    )
+                else:
+                    add_disclosure(
+                        "No vision-capable model is available for Final checker; "
+                        f"assigned the best non-vision candidate at {effort_desc} "
+                        "— manual preview check is required."
+                    )
+            else:
+                add_disclosure(
+                    "No vision-capable model is available for Final checker; "
+                    "manual preview check is required."
+                )
+
+    return (suggestions, extra_limits, disclosures)
+
+
+def _planner_matches_main_agent(pair: dict[str, Any], main_agent: dict[str, Any] | None) -> bool:
+    if not isinstance(main_agent, dict):
+        return False
+    main_prov = str(main_agent.get("provider") or "").strip()
+    main_model = str(main_agent.get("model_id") or "").strip()
+    main_effort = main_agent.get("effort") if "effort" in main_agent else main_agent.get("requested_effort")
+    if not main_prov or not main_model:
+        return False
+    if str(pair.get("provider") or "").strip() != main_prov:
+        return False
+    if str(pair.get("model_id") or "").strip() != main_model:
+        return False
+    return efforts_equal(pair.get("effort"), main_effort)
+
+
+def _default_planner_suggestion(capabilities: dict[str, Any]) -> dict[str, Any] | None:
+    """Mirror the main orchestrator's exact model and thinking effort without downgrading."""
+    main = capabilities.get("main_agent") if isinstance(capabilities.get("main_agent"), dict) else {}
+    provider = str(main.get("provider") or "").strip()
+    model_id = str(main.get("model_id") or "").strip()
+    if not provider or not model_id:
+        return None
+    display_name = str(main.get("display_name") or model_id)
+    effort = main.get("effort") if "effort" in main else main.get("requested_effort")
+    return {
+        "provider": provider,
+        "model_id": model_id,
+        "display_name": display_name,
+        "effort": effort,
+        "requires_sharing_consent": False,
+        "matches_main_agent": True,
+        "overridden": False,
+    }
 
 
 def _format_pair_display(pair: dict[str, Any] | None) -> str:
@@ -359,6 +680,109 @@ def _format_pair_display(pair: dict[str, Any] | None) -> str:
     effort = pair.get("effort")
     effort_text = str(effort) if effort else "provider default"
     return f"{name} {effort_text}"
+
+
+def _build_role_assignment_table(
+    *,
+    applicable_roles: list[str],
+    suggested_roles: dict[str, dict[str, Any] | None],
+    settled_roles: dict[str, Any],
+    read_only_roles: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Build ordered rows for the compact intake role-assignment table."""
+    main_row = next((r for r in read_only_roles if r.get("role") == "main_agent"), None)
+    planner_ro = next((r for r in read_only_roles if r.get("role") == "fresh_planner"), None)
+    planner_defaults_to_main = bool(settled_roles and not isinstance(settled_roles.get(PLANNER_ROLE), dict))
+    rows: list[dict[str, Any]] = []
+
+    if main_row is not None:
+        main_effort = main_row.get("requested_effort") or main_row.get("observed_effort")
+        rows.append({
+            "role": "main_agent",
+            "label": "Main orchestrator",
+            "target_effort": str(main_effort) if main_effort else "unreported",
+            "suggested_model": main_row.get("display_name") or main_row.get("model_id"),
+            "suggested_effort": main_row.get("observed_effort") or main_row.get("requested_effort"),
+            "provider": main_row.get("provider"),
+            "read_only": True,
+            "status": "read_only",
+            "description": "Current session orchestrator (read-only).",
+        })
+
+    def append_role_row(role: str) -> None:
+        settled = settled_roles.get(role) if isinstance(settled_roles.get(role), dict) else None
+        sugg = suggested_roles.get(role)
+        is_planner = role == PLANNER_ROLE
+        if is_planner:
+            main_eff = (
+                (main_row.get("requested_effort") or main_row.get("observed_effort"))
+                if main_row is not None
+                else None
+            )
+            target_effort = str(main_eff) if main_eff else "unreported"
+        else:
+            target_effort = ROLE_TARGET_EFFORTS[role]
+
+        source: dict[str, Any] | None = None
+        status = "missing"
+        if settled is not None:
+            source = settled
+            status = "overridden" if (is_planner and settled.get("overridden")) else "settled"
+        elif isinstance(sugg, dict):
+            source = sugg
+            status = "default" if (is_planner and planner_defaults_to_main) else "suggested"
+        elif is_planner and planner_ro is not None:
+            source = planner_ro
+            status = "default" if planner_defaults_to_main else "suggested"
+
+        eff: Any = None
+        if source is not None:
+            eff = (
+                source.get("effort")
+                if "effort" in source
+                else (source.get("requested_effort") or source.get("observed_effort"))
+            )
+        rows.append({
+            "role": role,
+            "label": ROLE_LABELS[role],
+            "target_effort": target_effort,
+            "suggested_model": (source.get("display_name") or source.get("model_id")) if source else None,
+            "suggested_effort": eff,
+            "provider": source.get("provider") if source else None,
+            "read_only": False,
+            "status": status,
+            "description": ROLE_DESCRIPTIONS[role],
+        })
+
+    planner_present = (
+        isinstance(settled_roles.get(PLANNER_ROLE), dict)
+        or isinstance(suggested_roles.get(PLANNER_ROLE), dict)
+        or planner_ro is not None
+    )
+    for role in ROLES:
+        if role == "reviewer" and planner_present:
+            append_role_row(PLANNER_ROLE)
+        if role in applicable_roles:
+            append_role_row(role)
+    return rows
+
+
+def _format_table_model_cell(row: dict[str, Any]) -> str:
+    model = row.get("suggested_model")
+    if not model:
+        return "none available"
+    effort = row.get("suggested_effort")
+    effort_text = str(effort) if effort else "provider default"
+    status = row.get("status")
+    if status == "read_only":
+        return f"{model} ({effort_text}, read-only)"
+    if status == "settled":
+        return f"{model} ({effort_text}, settled)"
+    if status == "overridden":
+        return f"{model} ({effort_text}, overridden)"
+    if status == "default":
+        return f"{model} ({effort_text}, matches main)"
+    return f"{model} ({effort_text})"
 
 
 def _build_read_only_roles(capabilities: dict[str, Any]) -> tuple[list[dict[str, Any]], list[str]]:
@@ -552,7 +976,7 @@ def build_intake_form(
     inferred_name, name_source, name_conflict_candidates = infer_module_name(
         root, prof, inventory, saved_state=state
     )
-    has_courses, has_td_tp, has_exams, needs_visual = _inventory_role_status(inventory, prof)
+    has_courses, has_td_tp, has_exams, needs_visual, non_exam_visual = _inventory_role_status(inventory, prof)
     applicable_roles = _applicable_roles(
         has_courses=has_courses,
         has_td_tp=has_td_tp,
@@ -561,7 +985,9 @@ def build_intake_form(
     )
     promised_future_exams = bool(prof.get("promised_future_exams", False))
     catalog = _build_model_catalog(capabilities)
-    suggested_roles, sugg_limits = _suggest_roles(catalog, applicable_roles)
+    suggested_roles, sugg_limits, sugg_disclosures = _suggest_roles(catalog, applicable_roles)
+    planner_suggestion = _default_planner_suggestion(capabilities)
+    suggested_roles[PLANNER_ROLE] = planner_suggestion
     read_only_roles, base_limits = _build_read_only_roles(capabilities)
     limitations = _host_limitations(capabilities, [*base_limits, *sugg_limits])
 
@@ -576,7 +1002,7 @@ def build_intake_form(
         suppressed.append({"key": key, "reason": reason})
 
     reused_keys: list[str] = []
-    disclosures: list[str] = []
+    disclosures: list[str] = list(sugg_disclosures)
     legacy_lang = markdown_lint.resolve_legacy_language(
         prof.get("output_language"),
         prof.get("language_mix_instructions"),
@@ -703,11 +1129,14 @@ def build_intake_form(
             required=True,
         ))
 
-    # Agent roles: explain each applicable role and suggest a supported model + effort.
+    # Agent roles: compact role-assignment table + single numbered accept/override question.
+    pending_roles: list[str] = []
     for role in ROLES:
         if role not in applicable_roles:
-            if role in {"exam_reader", "difficult_scan"}:
-                reason = "no_previous_exams" if not has_exams else "no_visual_escalation"
+            if role == "exam_reader":
+                reason = "no_previous_exams"
+            elif role == "difficult_scan":
+                reason = "no_visual_escalation"
             elif role == "course_reader":
                 reason = "no_course_materials"
             else:
@@ -717,17 +1146,41 @@ def build_intake_form(
         if isinstance(settled_roles.get(role), dict):
             record_reused(f"role_{role}")
             continue
-        sugg = suggested_roles.get(role)
-        sugg_display = _format_pair_display(sugg) if sugg is not None else None
+        pending_roles.append(role)
+
+    if isinstance(settled_roles.get(PLANNER_ROLE), dict):
+        record_reused(f"role_{PLANNER_ROLE}")
+    elif settled_roles:
+        record_suppressed(f"role_{PLANNER_ROLE}", "defaults_to_main_agent")
+    elif planner_suggestion is not None:
+        pending_roles.append(PLANNER_ROLE)
+
+    role_assignment_table = _build_role_assignment_table(
+        applicable_roles=applicable_roles,
+        suggested_roles=suggested_roles,
+        settled_roles=settled_roles,
+        read_only_roles=read_only_roles,
+    )
+    if pending_roles:
+        any_missing_suggestion = any(suggested_roles.get(role) is None for role in pending_roles)
+        editable_roles = [r["role"] for r in role_assignment_table if not r.get("read_only")]
         questions.append(_make_question(
-            key=f"role_{role}",
+            key="role_assignments",
             section="Agent roles",
-            prompt=f"{ROLE_LABELS[role]} — {ROLE_DESCRIPTIONS[role]}",
-            kind="model_effort",
-            default=sugg_display,
-            required=(sugg is None),
-            role=role,
-            description=ROLE_DESCRIPTIONS[role],
+            prompt=(
+                "Accept all suggested role assignments or override roles on one line "
+                "(e.g. `exam_reader: ModelX high, reviewer: ModelY high`)."
+            ),
+            kind="role_assignments",
+            options=_choice_options([
+                ("A", "Accept all suggested roles", "accept_suggested"),
+            ], default_value=None if any_missing_suggestion else "accept_suggested"),
+            default=None if any_missing_suggestion else "accept_suggested",
+            required=any_missing_suggestion,
+            meta={
+                "pending_roles": pending_roles,
+                "editable_roles": editable_roles,
+            },
         ))
 
     if effective_cap >= 1:
@@ -922,7 +1375,11 @@ def build_intake_form(
 
     conditional_exam_settings: list[str] = []
     if not has_exams and promised_future_exams:
-        conditional_exam_settings = ["role_exam_reader", "role_difficult_scan", "instructor_continuity"]
+        conditional_exam_settings = (
+            ["role_exam_reader", "instructor_continuity"]
+            if non_exam_visual
+            else ["role_exam_reader", "role_difficult_scan", "instructor_continuity"]
+        )
 
     form: dict[str, Any] = {
         "schema_version": subject_state.SCHEMA_VERSION,
@@ -933,10 +1390,12 @@ def build_intake_form(
         "has_td_tp": has_td_tp,
         "has_exams": has_exams,
         "needs_visual_escalation": needs_visual,
+        "non_exam_visual_escalation": non_exam_visual,
         "promised_future_exams": promised_future_exams,
         "conditional_exam_settings": conditional_exam_settings,
         "applicable_roles": applicable_roles,
         "suggested_roles": suggested_roles,
+        "role_assignment_table": role_assignment_table,
         "read_only_roles": read_only_roles,
         "model_catalog": catalog,
         "questions": ordered,
@@ -956,24 +1415,15 @@ def build_intake_form(
 
 
 def render_intake_form(form: dict[str, Any]) -> str:
-    """Render the single numbered intake form with names-and-efforts-only model table."""
+    """Render the single numbered intake form with compact role-assignment table."""
     lines: list[str] = []
     if form.get("inferred_module_name"):
         lines.append(
             f"**Module** — {form['inferred_module_name']} (inferred from {form.get('module_name_source') or 'metadata'})"
         )
     for role in form.get("read_only_roles") or []:
-        if role["role"] == "main_agent":
-            effort = role.get("observed_effort") or "unreported"
-            lines.append(
-                f"**{role['label']}** — {role['display_name']} (effort: {effort}, {role['status_label']})"
-            )
-        else:
-            lines.append(
-                f"**{role['label']}** — {role['display_name']} ({role['status_label']})"
-            )
-            if role.get("disclosed_limitation"):
-                lines.append(f"  Limitation: {role['disclosed_limitation']}")
+        if role["role"] != "main_agent" and role.get("disclosed_limitation"):
+            lines.append(f"Limitation ({role['label']}): {role['disclosed_limitation']}")
 
     available_models = [entry for entry in (form.get("model_catalog") or []) if entry.get("available")]
     if available_models:
@@ -984,6 +1434,22 @@ def render_intake_form(form: dict[str, Any]) -> str:
             efforts = ", ".join(entry["supported_efforts"]) if entry.get("supported_efforts") else "provider default"
             lines.append(f"| {entry['display_name']} | {efforts} |")
 
+    role_table = form.get("role_assignment_table") or []
+    role_table_rendered = False
+
+    def append_role_table() -> None:
+        nonlocal role_table_rendered
+        if role_table_rendered or not role_table:
+            return
+        lines.append("| Role | Target effort | Suggested model | Provider |")
+        lines.append("| --- | --- | --- | --- |")
+        for row in role_table:
+            prov = row.get("provider") or "—"
+            lines.append(
+                f"| {row['label']} | {row['target_effort']} | {_format_table_model_cell(row)} | {prov} |"
+            )
+        role_table_rendered = True
+
     current_section: str | None = None
     for q in form.get("questions") or []:
         sec = q.get("section")
@@ -991,6 +1457,8 @@ def render_intake_form(form: dict[str, Any]) -> str:
             lines.append("")
             lines.append(f"**{sec}**")
             current_section = sec
+            if sec == "Agent roles":
+                append_role_table()
         opts = q.get("options") or []
         if opts:
             opt_parts = []
@@ -1005,6 +1473,11 @@ def render_intake_form(form: dict[str, Any]) -> str:
             elif q.get("required"):
                 default_note = " (required)"
             lines.append(f"**{q['number']}. {q['prompt']}**{default_note}")
+
+    if not role_table_rendered and role_table:
+        lines.append("")
+        lines.append("**Agent roles**")
+        append_role_table()
 
     if form.get("promised_future_exams"):
         lines.append("")
@@ -1037,6 +1510,26 @@ _PROMISED_EXAM_RE = re.compile(
     re.I,
 )
 _NUMBERED_CLAUSE_RE = re.compile(r"^(\d+)\s*[.):]?\s+(.+)$")
+_ROLE_ACCEPT_RE = re.compile(
+    r"^(?:a|all|ok|yes|defaults?|keep|accept_suggested|"
+    r"(?:accept|keep)(?:\s+(?:all|suggested|suggestions?|defaults?|roles?|assignments?))*)$",
+    re.I,
+)
+_ROLE_ACCEPT_EXCEPT_RE = re.compile(
+    r"^(?:accept|keep)\s+(?:all|defaults?|suggestions?|suggested(?:\s+roles?)?|all\s+suggested(?:\s+roles?)?)\s+except\s+",
+    re.I,
+)
+_NUMBERED_ROLE_ACCEPT_EXCEPT_RE = re.compile(
+    r"^\d+\s*[.):]?\s+(?:accept|keep)\s+(?:all|defaults?|suggestions?|suggested(?:\s+roles?)?|all\s+suggested(?:\s+roles?)?)\s+except\s+",
+    re.I,
+)
+_READ_ONLY_ROLE_ALIASES: frozenset[str] = frozenset({
+    "main_agent",
+    "main agent",
+    "main_orchestrator",
+    "main orchestrator",
+    "orchestrator",
+})
 _ROLE_NAME_ALIASES: dict[str, str] = {
     "course_reader": "course_reader",
     "course reader": "course_reader",
@@ -1044,22 +1537,60 @@ _ROLE_NAME_ALIASES: dict[str, str] = {
     "td_tp_reader": "td_tp_reader",
     "td/tp reader": "td_tp_reader",
     "td tp reader": "td_tp_reader",
+    "tdtp_reader": "td_tp_reader",
     "tdtp reader": "td_tp_reader",
     "td/tp": "td_tp_reader",
+    "tdtp": "td_tp_reader",
     "td reader": "td_tp_reader",
     "tp reader": "td_tp_reader",
     "exam_reader": "exam_reader",
     "exam reader": "exam_reader",
     "difficult_scan": "difficult_scan",
     "difficult scan": "difficult_scan",
+    "difficult_scan_reader": "difficult_scan",
+    "difficult scan reader": "difficult_scan",
     "scan reader": "difficult_scan",
     "scan": "difficult_scan",
+    "planner": "planner",
+    "fresh_planner": "planner",
+    "fresh planner": "planner",
     "reviewer": "reviewer",
+    "independent_reviewer": "reviewer",
     "independent reviewer": "reviewer",
     "final_checker": "final_checker",
     "final checker": "final_checker",
     "checker": "final_checker",
 }
+_ROLE_NAME_PATTERN = (
+    r"course[_\s]+reader|td[/_\s]?tp[_\s]+reader|td[/_\s]?tp|td[_\s]+reader|tp[_\s]+reader|"
+    r"exam[_\s]+reader|difficult[_\s]+scan(?:[_\s]+reader)?|scan[_\s]+reader|fresh[_\s]+planner|planner|"
+    r"independent[_\s]+reviewer|reviewer|final[_\s]+checker|checker|"
+    r"(?:course|scan)(?=\s*[:=])"
+)
+_ROLE_OVERRIDE_RE = re.compile(
+    rf"^(?:override\s+)?({_ROLE_NAME_PATTERN})(?:\s*[:=]\s*|\s+)(?:to\s+)?(.+)$",
+    re.I,
+)
+
+
+def _norm_role_token(raw: str) -> str:
+    return re.sub(r"\s+", " ", raw.strip().casefold())
+
+
+def _resolve_role_alias(raw: str) -> str | None:
+    return _ROLE_NAME_ALIASES.get(_norm_role_token(raw))
+
+
+def _match_role_override(text: str, catalog: list[dict[str, Any]]) -> tuple[str, Any] | None:
+    m_role = _ROLE_OVERRIDE_RE.match(text)
+    if not m_role:
+        return None
+    role_name = _resolve_role_alias(m_role.group(1))
+    if role_name is None:
+        return None
+    return (role_name, _parse_model_effort(m_role.group(2), catalog))
+
+
 _CLAUSE_PREFIX_RE = (
     r"(?:"
     r"\d+\s*(?:[.):]|\s)|"
@@ -1072,9 +1603,8 @@ _CLAUSE_PREFIX_RE = (
     r"scope(?:\s+topics?)?|topics?|exclusions?|exclud(?:e|ed)|exam\s+format|format|continuity|"
     r"mastered(?:\s+topics?)?|(?:i\s+)?already\s+(?:know|mastered|understand|learned|covered)|"
     r"override\s+|"
-    r"course[_\s]reader|td[/_\s]?tp[_\s]reader|td[/\s]tp|td[_\s]reader|tp[_\s]reader|"
-    r"exam[_\s]reader|difficult[_\s]scan|scan[_\s]reader|independent\s+reviewer|reviewer|final[_\s]checker|checker|"
-    r"fallbacks?|retries|retry\s+limit|workers?|max[_\s]workers|final\s+check(?:\s+policy)?|spending(?:\s+limit)?"
+    rf"{_ROLE_NAME_PATTERN}|"
+    r"fallbacks?|retries|retry\s+limit|workers?|max[_\s]workers|final\s+check(?:\s+policy)?|spending(?:\s+limit)?\b"
     r")"
 )
 _COMMA_SPLIT_RE = re.compile(rf",\s*(?={_CLAUSE_PREFIX_RE})", re.I)
@@ -1223,15 +1753,14 @@ def _parse_value_for_question(q: dict[str, Any], raw: str, catalog: list[dict[st
 def _split_reply_clauses(reply_text: str) -> tuple[list[str], bool]:
     text = reply_text.replace("\r\n", "\n").replace("\r", "\n").strip()
     apply_defaults = False
-    if _ACCEPT_EXCEPT_RE.search(text):
-        apply_defaults = True
-        text = _ACCEPT_EXCEPT_RE.sub("", text)
-
     clauses: list[str] = []
     for chunk in re.split(r"[\n;]+", text):
         chunk = chunk.strip()
         if not chunk:
             continue
+        if not _NUMBERED_ROLE_ACCEPT_EXCEPT_RE.match(chunk) and _ACCEPT_EXCEPT_RE.search(chunk):
+            apply_defaults = True
+            chunk = _ACCEPT_EXCEPT_RE.sub("", chunk).strip()
         for piece in _COMMA_SPLIT_RE.split(chunk):
             part = piece.strip()
             if not part:
@@ -1266,19 +1795,68 @@ def _normalize_mastered_topics(raw: Any) -> list[str]:
     return result
 
 
+def _parse_role_assignment_reply(
+    raw: str,
+    catalog: list[dict[str, Any]],
+    *,
+    question_number: int | None = None,
+) -> tuple[bool, list[tuple[str, Any]], list[dict[str, Any]]]:
+    """Parse a single numbered role_assignments reply into accept-flag, overrides, and errors."""
+    text = raw.strip()
+    if not text:
+        return (False, [], [])
+    accept_roles = False
+    if _ROLE_ACCEPT_EXCEPT_RE.match(text):
+        accept_roles = True
+        text = _ROLE_ACCEPT_EXCEPT_RE.sub("", text).strip()
+    overrides: list[tuple[str, Any]] = []
+    errors: list[dict[str, Any]] = []
+    for part in re.split(r"[,;]+", text):
+        item = part.strip()
+        if not item:
+            continue
+        cleaned = item.rstrip(".")
+        if _ROLE_ACCEPT_RE.fullmatch(cleaned):
+            accept_roles = True
+            continue
+        matched = _match_role_override(item, catalog)
+        if matched is not None:
+            overrides.append(matched)
+            accept_roles = True
+            continue
+        if ":" in item or "=" in item:
+            role_raw = re.split(r"[:=]", item, maxsplit=1)[0].strip()
+            if _norm_role_token(role_raw) in _READ_ONLY_ROLE_ALIASES:
+                errors.append({
+                    "key": "role_main_agent",
+                    "number": question_number,
+                    "values": [item],
+                    "detail": "Role 'main_agent' is read-only and cannot be overridden.",
+                })
+                continue
+            errors.append({
+                "key": "role_assignments",
+                "number": question_number,
+                "values": [item],
+                "detail": f"Unknown role in override: '{role_raw}'",
+            })
+            continue
+        errors.append({
+            "key": "role_assignments",
+            "number": question_number,
+            "values": [item],
+            "detail": f"Unrecognized role assignment clause: '{item}'",
+        })
+    return (accept_roles, overrides, errors)
+
+
 def _match_natural_language(clause: str, catalog: list[dict[str, Any]]) -> list[tuple[str, Any]]:
     pairs: list[tuple[str, Any]] = []
 
-    m_role = re.match(
-        r"^(?:override\s+)?(course[_\s]reader|td[/_\s]?tp[_\s]reader|td[/\s]tp|td[_\s]reader|tp[_\s]reader|"
-        r"exam[_\s]reader|difficult[_\s]scan|scan[_\s]reader|independent\s+reviewer|reviewer|final[_\s]checker|checker)"
-        r"(?:\s*[:=]\s*|\s+)(?:to\s+)?(.+)$",
-        clause,
-        re.I,
-    )
-    if m_role:
-        role_name = _ROLE_NAME_ALIASES[m_role.group(1).casefold()]
-        pairs.append((f"role_{role_name}", _parse_model_effort(m_role.group(2), catalog)))
+    matched = _match_role_override(clause, catalog)
+    if matched is not None:
+        role_name, parsed_val = matched
+        pairs.append((f"role_{role_name}", parsed_val))
         return pairs
 
     m_lang = re.match(r"^(?:output\s+)?language\s*[:=]?\s*(.+)$", clause, re.I)
@@ -1399,6 +1977,8 @@ def parse_intake_reply(
     promised_future_uploads: list[str] = list(prof.get("promised_future_uploads") or [])
 
     explicit_values: dict[str, list[Any]] = {}
+    accept_role_defaults = False
+    role_override_errors: list[dict[str, Any]] = []
 
     def record_explicit(key: str, value: Any) -> None:
         explicit_values.setdefault(key, []).append(value)
@@ -1418,6 +1998,16 @@ def parse_intake_reply(
         if num_match and num_match.group(1) in num_to_key:
             key = num_to_key[num_match.group(1)]
             q = q_by_key[key]
+            if key == "role_assignments":
+                accept_roles, overrides, errors = _parse_role_assignment_reply(
+                    num_match.group(2), catalog, question_number=q.get("number")
+                )
+                if accept_roles:
+                    accept_role_defaults = True
+                for role_name, parsed_val in overrides:
+                    record_explicit(f"role_{role_name}", parsed_val)
+                role_override_errors.extend(errors)
+                continue
             val = _parse_value_for_question(q, num_match.group(2), catalog)
             if key == "output_language":
                 if val is not None:
@@ -1432,8 +2022,8 @@ def parse_intake_reply(
     # Detect explicit conflicts without silently picking a winner.
     answers: dict[str, Any] = {}
     explicit_keys: list[str] = []
-    conflicts: list[dict[str, Any]] = []
-    conflict_keys: set[str] = set()
+    conflicts: list[dict[str, Any]] = list(role_override_errors)
+    conflict_keys: set[str] = {err["key"] for err in role_override_errors}
 
     for key, vals in explicit_values.items():
         if key == "mastered_topics":
@@ -1521,13 +2111,13 @@ def parse_intake_reply(
     if not isinstance(settled_roles, dict):
         settled_roles = prof.get("roles") if isinstance(prof.get("roles"), dict) else {}
     for rname, rcfg in settled_roles.items():
-        if rname in ROLES and isinstance(rcfg, dict):
+        if (rname in ROLES or rname == PLANNER_ROLE) and isinstance(rcfg, dict):
             role_selections[rname] = copy.deepcopy(rcfg)
             if f"role_{rname}" not in reused_keys:
                 reused_keys.append(f"role_{rname}")
 
     suggested_roles = form.get("suggested_roles") or {}
-    if apply_defaults:
+    if apply_defaults or accept_role_defaults:
         for rname, rcfg in suggested_roles.items():
             if rname not in role_selections and isinstance(rcfg, dict):
                 role_selections[rname] = copy.deepcopy(rcfg)
@@ -1535,17 +2125,24 @@ def parse_intake_reply(
                     defaulted_keys.append(f"role_{rname}")
 
     ignored_stale_roles: list[str] = []
-    for rname in ROLES:
+    for rname in (*ROLES, PLANNER_ROLE):
         rkey = f"role_{rname}"
         if rkey in explicit_keys:
             val = answers[rkey]
             if val is not None:
-                role_selections[rname] = copy.deepcopy(val)
+                selected_copy = copy.deepcopy(val)
+                if rname == PLANNER_ROLE and isinstance(selected_copy, dict):
+                    selected_copy["overridden"] = True
+                role_selections[rname] = selected_copy
+            elif rname == PLANNER_ROLE and isinstance(suggested_roles.get(PLANNER_ROLE), dict):
+                role_selections[rname] = copy.deepcopy(suggested_roles[PLANNER_ROLE])
             else:
                 role_selections.pop(rname, None)
 
+    non_exam_visual = bool(form.get("non_exam_visual_escalation", False))
     if not has_exams:
-        for stale in ("exam_reader", "difficult_scan"):
+        stale_roles = _stale_roles_without_exams(non_exam_visual)
+        for stale in stale_roles:
             if stale in role_selections:
                 role_selections.pop(stale, None)
                 ignored_stale_roles.append(stale)
@@ -1557,7 +2154,23 @@ def parse_intake_reply(
             if target_role in role_selections and isinstance(role_selections[target_role], dict):
                 resolved_copy = copy.deepcopy(role_selections[target_role])
                 resolved_copy["reuse_from"] = target_role
+                if rname == PLANNER_ROLE:
+                    resolved_copy["overridden"] = True
                 role_selections[rname] = resolved_copy
+
+    if isinstance(role_selections.get(PLANNER_ROLE), dict):
+        main_for_match: dict[str, Any] | None = None
+        if isinstance(capabilities, dict) and isinstance(capabilities.get("main_agent"), dict):
+            main_for_match = capabilities["main_agent"]
+        else:
+            main_for_match = next(
+                (r for r in (form.get("read_only_roles") or []) if r.get("role") == "main_agent"),
+                None,
+            )
+        p_entry = role_selections[PLANNER_ROLE]
+        matches_main = _planner_matches_main_agent(p_entry, main_for_match)
+        p_entry["matches_main_agent"] = matches_main
+        p_entry["overridden"] = bool(p_entry.get("overridden", False)) and not matches_main
 
     # Track unresolved required questions.
     unresolved_required: list[dict[str, Any]] = []
@@ -1565,9 +2178,25 @@ def parse_intake_reply(
         key = q["key"]
         if not q.get("required") or key in conflict_keys:
             continue
+        if key == "role_assignments":
+            pending = (q.get("meta") or {}).get("pending_roles") or []
+            missing_roles = [
+                rname for rname in pending
+                if (has_exams or rname not in _stale_roles_without_exams(non_exam_visual))
+                and rname not in role_selections
+            ]
+            if not missing_roles:
+                continue
+            unresolved_required.append({
+                "key": key,
+                "number": q["number"],
+                "prompt": q["prompt"],
+                "missing_roles": missing_roles,
+            })
+            continue
         if key.startswith("role_"):
             rname = key.split("role_", 1)[1]
-            if not has_exams and rname in {"exam_reader", "difficult_scan"}:
+            if not has_exams and rname in _stale_roles_without_exams(non_exam_visual):
                 continue
             if rname in role_selections:
                 continue
@@ -1632,12 +2261,16 @@ def parse_intake_reply(
     }
 
 
-def _normalize_grant_status(raw: Any) -> str:
+def normalize_grant_status(raw: Any) -> str:
     if raw is True or raw == "granted":
         return "granted"
     if raw is False or raw == "denied":
         return "denied"
     return "default_denied"
+
+
+def _normalize_grant_status(raw: Any) -> str:
+    return normalize_grant_status(raw)
 
 
 def _compatible_alternatives(
@@ -1674,6 +2307,7 @@ def _check_pair(
     main_provider: str | None,
     grants: dict[str, str],
     is_fallback: bool = False,
+    new_spending_consented: bool | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any] | None]:
     blockers: list[dict[str, Any]] = []
     clarifications: list[dict[str, Any]] = []
@@ -1719,6 +2353,7 @@ def _check_pair(
         return (blockers, clarifications, None)
 
     supported = list(entry["supported_efforts"])
+    resolved_effort = effort
     if effort is None and supported:
         blockers.append({
             "code": "missing_effort",
@@ -1733,20 +2368,28 @@ def _check_pair(
             ),
             "alternatives": list(supported),
         })
-    elif effort is not None and supported and effort not in supported:
-        blockers.append({
-            "code": "unsupported_effort",
-            "role": role,
-            "provider": provider,
-            "model_id": model_id,
-            "effort": effort,
-            "is_fallback": is_fallback,
-            "detail": (
-                f"Effort '{effort}' is not supported by '{entry['display_name']}' "
-                f"for role '{role}' (supported: {supported})."
-            ),
-            "alternatives": list(supported),
-        })
+    elif effort is not None and supported:
+        norm_effort = _normalize_effort_label(str(effort))
+        matched_label = next(
+            (s for s in supported if _normalize_effort_label(s) == norm_effort),
+            None,
+        )
+        if matched_label is None:
+            blockers.append({
+                "code": "unsupported_effort",
+                "role": role,
+                "provider": provider,
+                "model_id": model_id,
+                "effort": effort,
+                "is_fallback": is_fallback,
+                "detail": (
+                    f"Effort '{effort}' is not supported by '{entry['display_name']}' "
+                    f"for role '{role}' (supported: {supported})."
+                ),
+                "alternatives": list(supported),
+            })
+        else:
+            resolved_effort = matched_label
 
     if role == "difficult_scan" and entry.get("vision") is False:
         blockers.append({
@@ -1754,7 +2397,7 @@ def _check_pair(
             "role": role,
             "provider": provider,
             "model_id": model_id,
-            "effort": effort,
+            "effort": resolved_effort,
             "is_fallback": is_fallback,
             "detail": (
                 f"Model '{entry['display_name']}' lacks visual support for difficult_scan; "
@@ -1820,6 +2463,18 @@ def _check_pair(
                 ],
             })
 
+    if new_spending_consented is False and requires_new_spending(pair, entry):
+        blockers.append({
+            "code": "missing_spending_consent",
+            "role": role,
+            "provider": provider,
+            "model_id": model_id,
+            "effort": effort,
+            "is_fallback": is_fallback,
+            "detail": f"New spending for role '{role}' requires explicit student approval.",
+            "alternatives": ["existing_authorized_access_only"],
+        })
+
     resolved_info = {
         "requested": {
             "provider": provider,
@@ -1830,8 +2485,10 @@ def _check_pair(
             "provider": provider,
             "model_id": model_id,
             "display_name": entry["display_name"],
-            "effort": effort,
+            "effort": resolved_effort,
             "vision": entry.get("vision"),
+            "reasoning_tier": entry.get("reasoning_tier"),
+            "new_spending_required": requires_new_spending(pair, entry),
         },
         "observed": {
             "provider": None,
@@ -1840,6 +2497,117 @@ def _check_pair(
         },
     }
     return (blockers, clarifications, resolved_info)
+
+
+def _validate_planner_role(
+    raw_planner_input: Any,
+    roles_input: dict[str, Any],
+    capabilities: dict[str, Any],
+    main_obj: dict[str, Any],
+    planner_row: dict[str, Any],
+    catalog_by_key: dict[tuple[str, str], dict[str, Any]],
+    catalog: list[dict[str, Any]],
+    *,
+    resolved_main_provider: str | None,
+    norm_grants: dict[str, str],
+    consent_map: dict[str, Any],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any] | None]:
+    """Validate an explicit planner override or synthesize the default main-agent match."""
+    if isinstance(raw_planner_input, dict):
+        is_explicit_override = raw_planner_input.get("overridden") is True
+        matches_main = _planner_matches_main_agent(raw_planner_input, main_obj)
+        if is_explicit_override or not matches_main:
+            if not is_explicit_override:
+                return (
+                    [{
+                        "code": "unapproved_planner_mismatch",
+                        "role": PLANNER_ROLE,
+                        "provider": raw_planner_input.get("provider"),
+                        "model_id": raw_planner_input.get("model_id"),
+                        "effort": raw_planner_input.get("effort"),
+                        "detail": (
+                            f"Fresh planner must match main agent "
+                            f"{main_obj.get('provider')}/{main_obj.get('model_id')} "
+                            f"(effort: {main_obj.get('effort')!r}) unless explicitly overridden in intake."
+                        ),
+                        "alternatives": [],
+                    }],
+                    [],
+                    None,
+                )
+
+            planner_pair = copy.deepcopy(raw_planner_input)
+            if planner_pair.get("reuse_from"):
+                target = planner_pair["reuse_from"]
+                if target in roles_input and isinstance(roles_input[target], dict):
+                    planner_pair = copy.deepcopy(roles_input[target])
+                    planner_pair["overridden"] = True
+
+            p_blockers, p_clars, p_info = _check_pair(
+                PLANNER_ROLE,
+                planner_pair,
+                catalog_by_key,
+                catalog,
+                main_provider=resolved_main_provider,
+                grants=norm_grants,
+                is_fallback=False,
+                new_spending_consented=(consent_map.get("new_spending") is True),
+            )
+            p_entry = catalog_by_key.get(
+                (str(planner_pair.get("provider") or ""), str(planner_pair.get("model_id") or ""))
+            )
+            planner_needs_spending = requires_new_spending(planner_pair, p_entry)
+            if p_info is not None:
+                p_info["overridden"] = True
+                p_info["matches_main_agent"] = _planner_matches_main_agent(p_info["resolved"], main_obj)
+                if planner_needs_spending:
+                    p_info["resolved"]["new_spending_required"] = True
+                if not p_blockers:
+                    planner_row["provider"] = p_info["resolved"]["provider"]
+                    planner_row["model_id"] = p_info["resolved"]["model_id"]
+                    planner_row["display_name"] = p_info["resolved"]["display_name"]
+                    planner_row["requested_effort"] = p_info["resolved"]["effort"]
+                    planner_row["observed_effort"] = None
+                    planner_row["inheritance_mode"] = "explicit_override"
+                    planner_row["status_label"] = "overridden"
+                    planner_row["disclosed_limitation"] = None
+                    planner_row["manual_route_offered"] = False
+                    planner_row["overridden"] = True
+            return (p_blockers, p_clars, p_info)
+
+    default_planner = _default_planner_suggestion(capabilities)
+    if default_planner is None:
+        return ([], [], None)
+    obs_eff = (
+        main_obj.get("observed_effort")
+        if planner_row["inheritance_mode"] == "guaranteed_with_effort"
+        else None
+    )
+    return (
+        [],
+        [],
+        {
+            "requested": {
+                "provider": default_planner["provider"],
+                "model_id": default_planner["model_id"],
+                "effort": default_planner["effort"],
+            },
+            "resolved": {
+                "provider": default_planner["provider"],
+                "model_id": default_planner["model_id"],
+                "display_name": default_planner["display_name"],
+                "effort": default_planner["effort"],
+                "vision": None,
+            },
+            "observed": {
+                "provider": default_planner["provider"],
+                "model_id": default_planner["model_id"],
+                "effort": obs_eff,
+            },
+            "overridden": False,
+            "matches_main_agent": True,
+        },
+    )
 
 
 def validate_model_and_consent(
@@ -1877,8 +2645,13 @@ def validate_model_and_consent(
             seen_clarifications.add(dedup_key)
             clarifications.append(item)
 
+    roles_input = dict(selections.get("roles") or {})
+    main_obj = capabilities.get("main_agent") if isinstance(capabilities.get("main_agent"), dict) else {}
+    raw_planner_input = roles_input.get(PLANNER_ROLE)
+    planner_explicit_override = isinstance(raw_planner_input, dict) and raw_planner_input.get("overridden") is True
+
     planner_row = next(r for r in read_only_roles if r["role"] == "fresh_planner")
-    if planner_row["inheritance_mode"] == "unavailable":
+    if planner_row["inheritance_mode"] == "unavailable" and not planner_explicit_override:
         offer_manual_workflow = True
         blockers.append({
             "code": "session_inheritance_unavailable",
@@ -1925,8 +2698,7 @@ def validate_model_and_consent(
             "alternatives": ["abort_destructive_action"],
         })
 
-    roles_input = dict(selections.get("roles") or {})
-    needs_visual = has_exams if needs_visual_escalation is None else bool(has_exams and needs_visual_escalation)
+    needs_visual = has_exams if needs_visual_escalation is None else bool(needs_visual_escalation)
     active_roles = _applicable_roles(
         has_courses=has_courses,
         has_td_tp=has_td_tp,
@@ -1967,12 +2739,31 @@ def validate_model_and_consent(
             main_provider=resolved_main_provider,
             grants=norm_grants,
             is_fallback=False,
+            new_spending_consented=(consent_map.get("new_spending") is True),
         )
         blockers.extend(r_blockers)
         for item in r_clars:
             add_clarification(item)
         if r_info is not None:
             resolved_roles[role] = r_info
+
+    p_blockers, p_clars, p_info = _validate_planner_role(
+        raw_planner_input,
+        roles_input,
+        capabilities,
+        main_obj,
+        planner_row,
+        catalog_by_key,
+        catalog,
+        resolved_main_provider=resolved_main_provider,
+        norm_grants=norm_grants,
+        consent_map=consent_map,
+    )
+    blockers.extend(p_blockers)
+    for item in p_clars:
+        add_clarification(item)
+    if p_info is not None:
+        resolved_roles[PLANNER_ROLE] = p_info
 
     fb_map = role_fallbacks if role_fallbacks is not None else (selections.get("fallbacks") or {})
     for role, entries in fb_map.items():
@@ -2008,6 +2799,7 @@ def validate_model_and_consent(
                 main_provider=resolved_main_provider,
                 grants=norm_grants,
                 is_fallback=True,
+                new_spending_consented=(consent_map.get("new_spending") is True),
             )
             blockers.extend(fb_blockers)
             for item in fb_clars:
@@ -2097,6 +2889,8 @@ def select_compatible_fallback(
             main_provider=resolved_main_provider,
             grants=norm_grants,
             is_fallback=True,
+            # Mid-run fallback selection does not receive student consent state.
+            new_spending_consented=None,
         )
         if not c_blockers and c_info is not None:
             return {
@@ -2173,6 +2967,40 @@ def init_approval_gates(
         current_gate = None
 
     state["execution"] = execution
+    state_dir = manifest.root / subject_state.STATE_DIR_NAME
+    track3_keys = (
+        "requires_five_audits",
+        "requires_prerequisite_graph",
+        "requires_selection_rationale",
+        "prerequisite_graph_rel",
+        "selection_rationale_rel",
+    )
+    has_track3_artifact = any(
+        (manifest.root / rel).is_file()
+        for rel in (
+            ".exam-prep/planning/prerequisite-graph.json",
+            ".exam-prep/planning/selection-rationale.json",
+        )
+    )
+    has_track3_marker = any(bool(state.get(k)) for k in track3_keys)
+    has_legacy_artifact = False
+    for rel in ("planning/study-plan.json", "planning/reviewer-bundle.json", "planning/decisions.json"):
+        p = state_dir / rel
+        if not p.is_file():
+            continue
+        doc = _load_json(p)
+        if doc is None:
+            # Corrupt/unreadable planning JSON fails closed to Track 3 strictness.
+            has_track3_marker = True
+            continue
+        if any(bool(doc.get(k)) for k in track3_keys) or (rel == "planning/decisions.json" and "audits" in doc):
+            has_track3_marker = True
+        elif rel in {"planning/study-plan.json", "planning/decisions.json"}:
+            has_legacy_artifact = True
+    if not (has_legacy_artifact and not has_track3_artifact and not has_track3_marker):
+        state["requires_five_audits"] = True
+        state["requires_prerequisite_graph"] = True
+        state["requires_selection_rationale"] = True
     state["approvals"] = approvals
     state["gate_revision"] = revision
     state["current_gate"] = current_gate
@@ -2369,6 +3197,12 @@ def main(argv: list[str] | None = None) -> int:
             )
         parsed = parse_intake_reply(form, args.reply, profile, capabilities)
         if args.validate:
+            eff_has_exams = bool(parsed["has_exams"])
+            eff_needs_visual = (
+                form.get("needs_visual_escalation")
+                if eff_has_exams
+                else form.get("non_exam_visual_escalation", False)
+            )
             validation = validate_model_and_consent(
                 {**parsed["answers"], "roles": parsed["role_selections"]},
                 capabilities,
@@ -2376,8 +3210,8 @@ def main(argv: list[str] | None = None) -> int:
                 consent=parsed["consent"],
                 has_courses=form.get("has_courses", True),
                 has_td_tp=form.get("has_td_tp", True),
-                has_exams=bool(parsed["has_exams"]),
-                needs_visual_escalation=form.get("needs_visual_escalation"),
+                has_exams=eff_has_exams,
+                needs_visual_escalation=eff_needs_visual,
                 role_fallbacks=parsed["fallbacks"],
             )
             parsed["validation"] = validation

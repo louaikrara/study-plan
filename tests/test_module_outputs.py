@@ -765,6 +765,9 @@ class TestModulePublication(unittest.TestCase):
             no_exam_plan = synthesis.build_study_plan(
                 no_exam_products, strategy="80/20", course_map=course_map, profile=profile
             )
+            from tests.publication_fixture import seed_minimal_planning_artifacts
+
+            seed_minimal_planning_artifacts(root, no_exam_plan)
             review_for_publication(root, no_exam_plan)
             res2 = checklist.publish_module_outputs(
                 root,

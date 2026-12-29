@@ -1102,6 +1102,41 @@ class TestStage2DeduplicationAndAliases(unittest.TestCase):
 
 
 class TestStage2ReclassificationCoverageAndHostB11(unittest.TestCase):
+    def test_stage2_slices_are_reused_on_rescan(self):
+        from scripts import inventory, updates
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "exams/final_2024.pdf"
+            source.parent.mkdir()
+            source.write_bytes(b"%PDF-1.4 test")
+            inv = inventory.scan_inventory(root, write=True)
+            rec = evidence.reconcile_stage2(
+                [_make_stage1_payload()], course_map=self._sample_course_map(),
+                inventory=inv, root=root, write=True)
+            self.assertTrue(rec["evidence_slices"][0]["verified"])
+            updates.rescan_and_plan(root)
+            persisted = json.loads((root / evidence.RECONCILED_REL).read_text(encoding="utf-8"))
+            self.assertEqual(persisted["evidence_slices"][0]["status"], "reused_verified")
+
+    def test_evidence_slices_preserve_unverified_collision_and_scope_topics_by_pages(self):
+        coverage = {
+            "span_dispositions": [
+                {"source": "a.pdf", "pages": [1, 2], "disposition": "gap", "verified": False},
+                {"source": "a.pdf", "pages": [1, 2], "disposition": "extracted", "verified": True},
+                {"source": "a.pdf", "pages": [3, 4], "disposition": "extracted", "verified": True},
+            ]
+        }
+        question_bank = [
+            {"source_locator": "a.pdf", "pages": [1, 2], "topic_ids": ["TOP01"]},
+            {"source_locator": "a.pdf", "pages": [3, 4], "topic_ids": ["TOP02"]},
+        ]
+        slices = {s["slice_id"]: s for s in evidence._evidence_slices(coverage, {"a.pdf": "sha-a"}, question_bank)}
+        self.assertFalse(slices["a.pdf#p1-2"]["verified"])
+        self.assertEqual(slices["a.pdf#p1-2"]["topic_ids"], ["TOP01"])
+        self.assertTrue(slices["a.pdf#p3-4"]["verified"])
+        self.assertEqual(slices["a.pdf#p3-4"]["topic_ids"], ["TOP02"])
+
     def test_explicit_syllabus_period_and_assessment_type_survive_reconciliation(self):
         batch = _make_stage1_payload()
         assessment = batch["assessments"][0]

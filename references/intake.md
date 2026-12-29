@@ -9,24 +9,32 @@ Render **one continuous numbered sequence** (`1.`, `2.`, ..., `N.`) with one ans
 - **Discovery and clarifications first:** Infer the module name from profile, saved state, folder name, or source metadata. Include destination conflicts (`destination_conflict`), module-name conflicts (`module_name`), ambiguous source roles (`source_role:<source_id>`), unavailable session inheritance, and zero-slot delegation clarifications in the same numbered form. Never hide a required decision or authorization behind a collapsed section.
 - **Reply parsing and resume:** Accept one-message replies combining bulk acceptance (`"accept suggestions"`, `"accept defaults"`, `"rest defaults"`, `"accept defaults except ..."`), individual overrides by role and model name (including `provider/model_id` and `effort`), numbered answers, and natural language. On resume, reuse settled choices and suppress already-settled items; follow up only on unresolved blockers or real conflicts.
 - **Required preferences and optional exam guidance:** Capture execution mode (`autonomous` / `interactive`), standalone output language (`A Arabic` / `B English` / `C French` only — preserve original source titles verbatim across outputs), optional professor messages/hints, scope, exclusions, exam format, and (when past exams exist) `instructor_continuity`. Assume zero prior knowledge by default with zero new intake questions (mandatory or optional); if the student mentions already-known foundations in free text, persist them opportunistically as `mastered_topics` separately from `exclusions`. On resume or upgrade, ignore retired saved `strategy` values without prompting, and silently resolve saved `"custom"` language profiles to their base prose language (`arabic`, `english`, or `french`) while dropping legacy mixing fields with disclosure (prompting only if unresolvable). Do not ask retired strategy, timing, availability-window, diagnostic, solution-depth, answer-visibility, phone-layout, or render-retention questions.
-- **No-exam rules:** Declaring `"no previous exams"` (or zero exam candidates) suppresses `role_exam_reader`, `role_difficult_scan`, and `instructor_continuity`, ignores stale exam-reader selections, preserves `course_reader`, `td_tp_reader`, `reviewer`, `final_checker`, `max_workers`, and `retry_limit`, and records any promised future exam upload. No-exam plans still render the progressive two-section layout with the manual Essential milestone and the one-line empty-Section-2 disclosure when all in-scope work fits in Essential (80/20). Suppress `role_difficult_scan` when no exam pages require visual escalation, and suppress `course_reader` or `td_tp_reader` when no matching materials (or ambiguous files) are present.
+- **No-exam rules:** Declaring `"no previous exams"` (or zero exam candidates) suppresses `role_exam_reader` and `instructor_continuity`, ignores stale exam-reader selections, preserves `course_reader`, `td_tp_reader`, `reviewer`, `final_checker`, `max_workers`, and `retry_limit`, and records any promised future exam upload. No-exam plans still render the progressive two-section layout with the manual Essential milestone and the one-line empty-Section-2 disclosure when all in-scope work fits in Essential (80/20). Suppress `role_difficult_scan` only when no source needs visual escalation, and suppress `course_reader` or `td_tp_reader` when no matching materials (or ambiguous files) are present.
 
 ## Per-role model selection, inheritance, and consent
 
-Display the inferred/confirmed **Module**, **Main agent**, and **Fresh planner** above the form as separate read-only rows:
+Display the module and disclose planner inheritance before work. Default to the exact main session unless the student gives an explicit intake override for the fresh planner.
 
 - `guaranteed_with_effort`: planner matches main agent's provider, model, and effort.
 - `guaranteed_effort_unreported`: record `"inherited, effort unreported"` and leave observed effort unknown (`null`).
 - `unavailable`: disclose the limitation before work starts and offer the guided manual workflow without silently switching.
 
-Show an **available-models table containing only model names and supported thinking efforts** — no presets, no model codes, and no Quick/Advanced split. Explain each applicable role and suggest a supported model name and effort independently for:
+Keep the available-models list to names and supported efforts. Render one compact role-assignment table with role, target effort, suggested model, supported effort and provider. Include applicable rows only.
 
-- `course_reader` (when courses or ambiguous files exist)
-- `td_tp_reader` (when TDs/TPs or ambiguous files exist)
-- `exam_reader` (when past exams exist)
-- `difficult_scan` (when past exams require visual escalation)
-- `reviewer` (independent draft reviewer)
-- `final_checker` (final verification checker)
+| Role | Target | Assignment |
+| --- | --- | --- |
+| Main orchestrator | High | Read-only current session, show actual effort |
+| Course reader | Medium | Course map and foundations |
+| TD/TP reader | Medium | Exercises and practical work |
+| Exam reader | High | Past papers and corrections |
+| Difficult scan reader | High + vision | Handwriting, scans and diagrams across all sources, even without exams |
+| Fresh planner | Match main | Isolated draft using inherited settings or explicit override |
+| Independent reviewer | High | Challenge all five audits |
+| Final checker | Medium + vision | Verify staged outputs |
+
+Rank per role by reasoning, vision, context window, extraction reliability and cost. Match normalized effort labels first. On the minimal → low → medium → high → xhigh/max ladder prefer the next higher effort for High and the nearest for Medium. Disclose provider default when efforts are unreported. Without vision, flag unresolved scans as evidence gaps and use the best Medium non-vision final checker with an explicit manual preview requirement.
+
+Ask one numbered `role_assignments` question to accept suggestions or override on one line, e.g. `exam_reader: ModelX high, reviewer: ModelY high`. Ask separately for each provider's sharing grant and for spending authorization. Bulk acceptance never grants either.
 
 Before dispatch, block:
 - missing assignments for any applicable role (or missing effort when the model lists supported efforts),

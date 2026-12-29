@@ -7,9 +7,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ## [Unreleased]
 
 ### Added
+- Retry uncertain or repeatedly failing slices with stronger student-approved models and disclose blocked escalations. Run summaries show provider usage and missing coverage, cache hits, skipped duplicates, retries, escalations and worker time alongside elapsed time (#69).
 - Optional per-user Linux + Zed + Okular native PDF page navigation (`scripts/native_pdf.py`, `#43`) using a dedicated `study-plan-pdf://` scheme with explicit `setup`, `register`/`relink`, `unregister`, `uninstall`, and `status` commands, strict subject/inventory/symlink/page-bound validation, direct `okular --page <N>` dispatch, `publish-module --native-pdf` / `--portable-only`, and `markdown_lint.py --allow-native-pdf-links` while keeping default output 100% portable and leaving `application/pdf` and pre-existing handlers untouched.
 
 ### Changed
+- Reopen review automatically when approved planning evidence changes. Incremental updates reuse verified slices with matching content and schema and re-audit affected topics and study tasks (#68).
 - Relicensed the repository from the custom source-available no-sale license to the MIT License (`SPDX: MIT`), removed `NOTICE`, and updated packaging, installers, documentation, assets, and validation checks accordingly.
 - Follow Essential and Road to Excellence in one progressive plan with targeted readings, manual progress, wrapped mobile checklists and Zed preview checks. Choose Arabic, English or French with original source titles.
 - Adopt grouped 44-character mobile checklists (Variant B) with 28-character divider rules, combined `filename · pages` lines at `<=44` characters (splitting at `>=45`), plain Unicode dedicated formula lines preserving literal student backticks, and a concise two-line manual Essential milestone.

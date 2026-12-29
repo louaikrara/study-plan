@@ -17,9 +17,11 @@ from pathlib import Path
 from typing import Any
 
 try:
-    from scripts import curriculum, review_flow, subject_state
+    from scripts import curriculum, evidence, queue_manager, review_flow, subject_state
 except ImportError:
     import curriculum
+    import evidence
+    import queue_manager
     import review_flow
     import subject_state
 
@@ -37,6 +39,7 @@ MATERIAL_CHANGE_KINDS: frozenset[str] = frozenset({
     "instructional_method", "core_task_duration", "deadline_reduction_dropping_core",
     "generate_solutions", "edit_solutions", "source_added", "source_changed",
     "source_removed", "first_past_paper", "exam_guidance", "mastered_topics",
+    "evidence_reaudit",
 })
 LIGHTWEIGHT_CHANGE_KINDS: frozenset[str] = frozenset({
     "checkbox_sync", "rename", "window_move", "layout_refresh", "disable_solutions",
@@ -59,6 +62,7 @@ _MATERIAL_REASONS: dict[str, str] = {
     "first_past_paper": "first past paper transitions evidence regime and priorities",
     "exam_guidance": "exam guidance change alters priorities or scope",
     "mastered_topics": "newly declared mastered topic rebuilds affected plan sections",
+    "evidence_reaudit": "evidence slice schema or verification state changed; dependent re-audit required",
 }
 _ESCALATION_EFFECTS: tuple[tuple[str, str], ...] = (
     ("coverage_changed", "lightweight change alters coverage; escalated to material"),
@@ -183,6 +187,331 @@ def _mastered_topic_set(doc: Any) -> set[str]:
     return set()
 
 
+def _str_id_list(value: Any) -> list[str]:
+    if isinstance(value, str):
+        return [value.strip()] if value.strip() else []
+    if isinstance(value, (list, tuple, set)):
+        return [str(x).strip() for x in value if isinstance(x, str) and x.strip()]
+    return []
+
+
+def _slice_locator(entry: dict[str, Any]) -> str:
+    return str(entry.get("locator") or entry.get("source_locator") or "").strip()
+
+
+def _slice_content_hash(entry: dict[str, Any]) -> str:
+    return str(entry.get("content_hash") or entry.get("sha256") or "").strip()
+
+
+def _slice_id_for(entry: dict[str, Any]) -> str:
+    raw = str(entry.get("slice_id") or entry.get("id") or "").strip()
+    if raw:
+        return raw
+    loc = _slice_locator(entry)
+    pr = entry.get("page_range")
+    if isinstance(pr, (list, tuple)) and len(pr) == 2:
+        return f"{loc}#p{pr[0]}-{pr[1]}"
+    return loc
+
+
+def _slice_alt_key(entry: dict[str, Any], *, locator_override: str | None = None) -> tuple[str, tuple[Any, ...]] | None:
+    loc = locator_override if locator_override is not None else _slice_locator(entry)
+    if not loc:
+        return None
+    pr = entry.get("page_range")
+    norm_pr = tuple(pr) if isinstance(pr, (list, tuple)) else ()
+    return (loc, norm_pr)
+
+
+def _slice_is_verified(entry: dict[str, Any]) -> bool:
+    if entry.get("verified") is True:
+        return True
+    status = str(entry.get("verification_status") or entry.get("status") or "").strip().casefold()
+    return status in {"verified", "reused_verified", "accepted_verified", "passed"}
+
+
+def _collect_ids(entry: dict[str, Any], kind: str) -> set[str]:
+    return {
+        identifier
+        for key in (f"{kind}_ids", f"{kind}s", f"{kind}_id")
+        for identifier in _str_id_list(entry.get(key))
+    }
+
+
+def _schema_digest_text(value: str | None) -> str:
+    return value.strip() if isinstance(value, str) else ""
+
+
+def _slice_reuse_status(
+    prev: dict[str, Any] | None,
+    curr_hash: str,
+    curr_schema: str,
+) -> tuple[str, str]:
+    if prev is None:
+        return ("needs_extraction", "new_slice")
+    if not _slice_is_verified(prev):
+        return ("needs_extraction", "not_verified")
+    prev_hash = _slice_content_hash(prev)
+    if not curr_hash or not prev_hash:
+        return ("needs_extraction", "missing_content_hash")
+    if curr_hash != prev_hash:
+        return ("needs_extraction", "content_hash_changed")
+    prev_schema = str(prev.get("schema_digest") or "").strip()
+    if not curr_schema or not prev_schema:
+        return ("needs_extraction", "missing_schema_digest")
+    if curr_schema != prev_schema:
+        return ("needs_extraction", "schema_digest_changed")
+    return ("reused_verified", "matching_content_hash_and_schema_digest")
+
+
+def _finalize_reaudit_fields(
+    affected_topics: set[str],
+    affected_tasks: set[str],
+    affected_locators: set[str],
+    *,
+    force_reaudit: bool = False,
+    study_plan: dict[str, Any] | None = None,
+    prerequisite_graph: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    prop_topics, prop_tasks = _propagate_dependents(
+        affected_topics,
+        affected_tasks,
+        affected_locators,
+        study_plan=study_plan,
+        prerequisite_graph=prerequisite_graph,
+    )
+    reaudit_required = bool(force_reaudit or affected_locators or prop_topics or prop_tasks)
+    return {
+        "affected_topics": prop_topics,
+        "affected_tasks": prop_tasks,
+        "reaudit_required": reaudit_required,
+        "audits_to_reaudit": list(review_flow.REVIEW_AUDITS) if reaudit_required else [],
+    }
+
+
+def _collect_plan_tasks_for_deps(study_plan: dict[str, Any] | None) -> list[dict[str, Any]]:
+    if not isinstance(study_plan, dict):
+        return []
+    groups: list[dict[str, Any]] = [study_plan]
+    for key in ("core_topics", "optional_topics"):
+        groups.extend(g for g in (study_plan.get(key) or ()) if isinstance(g, dict))
+    tasks: list[dict[str, Any]] = []
+    seen: set[int] = set()
+    for group in groups:
+        for key in ("tasks", "optional_tasks"):
+            for task in (group.get(key) or ()):
+                if isinstance(task, dict) and id(task) not in seen:
+                    seen.add(id(task))
+                    tasks.append(task)
+    return tasks
+
+
+def _source_locators(task: dict[str, Any]) -> set[str]:
+    locs = set(_str_id_list(task.get("source_locators")))
+    direct = _slice_locator(task)
+    if direct:
+        locs.add(direct)
+    for ref in (task.get("refs") or ()):
+        if isinstance(ref, dict):
+            file_loc = str(ref.get("file") or ref.get("locator") or ref.get("source_locator") or "").strip()
+            if file_loc:
+                locs.add(file_loc)
+    return locs
+
+
+def _task_dependencies(task: dict[str, Any]) -> set[str]:
+    deps: set[str] = set()
+    for key in ("needs", "dependencies", "depends_on", "prerequisite_task_ids"):
+        deps.update(_str_id_list(task.get(key)))
+    return deps
+
+
+def _propagate_dependents(
+    affected_topics: set[str],
+    affected_tasks: set[str],
+    affected_locators: set[str],
+    *,
+    study_plan: dict[str, Any] | None = None,
+    prerequisite_graph: dict[str, Any] | None = None,
+) -> tuple[list[str], list[str]]:
+    topics = set(affected_topics)
+    tasks = set(affected_tasks)
+    plan_tasks = _collect_plan_tasks_for_deps(study_plan)
+    nodes = prerequisite_graph.get("nodes") if isinstance(prerequisite_graph, dict) else None
+    affected_node_ids: set[str] = (
+        set(topics)
+        | set(tasks)
+        | {f"topic:{t}" for t in topics}
+        | {f"task:{t}" for t in tasks}
+    )
+
+    changed = True
+    while changed:
+        changed = False
+        for task in plan_tasks:
+            tid = str(task.get("id") or "").strip()
+            if not tid:
+                continue
+            t_topics = _collect_ids(task, "topic")
+            if tid in tasks and t_topics <= topics:
+                continue
+            if (
+                tid in tasks
+                or (_source_locators(task) & affected_locators)
+                or (t_topics & topics)
+                or (_task_dependencies(task) & tasks)
+            ):
+                tasks.add(tid)
+                topics.update(t_topics)
+                affected_node_ids.update({tid, f"task:{tid}", *t_topics, *(f"topic:{t}" for t in t_topics)})
+                changed = True
+        if isinstance(nodes, dict):
+            for node_id, node in nodes.items():
+                if not isinstance(node, dict):
+                    continue
+                prereqs = set(_str_id_list(node.get("prerequisites")))
+                if not (prereqs & affected_node_ids or node_id in affected_node_ids
+                        or _source_locators(node) & affected_locators):
+                    continue
+                nid = str(node_id)
+                n_topics = _collect_ids(node, "topic")
+                n_tasks = _collect_ids(node, "task")
+                if not n_topics and nid.startswith("topic:"):
+                    n_topics.add(nid[6:])
+                if not n_tasks and nid.startswith("task:"):
+                    n_tasks.add(nid[5:])
+                new_nodes = {nid}
+                raw_node_id = str(node.get("id") or "").strip()
+                if raw_node_id:
+                    new_nodes.add(raw_node_id)
+                new_nodes.update(n_topics)
+                new_nodes.update(f"topic:{t}" for t in n_topics)
+                new_nodes.update(n_tasks)
+                new_nodes.update(f"task:{t}" for t in n_tasks)
+                if not (new_nodes <= affected_node_ids and n_topics <= topics and n_tasks <= tasks):
+                    affected_node_ids.update(new_nodes)
+                    topics.update(n_topics)
+                    tasks.update(n_tasks)
+                    changed = True
+    return (sorted(topics), sorted(tasks))
+
+
+def plan_incremental_evidence_reuse(
+    previous_slices: list[dict[str, Any]] | tuple[dict[str, Any], ...] | None,
+    current_slices: list[dict[str, Any]] | tuple[dict[str, Any], ...] | None,
+    *,
+    current_schema_digest: str | None = None,
+    renamed_map: dict[str, str] | None = None,
+    study_plan: dict[str, Any] | None = None,
+    prerequisite_graph: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Mark unchanged verified slices as reused_verified and force re-audit of affected dependents."""
+    eff_schema_digest = _schema_digest_text(current_schema_digest)
+    reverse_renames = {
+        str(new).strip(): str(old).strip()
+        for old, new in (renamed_map or {}).items()
+        if str(old).strip() and str(new).strip()
+    }
+
+    prev_list = [copy.deepcopy(s) for s in (previous_slices or ()) if isinstance(s, dict)]
+    curr_list = [copy.deepcopy(s) for s in (current_slices or ()) if isinstance(s, dict)]
+
+    prev_by_id: dict[str, int] = {}
+    prev_by_alt: dict[tuple[str, tuple[Any, ...]], int] = {}
+    for idx, p in enumerate(prev_list):
+        pid = _slice_id_for(p)
+        if pid:
+            prev_by_id[pid] = idx
+        alt = _slice_alt_key(p)
+        if alt is not None:
+            prev_by_alt[alt] = idx
+
+    matched_prev_indices: set[int] = set()
+    classified: list[dict[str, Any]] = []
+    reused: list[dict[str, Any]] = []
+    to_extract: list[dict[str, Any]] = []
+    affected_topics: set[str] = set()
+    affected_tasks: set[str] = set()
+    affected_locators: set[str] = set()
+
+    for curr in curr_list:
+        cid = _slice_id_for(curr)
+        cloc = _slice_locator(curr)
+        prev_idx = prev_by_id.get(cid) if cid in prev_by_id else None
+        if prev_idx is None:
+            lookup_loc = reverse_renames.get(cloc, cloc)
+            alt = _slice_alt_key(curr, locator_override=lookup_loc)
+            if alt is not None and alt in prev_by_alt:
+                prev_idx = prev_by_alt[alt]
+        prev = prev_list[prev_idx] if prev_idx is not None else None
+        if prev_idx is not None:
+            matched_prev_indices.add(prev_idx)
+
+        curr_hash = _slice_content_hash(curr)
+        # Explicit current_schema_digest takes precedence so a stale schema_digest on curr cannot mask drift.
+        curr_schema = eff_schema_digest or str(curr.get("schema_digest") or "").strip()
+        status, reason = _slice_reuse_status(prev, curr_hash, curr_schema)
+
+        record = copy.deepcopy(curr)
+        record["slice_id"] = cid
+        record["locator"] = cloc
+        record["content_hash"] = curr_hash or None
+        record["schema_digest"] = curr_schema or None
+        record["status"] = status
+        record["reason"] = reason
+        record["needs_reextraction"] = status != "reused_verified"
+        if status == "reused_verified" and prev is not None:
+            record["verified"] = True
+            record["reused_from_slice_id"] = _slice_id_for(prev)
+            reused.append(record)
+        else:
+            record["verified"] = False
+            record.pop("verification_status", None)
+            record.pop("reused_from_slice_id", None)
+            to_extract.append(record)
+            affected_topics.update(_collect_ids(curr, "topic"))
+            affected_tasks.update(_collect_ids(curr, "task"))
+            if prev is not None:
+                affected_topics.update(_collect_ids(prev, "topic"))
+                affected_tasks.update(_collect_ids(prev, "task"))
+                ploc = _slice_locator(prev)
+                if ploc:
+                    affected_locators.add(ploc)
+            if cloc:
+                affected_locators.add(cloc)
+        classified.append(record)
+
+    retired: list[dict[str, Any]] = []
+    for idx, prev in enumerate(prev_list):
+        if idx in matched_prev_indices:
+            continue
+        rec = copy.deepcopy(prev)
+        rec["slice_id"] = _slice_id_for(prev)
+        rec["status"] = "retired"
+        rec["reason"] = "removed_slice"
+        retired.append(rec)
+        affected_topics.update(_collect_ids(prev, "topic"))
+        affected_tasks.update(_collect_ids(prev, "task"))
+        ploc = _slice_locator(prev)
+        if ploc:
+            affected_locators.add(ploc)
+
+    return {
+        "evidence_slices": classified,
+        "reused_verified_slices": reused,
+        "slices_to_extract": to_extract,
+        "retired_slices": retired,
+        **_finalize_reaudit_fields(
+            affected_topics,
+            affected_tasks,
+            affected_locators,
+            force_reaudit=bool(to_extract or retired),
+            study_plan=study_plan,
+            prerequisite_graph=prerequisite_graph,
+        ),
+    }
+
+
 def build_update_plan(
     previous_inventory: dict[str, Any] | None = None,
     current_inventory: dict[str, Any] | None = None,
@@ -193,6 +522,11 @@ def build_update_plan(
     effects: dict[str, Any] | None = None,
     previous_profile: dict[str, Any] | None = None,
     current_profile: dict[str, Any] | None = None,
+    previous_slices: list[dict[str, Any]] | tuple[dict[str, Any], ...] | None = None,
+    current_slices: list[dict[str, Any]] | tuple[dict[str, Any], ...] | None = None,
+    current_schema_digest: str | None = None,
+    study_plan: dict[str, Any] | None = None,
+    prerequisite_graph: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build the smallest-refresh plan from an inventory delta plus explicit changes (D15, E02)."""
     previous = previous_inventory or {}
@@ -228,6 +562,26 @@ def build_update_plan(
     if previous_profile is not None or current_profile is not None:
         if _mastered_topic_set(current_profile) - _mastered_topic_set(previous_profile):
             derived_kinds.append("mastered_topics")
+
+    slice_reuse: dict[str, Any] | None = None
+    if previous_slices is not None or current_slices is not None:
+        renamed_map = review_flow.relink_mapping(eff_delta["renamed"])
+        slice_reuse = plan_incremental_evidence_reuse(
+            previous_slices,
+            current_slices,
+            current_schema_digest=current_schema_digest,
+            renamed_map=renamed_map,
+            study_plan=study_plan,
+            prerequisite_graph=prerequisite_graph,
+        )
+        if slice_reuse["reaudit_required"] and not any(
+            k in MATERIAL_CHANGE_KINDS for k in list(changes or []) + derived_kinds
+        ):
+            has_source_delta = bool(slice_reuse["retired_slices"]) or any(
+                s.get("reason") in {"content_hash_changed", "new_slice"}
+                for s in slice_reuse["slices_to_extract"]
+            )
+            derived_kinds.append("source_changed" if has_source_delta else "evidence_reaudit")
 
     classification = classify_update(list(changes or []) + derived_kinds, effects=effects)
     is_material = classification["classification"] == "material"
@@ -277,6 +631,8 @@ def build_update_plan(
         "current_regime": curr_regime.get("regime") if curr_regime else None,
         "recorded_at": _utc_now(),
     }
+    if slice_reuse is not None:
+        plan.update(slice_reuse)
     return plan
 
 
@@ -294,7 +650,7 @@ def _relink_tasks(root: Path, relinks: list[dict[str, Any]]) -> list[str]:
     doc = _read_json(tasks_path)
     if not isinstance(doc, dict) or not isinstance(doc.get("tasks"), list):
         return []
-    mapping = {str(r.get("from")): str(r.get("to")) for r in relinks if r.get("from") and r.get("to")}
+    mapping = review_flow.relink_mapping(relinks)
     relinked: list[str] = []
     for task in doc["tasks"]:
         if not isinstance(task, dict):
@@ -315,49 +671,18 @@ def _relink_tasks(root: Path, relinks: list[dict[str, Any]]) -> list[str]:
     return relinked
 
 
-_LOCATOR_STR_KEYS: frozenset[str] = frozenset({"file", "locator", "source_locator"})
-_LOCATOR_LIST_KEYS: frozenset[str] = frozenset({"statement_sources", "source_locators", "unreadable_sources"})
-
-
-def _replace_locators_in_obj(obj: Any, mapping: dict[str, str]) -> bool:
-    """In-place replace source locators in a JSON-like structure; return True if any changed."""
-    changed = False
-    if isinstance(obj, dict):
-        for key, val in list(obj.items()):
-            if key in _LOCATOR_STR_KEYS and isinstance(val, str) and val in mapping:
-                obj[key] = mapping[val]
-                changed = True
-            elif key in _LOCATOR_LIST_KEYS and isinstance(val, list):
-                new_list = []
-                for item in val:
-                    if isinstance(item, str) and item in mapping:
-                        new_list.append(mapping[item])
-                        changed = True
-                    else:
-                        if _replace_locators_in_obj(item, mapping):
-                            changed = True
-                        new_list.append(item)
-                obj[key] = new_list
-            else:
-                if _replace_locators_in_obj(val, mapping):
-                    changed = True
-    elif isinstance(obj, list):
-        for item in obj:
-            if _replace_locators_in_obj(item, mapping):
-                changed = True
-    return changed
-
-
 def _relink_module_state(root: Path, relinks: list[dict[str, Any]]) -> list[str]:
     """Repair renamed source locators across planning, course-map, and synthesis JSON files."""
     if not relinks:
         return []
-    mapping = {str(r.get("from")): str(r.get("to")) for r in relinks if r.get("from") and r.get("to")}
+    mapping = review_flow.relink_mapping(relinks)
     if not mapping:
         return []
     state_dir = root / subject_state.STATE_DIR_NAME
     candidates: list[Path] = [
         state_dir / "planning" / "study-plan.json",
+        state_dir / "planning" / "prerequisite-graph.json",
+        state_dir / "planning" / "selection-rationale.json",
         state_dir / "course-map.json",
     ]
     syn_dir = state_dir / "synthesis"
@@ -371,7 +696,7 @@ def _relink_module_state(root: Path, relinks: list[dict[str, Any]]) -> list[str]
         doc = _read_json(path)
         if not isinstance(doc, dict):
             continue
-        if _replace_locators_in_obj(doc, mapping):
+        if review_flow.replace_locators_in_obj(doc, mapping):
             subject_state.atomic_write_json(path, doc)
             relinked_files.append(path.relative_to(root).as_posix())
     return relinked_files
@@ -383,6 +708,9 @@ def refresh_affected_evidence(
     removed_locators: list[str] | tuple[str, ...] | set[str] = (),
     changed_locators: list[str] | tuple[str, ...] | set[str] = (),
     renamed_map: dict[str, str] | None = None,
+    current_schema_digest: str | None = None,
+    study_plan: dict[str, Any] | None = None,
+    prerequisite_graph: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Keep unchanged analyzed evidence, retire removed/changed source claims, and relink renames."""
     out = copy.deepcopy(reconciled)
@@ -406,7 +734,7 @@ def refresh_affected_evidence(
                 dropped_assessments.add(aid)
             continue
         if renames:
-            _replace_locators_in_obj(assess, renames)
+            review_flow.replace_locators_in_obj(assess, renames)
         kept_assessments.append(assess)
     out["assessments"] = kept_assessments
 
@@ -422,7 +750,7 @@ def refresh_affected_evidence(
             if (qloc and qloc in stale) or (qaid and qaid in dropped_assessments):
                 continue
             if renames:
-                _replace_locators_in_obj(q, renames)
+                review_flow.replace_locators_in_obj(q, renames)
             kept_qs.append(q)
         out[q_key] = kept_qs
 
@@ -434,6 +762,44 @@ def refresh_affected_evidence(
                 continue
             kept_unreadable.append(renames.get(s, s))
         out["unreadable_sources"] = kept_unreadable
+
+    if isinstance(out.get("evidence_slices"), list):
+        kept_slices: list[dict[str, Any]] = []
+        affected_topics: set[str] = set()
+        affected_tasks: set[str] = set()
+        affected_locs: set[str] = set()
+        schema_target = _schema_digest_text(current_schema_digest)
+        for sl in out["evidence_slices"]:
+            if not isinstance(sl, dict):
+                continue
+            sl_loc = _slice_locator(sl)
+            sl_schema = schema_target or str(sl.get("schema_digest") or "").strip()
+            status, _reason = (
+                ("needs_extraction", "stale_locator")
+                if sl_loc in stale
+                else _slice_reuse_status(sl, _slice_content_hash(sl), sl_schema)
+            )
+            if status != "reused_verified":
+                affected_topics.update(_collect_ids(sl, "topic"))
+                affected_tasks.update(_collect_ids(sl, "task"))
+                if sl_loc:
+                    affected_locs.add(renames.get(sl_loc, sl_loc))
+                continue
+            if renames and sl_loc in renames:
+                review_flow.replace_locators_in_obj(sl, renames)
+            sl["status"] = "reused_verified"
+            sl["needs_reextraction"] = False
+            kept_slices.append(sl)
+        out["evidence_slices"] = kept_slices
+        out.update(
+            _finalize_reaudit_fields(
+                affected_topics,
+                affected_tasks,
+                affected_locs,
+                study_plan=study_plan,
+                prerequisite_graph=prerequisite_graph,
+            )
+        )
 
     return out
 
@@ -477,8 +843,16 @@ def _apply_update(canonical: Path, plan: dict, final_check_policy: str, owner_ro
     course_map_before = subject_state.sha256_file(course_map_path) if course_map_path.is_file() else None
 
     result = copy.deepcopy(plan)
-    result["relinked_tasks"] = _relink_tasks(canonical, plan.get("relinks") or []) if write else []
-    result["relinked_module_files"] = _relink_module_state(canonical, plan.get("relinks") or []) if write else []
+    relinks = plan.get("relinks") or []
+    is_lightweight_relink = bool(write and relinks and plan.get("classification") == "lightweight")
+    relink_context = review_flow.capture_relink_context(canonical) if is_lightweight_relink else None
+    result["relinked_tasks"] = _relink_tasks(canonical, relinks) if write else []
+    result["relinked_module_files"] = _relink_module_state(canonical, relinks) if write else []
+    if is_lightweight_relink and result["relinked_module_files"] and relink_context is not None:
+        # Guard: rebind digests only when live artifacts match exact locator relinks.
+        review_flow.refresh_digests_after_relink(
+            canonical, context=relink_context, relinks=relinks, owner_role=owner_role
+        )
     result["republished_module_files"] = []
     if write and result["relinked_module_files"] and plan.get("classification") == "lightweight":
         result["republished_module_files"] = _republish_relinked_module_outputs(canonical, owner_role=owner_role)
@@ -937,6 +1311,30 @@ def _remove_prior_render_file(canonical: Path, old_locator: str, *, keep: Path) 
     return True
 
 
+def render_locator_for(render_id: str, filename: str) -> str:
+    """Return the canonical POSIX locator for a disposable render entry."""
+    return f"{RENDERS_DIR_REL}/{render_id}/{filename}"
+
+
+def list_active_disposable_renders(root: str | Path) -> dict[str, dict[str, Any]]:
+    """Return active disposable render manifest entries whose files exist safely on disk."""
+    canonical = subject_state.resolve_subject_root(root)
+    if _find_symlink_component(canonical, RENDERS_MANIFEST_REL) is not None:
+        return {}
+    manifest = _load_renders_manifest(canonical)
+    active: dict[str, dict[str, Any]] = {}
+    for render_id, entry in manifest["renders"].items():
+        if not isinstance(entry, dict) or entry.get("status") != "disposable":
+            continue
+        locator = entry.get("locator")
+        parts = _parse_safe_render_locator(locator)
+        if parts is None or _find_symlink_component(canonical, locator) is not None:
+            continue
+        if canonical.joinpath(*parts).is_file():
+            active[render_id] = dict(entry)
+    return active
+
+
 def register_disposable_render(
     root: str | Path,
     *,
@@ -1107,17 +1505,50 @@ def _attempt_duration(attempt: Any) -> float | None:
     return None
 
 
-def _usage_field(entries: list[dict[str, Any]], key: str, unit: str) -> dict[str, Any]:
-    values = [e[key] for e in entries
-              if isinstance(e.get(key), (int, float)) and not isinstance(e.get(key), bool)]
+def _usage_field(entries: list[dict[str, Any]], key: str, unit: str, *, total_attempts: int = 0) -> dict[str, Any]:
+    values = [
+        e[key]
+        for e in entries
+        if key in e
+    ]
+    reported_count = len(values)
+    denom = max(total_attempts, len(entries), reported_count)
+    missing_count = max(0, denom - reported_count)
     if not values:
-        return {"value": None, "unit": unit, "status": "unavailable", "source": None}
-    return {"value": _clean_number(sum(values)), "unit": unit,
-            "status": "provider_reported", "source": "provider"}
+        return {
+            "value": None,
+            "unit": unit,
+            "status": "unavailable",
+            "source": None,
+            "reported_count": 0,
+            "missing_count": missing_count,
+        }
+    return {
+        "value": _clean_number(sum(values)),
+        "unit": unit,
+        "status": "provider_reported",
+        "source": "provider",
+        "reported_count": reported_count,
+        "missing_count": missing_count,
+    }
 
 
 def _clean_number(value: float) -> int | float:
     return int(value) if float(value).is_integer() else round(float(value), 6)
+
+
+def _extract_gap_messages(raw_gaps: Any) -> list[str]:
+    out: list[str] = []
+    if not isinstance(raw_gaps, (list, tuple)):
+        return out
+    for g in raw_gaps:
+        if isinstance(g, dict):
+            msg = g.get("message") or g.get("disclosure")
+            if msg:
+                out.append(str(msg))
+        elif g is not None and str(g).strip():
+            out.append(str(g))
+    return out
 
 
 def build_run_report(
@@ -1128,12 +1559,17 @@ def build_run_report(
     user_wait_seconds: float | None = None,
     queue_delay_seconds: float | None = None,
     peak_concurrency: int | None = None,
-    retries: int = 0,
-    skipped_duplicates: int = 0,
+    retries: int | None = None,
+    slice_retries: int | None = None,
+    skipped_duplicates: int | None = None,
+    cache_hits: int | None = None,
+    escalations: list[dict[str, Any]] | int | None = None,
+    rejected_escalations: list[dict[str, Any]] | None = None,
     gaps: list[Any] | None = None,
     cache_reuse: dict[str, Any] | None = None,
     role_models: list[dict[str, Any]] | None = None,
     provider_usage: list[dict[str, Any]] | None = None,
+    queue_report: dict[str, Any] | None = None,
     stage_durations: dict[str, Any] | None = None,
     solution_audits: list[Any] | None = None,
     review_decisions: list[Any] | None = None,
@@ -1142,29 +1578,115 @@ def build_run_report(
     root: str | Path | None = None,
 ) -> dict[str, Any]:
     """Build an honest run report: wall vs summed worker time, provider counters only (D16)."""
-    durations = [d for d in (_attempt_duration(a) for a in (attempts or [])) if d is not None]
+    qr = queue_report if isinstance(queue_report, dict) else {}
+
+    eff_attempts: list[dict[str, Any]] = (
+        list(attempts)
+        if attempts is not None
+        else [a for a in (qr.get("attempts") or []) if isinstance(a, dict)]
+    )
+    if retries is None:
+        retries = qr.get("retries", 0)
+    eff_peak = peak_concurrency if peak_concurrency is not None else qr.get("peak_concurrency")
+    if skipped_duplicates is not None:
+        eff_skipped_duplicates = int(skipped_duplicates)
+    elif isinstance(qr.get("duplicate_count"), int) and not isinstance(qr.get("duplicate_count"), bool):
+        eff_skipped_duplicates = int(qr["duplicate_count"])
+    elif isinstance(qr.get("skipped_duplicates"), list):
+        eff_skipped_duplicates = len(qr["skipped_duplicates"])
+    else:
+        eff_skipped_duplicates = 0
+
+    if slice_retries is not None:
+        eff_slice_retries = int(slice_retries)
+    elif isinstance(qr.get("slice_retries"), int) and not isinstance(qr.get("slice_retries"), bool):
+        eff_slice_retries = int(qr["slice_retries"])
+    else:
+        eff_slice_retries = 0
+
+    retried_slices = qr.get("retried_slices")
+
+    if cache_hits is not None:
+        eff_cache_hits: int | None = int(cache_hits)
+    elif isinstance(qr.get("cache_hits"), int) and not isinstance(qr.get("cache_hits"), bool):
+        eff_cache_hits = int(qr["cache_hits"])
+    elif isinstance(cache_reuse, dict) and isinstance(cache_reuse.get("cache_hits"), int) and not isinstance(cache_reuse.get("cache_hits"), bool):
+        eff_cache_hits = int(cache_reuse["cache_hits"])
+    else:
+        eff_cache_hits = None
+
+    def escalation_records(override: Any, key: str) -> tuple[list[dict[str, Any]], int]:
+        records = override if override is not None else qr.get(key + "s")
+        if isinstance(records, int) and not isinstance(records, bool):
+            return [], max(0, records)
+        details = _scrub_value(records) if isinstance(records, list) else []
+        count = qr.get(key + "_count") if override is None else None
+        if not isinstance(count, int) or isinstance(count, bool):
+            count = len(details)
+        return details, max(0, count)
+
+    eff_escalations, eff_escalation_count = escalation_records(escalations, "escalation")
+    eff_rejected_escalations, eff_rejected_escalation_count = escalation_records(
+        rejected_escalations, "rejected_escalation",
+    )
+
+    merged_gaps = _handoff_list(gaps)
+    for msg in _extract_gap_messages(qr.get("evidence_gaps")):
+        if msg not in merged_gaps:
+            merged_gaps.append(msg)
+    for rej in eff_rejected_escalations:
+        if isinstance(rej, dict) and rej.get("disclosure"):
+            msg = str(rej["disclosure"])
+            if msg not in merged_gaps:
+                merged_gaps.append(msg)
+
+    durations = [d for d in (_attempt_duration(a) for a in eff_attempts) if d is not None]
     summed_worker = _clean_number(sum(durations)) if durations else None
     active = (
         _clean_number(float(active_processing_seconds)) if active_processing_seconds is not None
         else summed_worker
     )
 
-    entries = [e for e in (provider_usage or []) if isinstance(e, dict)]
-    # Subscription percentages and quota resets are never usage evidence (D16).
-    entries = [{k: v for k, v in e.items()
-                if not str(k).casefold().startswith(("subscription", "quota"))} for e in entries]
-    cost_units = {str(e.get("cost_unit")) for e in entries if e.get("cost") is not None and e.get("cost_unit")}
-    cost_field = _usage_field(entries, "cost", next(iter(cost_units)) if len(cost_units) == 1 else "unavailable")
+    if provider_usage:
+        raw_entries = list(provider_usage)
+    else:
+        raw_entries = []
+        for att in eff_attempts:
+            if not isinstance(att, dict):
+                continue
+            cand = att.get("usage") if isinstance(att.get("usage"), dict) else att.get("provider_usage")
+            if isinstance(cand, dict):
+                raw_entries.append(cand)
+    entries = [cleaned for raw in raw_entries if (cleaned := queue_manager.sanitize_provider_usage(raw)) is not None]
+    total_attempts = max(len(eff_attempts), len(raw_entries))
+    cost_units = {
+        str(e.get("cost_unit"))
+        for e in entries
+        if "cost" in e
+    }
+    cost_field = _usage_field(
+        entries,
+        "cost",
+        next(iter(cost_units)) if len(cost_units) == 1 else "unavailable",
+        total_attempts=total_attempts,
+    )
     if len(cost_units) > 1:
-        cost_field = {"value": None, "unit": "unavailable", "status": "unavailable", "source": None}
+        cost_field = {
+            "value": None,
+            "unit": "unavailable",
+            "status": "unavailable",
+            "source": None,
+            "reported_count": 0,
+            "missing_count": max(total_attempts, len(entries)),
+        }
     usage = {
-        "input_tokens": _usage_field(entries, "input_tokens", "tokens"),
-        "output_tokens": _usage_field(entries, "output_tokens", "tokens"),
-        "cached_tokens": _usage_field(entries, "cached_tokens", "tokens"),
+        "input_tokens": _usage_field(entries, "input_tokens", "tokens", total_attempts=total_attempts),
+        "output_tokens": _usage_field(entries, "output_tokens", "tokens", total_attempts=total_attempts),
+        "cached_tokens": _usage_field(entries, "cached_tokens", "tokens", total_attempts=total_attempts),
         "cost": cost_field,
         "note": (
             "Provider-reported counters only, with units; missing fields are unavailable "
-            "and never inferred from subscription percentages or quotas."
+            "and never inferred from subscription percentages, quotas, or estimates."
         ),
     }
 
@@ -1230,6 +1752,17 @@ def build_run_report(
     def _fmt(value: Any, suffix: str = "s") -> str:
         return f"{value}{suffix}" if isinstance(value, (int, float)) else "unavailable"
 
+    def format_usage(name: str) -> str:
+        field = usage[name]
+        if field["value"] is None:
+            return "unavailable"
+        unit = field["unit"]
+        if field["missing_count"]:
+            reported = field["reported_count"]
+            total = reported + field["missing_count"]
+            unit += f", {reported} of {total} attempts reported"
+        return f"{field['value']} ({unit})"
+
     summary_lines = [
         "# Run summary",
         "",
@@ -1238,15 +1771,20 @@ def build_run_report(
         f"- Active processing: {_fmt(active)}",
         f"- User wait: {_fmt(_clean_number(float(user_wait_seconds)) if user_wait_seconds is not None else None)}",
         f"- Queue delay: {_fmt(_clean_number(float(queue_delay_seconds)) if queue_delay_seconds is not None else None)}",
-        f"- Peak concurrency: {peak_concurrency if peak_concurrency is not None else 'unavailable'}",
+        f"- Peak concurrency: {eff_peak if eff_peak is not None else 'unavailable'}",
+        f"- Cache hits: {eff_cache_hits if eff_cache_hits is not None else 'unavailable'}",
         f"- Retries: {retries}",
-        f"- Skipped duplicates: {skipped_duplicates}",
+        f"- Slice retries: {eff_slice_retries} partial retry batches",
+        f"- Slices retried across attempts: {retried_slices if retried_slices is not None else 'unavailable'}",
+        f"- Escalations: {eff_escalation_count}",
+        f"- Rejected escalations: {eff_rejected_escalation_count}",
+        f"- Skipped duplicates: {eff_skipped_duplicates}",
         f"- Validation status: {validation_label}",
         f"- Execution constraints: {constraints_label}",
-        f"- Input tokens: {usage['input_tokens']['value'] if usage['input_tokens']['value'] is not None else 'unavailable'} ({usage['input_tokens']['unit']})",
-        f"- Output tokens: {usage['output_tokens']['value'] if usage['output_tokens']['value'] is not None else 'unavailable'} ({usage['output_tokens']['unit']})",
-        f"- Cached tokens: {usage['cached_tokens']['value'] if usage['cached_tokens']['value'] is not None else 'unavailable'} ({usage['cached_tokens']['unit']})",
-        f"- Cost: {usage['cost']['value'] if usage['cost']['value'] is not None else 'unavailable'} ({usage['cost']['unit']})",
+        f"- Input tokens: {format_usage('input_tokens')}",
+        f"- Output tokens: {format_usage('output_tokens')}",
+        f"- Cached tokens: {format_usage('cached_tokens')}",
+        f"- Cost: {format_usage('cost')}",
         "",
         usage["note"],
         "",
@@ -1260,17 +1798,24 @@ def build_run_report(
         "active_processing_s": active,
         "user_wait_s": _clean_number(float(user_wait_seconds)) if user_wait_seconds is not None else None,
         "queue_delay_s": _clean_number(float(queue_delay_seconds)) if queue_delay_seconds is not None else None,
-        "peak_concurrency": peak_concurrency,
+        "peak_concurrency": eff_peak,
+        "cache_hits": eff_cache_hits,
         "retries": retries,
-        "skipped_duplicates": skipped_duplicates,
-        "gaps": _handoff_list(gaps),
+        "slice_retries": eff_slice_retries,
+        "retried_slices": retried_slices,
+        "escalation_count": eff_escalation_count,
+        "escalations": eff_escalations,
+        "rejected_escalation_count": eff_rejected_escalation_count,
+        "rejected_escalations": eff_rejected_escalations,
+        "skipped_duplicates": eff_skipped_duplicates,
+        "gaps": merged_gaps,
         "cache_reuse": _scrub_value(cache_reuse) if isinstance(cache_reuse, dict) else cache_reuse,
         "stage_durations": clean_stage_durations,
         "solution_audits": clean_solution_audits,
         "review_decisions": clean_review_decisions,
         "validation_status": clean_validation_status,
         "execution_constraints": clean_constraints,
-        "attempts": copy.deepcopy(attempts or []),
+        "attempts": copy.deepcopy(eff_attempts),
         "roles": roles,
         "usage": usage,
         "summary_text": summary_text,
@@ -1286,7 +1831,52 @@ def build_run_report(
     return report
 
 
-def rescan_and_plan(root: str | Path, *, final_check_policy: str = "automatic") -> dict[str, Any]:
+evidence_schema_digest = evidence.evidence_schema_digest
+
+
+def _derive_current_slices(
+    prev_slices: list[dict[str, Any]],
+    previous: dict[str, Any],
+    current: dict[str, Any],
+    renames: dict[str, str],
+) -> list[dict[str, Any]]:
+    prev_files = _files_of(previous)
+    curr_files = _files_of(current)
+    covered_locs: set[str] = set()
+    curr_slices = []
+    for ps in prev_slices:
+        old_loc = _slice_locator(ps)
+        new_loc = renames.get(old_loc, old_loc)
+        if new_loc not in curr_files:
+            continue
+        covered_locs.add(new_loc)
+        cs = copy.deepcopy(ps)
+        cs["locator"] = new_loc
+        old_file_hash = str((prev_files.get(old_loc) or {}).get("sha256") or "").strip()
+        new_file_hash = str((curr_files.get(new_loc) or {}).get("sha256") or "").strip()
+        # Preserve slice-scoped content_hash when the underlying file's bytes are unchanged.
+        if not (old_file_hash and new_file_hash and old_file_hash == new_file_hash):
+            cs["content_hash"] = new_file_hash or None
+        curr_slices.append(cs)
+    # Only newly discovered files need synthetic slices. Existing files outside
+    # Stage 2 (e.g. course maps) have no prior extraction to revalidate.
+    for loc in sorted(curr_files.keys() - covered_locs - prev_files.keys() - set(renames.values())):
+        entry = curr_files[loc]
+        curr_slices.append({
+            "slice_id": f"{entry.get('source_id') or loc}#full",
+            "locator": loc,
+            "content_hash": entry.get("sha256"),
+            "schema_digest": "",
+        })
+    return curr_slices
+
+
+def rescan_and_plan(
+    root: str | Path,
+    *,
+    final_check_policy: str = "automatic",
+    current_schema_digest: str | None = None,
+) -> dict[str, Any]:
     """Rescan sources, build the smallest-refresh plan against the prior inventory, and apply it."""
     try:
         from scripts import inventory as inventory_mod  # local to avoid cycle at import time
@@ -1298,14 +1888,43 @@ def rescan_and_plan(root: str | Path, *, final_check_policy: str = "automatic") 
     previous = _read_json(state_dir / "inventory.json") or {}
     profile = _read_json(state_dir / "student-profile.json") or {}
     plan_doc = _read_json(state_dir / "planning" / "study-plan.json") or {}
+    prereq_doc = _read_json(state_dir / "planning" / "prerequisite-graph.json")
+    reconciled_doc = _read_json(state_dir / "evidence" / "reconciled.json")
     completed = [str(x) for x in (profile.get("completed") or ()) if isinstance(x, str)]
     current = inventory_mod.scan_inventory(canonical, write=False)
     changes: list[str] = []
     if _mastered_topic_set(profile) - _mastered_topic_set(plan_doc):
         changes.append("mastered_topics")
-    plan = build_update_plan(previous, current, changes=changes, completed_task_ids=completed)
-    with subject_state.preserve_update(canonical) if (not current["unchanged"] or changes) else nullcontext():
+    prev_slices: list[dict[str, Any]] | None = None
+    curr_slices: list[dict[str, Any]] | None = None
+    if isinstance(reconciled_doc, dict) and isinstance(reconciled_doc.get("evidence_slices"), list):
+        prev_slices = [s for s in reconciled_doc["evidence_slices"] if isinstance(s, dict)]
+        renames = review_flow.relink_mapping((current.get("delta") or {}).get("renamed") or [])
+        curr_slices = _derive_current_slices(prev_slices, previous, current, renames)
+    plan = build_update_plan(
+        previous,
+        current,
+        changes=changes,
+        completed_task_ids=completed,
+        previous_slices=prev_slices,
+        current_slices=curr_slices,
+        current_schema_digest=current_schema_digest or evidence_schema_digest(),
+        study_plan=plan_doc if isinstance(plan_doc, dict) and plan_doc else None,
+        prerequisite_graph=prereq_doc if isinstance(prereq_doc, dict) else None,
+    )
+    with subject_state.preserve_update(canonical) if plan["classification"] != "no_change" else nullcontext():
         result = apply_update_plan(canonical, plan, final_check_policy=final_check_policy)
+        if prev_slices is not None and result.get("ok", True):
+            refreshed = refresh_affected_evidence(
+                {k: v for k, v in reconciled_doc.items() if k != "evidence_slices"},
+                removed_locators=plan["delta"]["removed"],
+                changed_locators=plan["delta"]["changed"],
+                renamed_map=renames,
+            )
+            # Retain pending slices with their new hashes so retries cannot reuse stale verification.
+            for key in ("evidence_slices", "affected_topics", "affected_tasks", "reaudit_required", "audits_to_reaudit"):
+                refreshed[key] = plan[key]
+            subject_state.atomic_write_json(canonical / evidence.RECONCILED_REL, refreshed)
         inventory_mod.save_inventory(canonical, current)
         return result
 

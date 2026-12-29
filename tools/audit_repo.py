@@ -309,6 +309,11 @@ def audit_manifest_and_installers(
         errors.append(f"{MANIFEST_NAME}: 'files' must be a non-empty object.")
         return manifest
 
+    prep = declared.get("scripts/doc_prep.py", {})
+    if (not isinstance(prep, dict) or prep.get("disposition") != "runtime_helper"
+            or prep.get("local") is not True or prep.get("web") is not False or prep.get("release") is not True):
+        errors.append(f"{MANIFEST_NAME}: scripts/doc_prep.py must be a local runtime helper included in the release and excluded from web")
+
     # Verify every declared file exists and has explicit membership flags
     for rel, entry in declared.items():
         if not isinstance(entry, dict):
@@ -464,8 +469,65 @@ WEB_ASSET_REQUIRED_MARKERS: tuple[tuple[str, str], ...] = (
 )
 
 
+LOCAL_WORKFLOW_DIRECTIVES = {
+    "SKILL.md": ("role-assignment table", "doc_prep.py", "prerequisite-graph.json",
+                 "selection-rationale.json", "five mandatory audits", "semantic digest",
+                 "retry only missing or rejected slices", "already approved"),
+    "references/intake.md": ("role-assignment table", "high + vision", "medium + vision",
+                             "explicit intake override"),
+    "references/delegation.md": ("doc_prep.py", "already approved", "missing or rejected slices"),
+    "references/planning.md": ("prerequisite-graph.json", "selection-rationale.json",
+                               "five mandatory audits", "semantic digest"),
+    "references/outputs.md": ("semantic digest", "cache hits", "slice retries", "unavailable"),
+}
+BROWSER_WORKFLOW_DIRECTIVES = (
+    "five mandatory audits", "evidence (", "foundations (", "minimality (", "coverage (",
+    "progression (", "distinct learning value", "skip repetitive drills",
+    "recursive prerequisites", "course, td, tp", "diagrams", "unverified visual as an evidence gap",
+)
+
+
+def check_workflow_directives(rel: str, text: str, markers: tuple[str, ...], errors: list[str]) -> None:
+    lowered = text.lower()
+    for marker in markers:
+        if marker not in lowered:
+            errors.append(f"{rel}: missing Track 3 directive {marker!r}")
+
+
+def audit_workflow_directives(root: Path, tracked_files: list[Path], errors: list[str]) -> None:
+    for rel, text in _local_texts(root, tracked_files):
+        if rel in LOCAL_WORKFLOW_DIRECTIVES:
+            check_workflow_directives(rel, text, LOCAL_WORKFLOW_DIRECTIVES[rel], errors)
+
+
+def browser_instructions(rel: str, text: str) -> str:
+    """Check the prompt a student copies, excluding metadata and follow-up prompts."""
+    if rel == "assets/web-skill/SKILL.md":
+        return text.split("---", 2)[-1].strip()
+    blocks = re.findall(r"^```text\n(.*?)\n```", text, re.M | re.S)
+    index = 2 if rel == "assets/STUDY_PLAN_GEMINI.md" else 0
+    return blocks[index].strip() if len(blocks) > index else ""
+
+
+def audit_domain_terms(root: Path, tracked_files: list[Path], errors: list[str]) -> None:
+    tracked = {p.relative_to(root).as_posix() for p in tracked_files}
+    for rel in ("GLOSSARY.md", *LOCAL_TRACK2_PATHS, *WEB_ASSET_PATHS):
+        if rel not in tracked or not (root / rel).is_file():
+            if rel == "GLOSSARY.md":
+                errors.append("Missing tracked GLOSSARY.md")
+            continue
+        text = (root / rel).read_text(encoding="utf-8", errors="replace")
+        if rel == "GLOSSARY.md":
+            for term in ("Question type", "Evidence gap"):
+                if not re.search(rf"^\*\*{term}\*\*:\n\S", text, re.M):
+                    errors.append(f"{rel}: missing definition for {term}")
+            text = text.replace("_Avoid_: Question family, exercise family", "")
+        if re.search(r"\bquestion[\s_-]+famil(?:y|ies)\b", text, re.I):
+            errors.append(f"{rel}: retired terminology, use question type")
+
+
 def audit_web_assets(root: Path, tracked_files: list[Path], errors: list[str]) -> None:
-    """Audit tracked web/chat assets for Track 2 parity and zero stale regressions."""
+    """Audit tracked web/chat assets for workflow parity and zero stale regressions."""
     tracked_by_rel = {p.relative_to(root).as_posix(): p for p in tracked_files}
     for rel in WEB_ASSET_PATHS:
         path = tracked_by_rel.get(rel)
@@ -486,6 +548,7 @@ def audit_web_assets(root: Path, tracked_files: list[Path], errors: list[str]) -
                     errors.append(f"{rel}:{lineno}: {label}: {line.strip()[:120]}")
 
         lowered = text.lower()
+        check_workflow_directives(rel, browser_instructions(rel, text), BROWSER_WORKFLOW_DIRECTIVES, errors)
         for token, description in WEB_ASSET_REQUIRED_MARKERS:
             if token not in lowered:
                 errors.append(f"{rel}: missing required Track 2 directive ({description}): expected {token!r}")
@@ -676,6 +739,8 @@ def main(argv: list[str] | None = None) -> int:
     if version:
         audit_pinned_urls(root, files, manifest, version, errors)
 
+    audit_workflow_directives(root, tracked_files, errors)
+    audit_domain_terms(root, tracked_files, errors)
     audit_web_assets(root, tracked_files, errors)
 
     if args.dist_dir and manifest and version:

@@ -9,6 +9,7 @@ A subject taught in the course, such as inheritance. One topic can include sever
 
 **Question type**:
 A problem students solve using the same underlying skill, even when the wording or data changes. Tracing an overridden method and determining constructor order are different question types within inheritance.
+_Avoid_: Question family, exercise family
 
 **Recurrence**:
 The number of distinct, readable, comparable past exams containing a **topic** or **question type**, shown against the total examined. Multiple appearances in one exam count once, even when several question types cover the same topic.
@@ -38,3 +39,6 @@ A phone-friendly plain-text copy of the **study plan** that shares its sections,
 
 **Exam pattern report**:
 A separate account of which **question types** recur and which past exams provide the evidence.
+
+**Evidence gap**:
+An unreadable, missing, or unverified source or prerequisite surfaced explicitly in a **study plan** or **exam pattern report** rather than guessed.

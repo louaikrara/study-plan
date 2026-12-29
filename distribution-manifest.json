@@ -102,6 +102,12 @@
       "web": false,
       "release": true
     },
+    "scripts/doc_prep.py": {
+      "disposition": "runtime_helper",
+      "local": true,
+      "web": false,
+      "release": true
+    },
     "scripts/evidence.py": {
       "disposition": "runtime_helper",
       "local": true,
@@ -202,6 +208,8 @@
       "docs/adr/0001-progressive-two-section-plan.md": "documentation",
       "docs/adr/0002-native-bidi-no-rtl-markers.md": "documentation",
       "docs/adr/0003-zed-preview-and-unicode-math.md": "documentation",
+      "docs/adr/0004-stdlib-document-preparation-and-cache.md": "documentation",
+      "docs/adr/0005-five-audits-and-digest-review-invalidation.md": "documentation",
       "install.sh": "installer",
       "install.ps1": "installer",
       "distribution-manifest.json": "distribution_manifest",
