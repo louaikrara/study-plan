@@ -502,7 +502,7 @@ class TestValidationAndRelease(unittest.TestCase):
     )
     _CORE_LOWER = (
         "union of sittings", "no exams", "canonical id", "never quote",
-        "family formation", "worker prompt", "no secondary upload is required to start",
+        "question type grouping", "worker prompt", "no secondary upload is required to start",
         "never claim you launched, timed, or cancelled", "100% manual", "stable ids",
         "independent review", "instructor guidance", "prerequisites", "rtl",
     )
@@ -549,7 +549,7 @@ class TestValidationAndRelease(unittest.TestCase):
     def test_basic_review_and_continuation_blocks_synchronized(self) -> None:
         _starter, review, cont = self._basic_blocks()
         review_lower = review.lower()
-        for token in ("study_review.md", "family formation", "canonical id"):
+        for token in ("study_review.md", "question type grouping", "canonical id"):
             self.assertIn(token, review_lower)
         self.assertIn("never quote", review_lower)
         self.assertIn("priorities", review_lower)
@@ -636,6 +636,8 @@ class TestValidationAndRelease(unittest.TestCase):
             "docs/adr/0001-progressive-two-section-plan.md",
             "docs/adr/0002-native-bidi-no-rtl-markers.md",
             "docs/adr/0003-zed-preview-and-unicode-math.md",
+            "docs/adr/0004-stdlib-document-preparation-and-cache.md",
+            "docs/adr/0005-five-audits-and-digest-review-invalidation.md",
         )
         for rel in domain_docs:
             self.assertTrue((ROOT / rel).is_file(), f"Missing domain doc: {rel}")
@@ -672,6 +674,117 @@ class TestValidationAndRelease(unittest.TestCase):
         if dist_dir is not None:
             cmd.extend(["--dist-dir", str(dist_dir)])
         return subprocess.run(cmd, cwd=repo_dir, capture_output=True, text=True, encoding="utf-8", errors="replace")
+
+    def test_track3_vocabulary_and_exemptions(self) -> None:
+        retired = "question " + "family"
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            self._copy_tracked_repo(repo)
+            glossary = repo / "GLOSSARY.md"
+            original = glossary.read_text(encoding="utf-8")
+            subprocess.run(["git", "rm", "--cached", "-q", glossary.name], cwd=repo, check=True)
+            result = self._run_repo_audit(repo)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("Missing tracked GLOSSARY.md", result.stderr)
+            subprocess.run(["git", "add", glossary.name], cwd=repo, check=True)
+            for term in ("Question type", "Evidence gap"):
+                glossary.write_text(original.replace(f"**{term}**:", "**Removed**:"), encoding="utf-8")
+                result = self._run_repo_audit(repo)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(f"GLOSSARY.md: missing definition for {term}", result.stderr)
+            glossary.write_text(original, encoding="utf-8")
+            for rel in ("GLOSSARY.md", "references/planning.md", "assets/web-skill/SKILL.md"):
+                path = repo / rel
+                before = path.read_text(encoding="utf-8")
+                path.write_text(before + "\nUse " + retired, encoding="utf-8")
+                result = self._run_repo_audit(repo)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(f"{rel}: retired", result.stderr)
+                path.write_text(before, encoding="utf-8")
+            scratch = repo / ".scratch/GLOSSARY.md"
+            scratch.parent.mkdir(exist_ok=True)
+            scratch.write_text(retired, encoding="utf-8")
+            result = self._run_repo_audit(repo)
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_document_preparation_distribution_contract(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            self._copy_tracked_repo(repo)
+            path = repo / "distribution-manifest.json"
+            manifest = json.loads(path.read_text(encoding="utf-8"))
+            helper = "scripts/doc_prep.py"
+            entry = manifest["files"][helper]
+            for change in ({"local": False}, {"release": False}, {"web": True}, {"disposition": "development"}, None):
+                with self.subTest(change=change):
+                    if change is None:
+                        del manifest["files"][helper]
+                    else:
+                        manifest["files"][helper] = entry | change
+                    path.write_text(json.dumps(manifest), encoding="utf-8")
+                    result = self._run_repo_audit(repo)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("scripts/doc_prep.py must be a local", result.stderr)
+            shutil.copy2(ROOT / path.name, path)
+            for name in ("install.sh", "install.ps1"):
+                installer = repo / name
+                original = installer.read_text(encoding="utf-8")
+                installer.write_text(original.replace(helper, "scripts/removed.py"), encoding="utf-8")
+                result = self._run_repo_audit(repo)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(helper, result.stderr)
+                installer.write_text(original + "\n# local note\n", encoding="utf-8")
+            result = self._run_repo_audit(repo)
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_track3_workflow_directives(self) -> None:
+        directives = {
+            "SKILL.md": ("role-assignment table", "doc_prep.py", "prerequisite-graph.json",
+                         "selection-rationale.json", "five mandatory audits", "semantic digest",
+                         "retry only missing or rejected slices", "already approved"),
+            "references/intake.md": ("role-assignment table", "high + vision", "medium + vision",
+                                     "explicit intake override"),
+            "references/delegation.md": ("doc_prep.py", "already approved", "missing or rejected slices"),
+            "references/planning.md": ("prerequisite-graph.json", "selection-rationale.json",
+                                       "five mandatory audits", "semantic digest"),
+            "references/outputs.md": ("semantic digest", "cache hits", "slice retries", "unavailable"),
+        }
+        browser = ("five mandatory audits", "evidence (", "foundations (", "minimality (", "coverage (",
+                   "progression (", "distinct learning value", "skip repetitive drills",
+                   "recursive prerequisites", "course, td, tp", "diagrams", "unverified visual as an evidence gap")
+        for asset in ("assets/web-skill/SKILL.md", "assets/STUDY_PLAN_GEMINI.md", "assets/STUDY_PLAN_BASIC_CHAT.md"):
+            directives[asset] = browser
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            self._copy_tracked_repo(repo)
+            for rel, markers in directives.items():
+                path = repo / rel
+                original = path.read_text(encoding="utf-8")
+                for marker in markers:
+                    with self.subTest(rel=rel, marker=marker):
+                        path.write_text(re.sub(re.escape(marker), "removed", original, flags=re.I), encoding="utf-8")
+                        result = self._run_repo_audit(repo)
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertIn(f"{rel}: missing Track 3 directive {marker!r}", result.stderr)
+                path.write_text(original + "\n", encoding="utf-8")
+            result = self._run_repo_audit(repo)
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_basic_starter_cannot_borrow_audits_from_review_prompt(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            self._copy_tracked_repo(repo)
+            path = repo / "assets/STUDY_PLAN_BASIC_CHAT.md"
+            starter, divider, review = path.read_text(encoding="utf-8").partition("## Review")
+            marker = "five mandatory audits"
+            self.assertIn(marker, review)
+            path.write_text(starter.replace(marker, "checks") + divider + review, encoding="utf-8")
+            result = self._run_repo_audit(repo)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(f"missing Track 3 directive {marker!r}", result.stderr)
+            path.write_text(starter + divider + review.replace(marker, "five required audits"), encoding="utf-8")
+            result = self._run_repo_audit(repo)
+            self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_web_asset_mutations_and_exemptions(self) -> None:
         assets = ("assets/web-skill/SKILL.md", "assets/STUDY_PLAN_GEMINI.md", "assets/STUDY_PLAN_BASIC_CHAT.md")
