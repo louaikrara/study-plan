@@ -217,7 +217,7 @@ class TestIntakeForm(unittest.TestCase):
             self.assertEqual(numbers, list(range(1, len(numbers) + 1)))
             self.assertEqual(len(keys), len(set(keys)))
 
-            # All 6 applicable roles explained with independent supported suggestions (no codes)
+            # All 6 applicable worker roles appear in the compact table with independent supported suggestions (no codes)
             expected_roles = (
                 "course_reader",
                 "td_tp_reader",
@@ -227,8 +227,11 @@ class TestIntakeForm(unittest.TestCase):
                 "final_checker",
             )
             self.assertEqual(tuple(form["applicable_roles"]), expected_roles)
+            self.assertIn("role_assignments", keys)
+            table_roles = {row["role"] for row in form["role_assignment_table"]}
             for role in expected_roles:
-                self.assertIn(f"role_{role}", keys)
+                self.assertNotIn(f"role_{role}", keys)
+                self.assertIn(role, table_roles)
                 sugg = form["suggested_roles"][role]
                 self.assertIsNotNone(sugg)
                 self.assertNotIn("code", sugg)
@@ -289,8 +292,9 @@ class TestIntakeForm(unittest.TestCase):
             self.assertEqual(ro["fresh_planner"]["display_name"], "Alpha Core")
 
             rendered = intake.render_intake_form(form)
-            self.assertIn("Main agent", rendered)
+            self.assertIn("Main orchestrator", rendered)
             self.assertIn("Fresh planner", rendered)
+            self.assertIn("| Role | Target effort | Suggested model | Provider |", rendered)
             self.assertIn("| Model | Supported efforts |", rendered)
             self.assertIn("| Alpha Lite | low, medium |", rendered)
             self.assertIn("| Beta Review | medium, high |", rendered)
@@ -427,12 +431,14 @@ class TestIntakeForm(unittest.TestCase):
         self.assertNotIn("strategy", resumed_clean["reused_keys"])
         self.assertIn("role_course_reader", {s["key"] for s in resumed_clean["suppressed_keys"]})
 
-        # Adding a past exam on resume asks ONLY exam_reader (plus instructor_continuity)
+        # Adding a past exam on resume asks ONLY role_assignments (for exam_reader) plus instructor_continuity
         resumed_exam = intake.build_intake_form(
             settled_profile, make_exam_inventory(needs_visual=False), caps
         )
         rkeys = [q["key"] for q in resumed_exam["questions"]]
-        self.assertEqual(rkeys, ["role_exam_reader", "instructor_continuity"])
+        self.assertEqual(rkeys, ["role_assignments", "instructor_continuity"])
+        role_q = next(q for q in resumed_exam["questions"] if q["key"] == "role_assignments")
+        self.assertEqual(role_q["meta"]["pending_roles"], ["exam_reader"])
         self.assertTrue(resumed_exam["follow_up_required"])
 
 
@@ -1373,7 +1379,8 @@ class TestEffortMatchingAndCapabilityRanking(unittest.TestCase):
                     caps,
                 )
                 self.assertIn("difficult_scan", form["applicable_roles"])
-                self.assertIn("role_difficult_scan", form["key_to_number"])
+                self.assertIn("role_assignments", form["key_to_number"])
+                self.assertIn("difficult_scan", {r["role"] for r in form["role_assignment_table"]})
                 self.assertTrue(form["needs_visual_escalation"])
                 scan_sugg = form["suggested_roles"]["difficult_scan"]
                 self.assertIsNotNone(scan_sugg)
@@ -1403,9 +1410,9 @@ class TestEffortMatchingAndCapabilityRanking(unittest.TestCase):
         )
         # difficult_scan is already active for the scanned course, so do not defer it to future exams
         self.assertEqual(form_course["conditional_exam_settings"], ["role_exam_reader", "instructor_continuity"])
-        scan_q = next(q for q in form_course["questions"] if q["key"] == "role_difficult_scan")
+        scan_row = next(r for r in form_course["role_assignment_table"] if r["role"] == "difficult_scan")
         for role_word in ("course", "td", "tp", "exam", "correction"):
-            self.assertIn(role_word, scan_q["description"].lower())
+            self.assertIn(role_word, scan_row["description"].lower())
 
         # Replying "no previous exams" on a mixed folder with a scanned COURSE keeps difficult_scan
         mixed_inv = make_exam_inventory(needs_visual=False)
@@ -1633,10 +1640,13 @@ class TestFreshPlannerIntake(unittest.TestCase):
         self.assertTrue(planner_sugg["matches_main_agent"])
         self.assertFalse(planner_sugg["overridden"])
 
-        planner_q = next((q for q in form["questions"] if q["key"] == "role_planner"), None)
-        self.assertIsNotNone(planner_q)
-        self.assertFalse(planner_q["required"])
-        self.assertEqual(planner_q["default"], "Alpha Deep xhigh")
+        planner_row = next((r for r in form["role_assignment_table"] if r["role"] == "planner"), None)
+        self.assertIsNotNone(planner_row)
+        self.assertFalse(planner_row["read_only"])
+        self.assertEqual(planner_row["suggested_model"], "Alpha Deep")
+        self.assertEqual(planner_row["suggested_effort"], "xhigh")
+        self.assertIn("role_assignments", form["key_to_number"])
+        self.assertNotIn("role_planner", form["key_to_number"])
 
         rendered = intake.render_intake_form(form)
         self.assertIn("Fresh planner", rendered)
@@ -1818,10 +1828,10 @@ class TestFreshPlannerIntake(unittest.TestCase):
         # Numbered clause override works too, and explicit override clears session_inheritance_unavailable.
         caps_unavail = make_base_capabilities(session_inheritance="unavailable")
         form_unavail = intake.build_intake_form({}, inv, caps_unavail)
-        pnum = form_unavail["key_to_number"]["role_planner"]
+        pnum = form_unavail["key_to_number"]["role_assignments"]
         num_parsed = intake.parse_intake_reply(
             form_unavail,
-            f"accept suggestions, {pnum} Beta Review high, execution autonomous, language english",
+            f"accept suggestions, {pnum} planner: Beta Review high, execution autonomous, language english",
             {},
             caps_unavail,
         )
@@ -1930,6 +1940,357 @@ class TestFreshPlannerIntake(unittest.TestCase):
         )
         self.assertTrue(same_parsed["role_selections"]["planner"]["matches_main_agent"])
         self.assertFalse(same_parsed["role_selections"]["planner"]["overridden"])
+
+
+class TestCompactRoleAssignmentTable(unittest.TestCase):
+    def test_renders_compact_table_and_single_numbered_question(self) -> None:
+        caps = make_base_capabilities()
+        inv = make_exam_inventory(needs_visual=True)
+        form = intake.build_intake_form({"module_name": "Linear Algebra"}, inv, caps)
+
+        keys = [q["key"] for q in form["questions"]]
+        # Separate per-role numbered questions are replaced by one role_assignments question.
+        for role in (*intake.ROLES, intake.PLANNER_ROLE):
+            self.assertNotIn(f"role_{role}", keys)
+        self.assertIn("role_assignments", keys)
+        self.assertEqual(keys.count("role_assignments"), 1)
+
+        table = form["role_assignment_table"]
+        expected_order = [
+            ("main_agent", "Main orchestrator", "medium"),
+            ("course_reader", "Course reader", "medium"),
+            ("td_tp_reader", "TD/TP reader", "medium"),
+            ("exam_reader", "Exam reader", "high"),
+            ("difficult_scan", "Difficult scan reader", "high"),
+            ("planner", "Fresh planner", "medium"),
+            ("reviewer", "Independent reviewer", "high"),
+            ("final_checker", "Final checker", "medium"),
+        ]
+        self.assertEqual(
+            [(r["role"], r["label"], r["target_effort"]) for r in table],
+            expected_order,
+        )
+        for row in table:
+            self.assertIn("suggested_model", row)
+            self.assertIn("provider", row)
+        self.assertTrue(table[0]["read_only"])
+
+        rendered = intake.render_intake_form(form)
+        self.assertIn("| Role | Target effort | Suggested model | Provider |", rendered)
+        for _, label, _ in expected_order:
+            self.assertIn(f"| {label} |", rendered)
+        role_q = next(q for q in form["questions"] if q["key"] == "role_assignments")
+        self.assertIn(f"**{role_q['number']}. ", rendered)
+
+    def test_single_numbered_reply_accepts_all_or_parses_oneline_overrides(self) -> None:
+        caps = make_base_capabilities()
+        inv = make_exam_inventory(needs_visual=True)
+        form = intake.build_intake_form({"module_name": "Linear Algebra"}, inv, caps)
+        role_num = form["key_to_number"]["role_assignments"]
+        exec_num = form["key_to_number"]["execution"]
+        lang_num = form["key_to_number"]["output_language"]
+        workers_num = form["key_to_number"]["max_workers"]
+
+        # 1. Accept-all via single numbered reply assigns all suggested roles without defaulting non-role questions.
+        accepted = intake.parse_intake_reply(form, f"{role_num} A", {"module_name": "Linear Algebra"}, caps)
+        for role in (*intake.ROLES, intake.PLANNER_ROLE):
+            self.assertEqual(
+                accepted["role_selections"][role]["model_id"],
+                form["suggested_roles"][role]["model_id"],
+            )
+            self.assertEqual(
+                accepted["role_selections"][role]["effort"],
+                form["suggested_roles"][role]["effort"],
+            )
+        self.assertNotIn("execution", accepted["answers"])
+        self.assertNotIn("output_language", accepted["answers"])
+        self.assertNotIn("max_workers", accepted["answers"])
+        self.assertNotIn("spending_limit", accepted["answers"])
+        self.assertEqual(accepted["grants"].get("beta"), "default_denied")
+        self.assertFalse(accepted["consent"]["new_spending"])
+
+        # 2. One-line multi-role override including planner and difficult_scan + non-role numbered replies.
+        reply = (
+            f"{role_num} exam_reader: Alpha Core high, "
+            "difficult_scan: Alpha Core high, "
+            "planner: Alpha Deep high, "
+            "reviewer: Beta Review high, "
+            f"{workers_num} 3, {exec_num} A, {lang_num} B"
+        )
+        overridden = intake.parse_intake_reply(form, reply, {"module_name": "Linear Algebra"}, caps)
+        self.assertEqual(overridden["conflicts"], [])
+        self.assertEqual(overridden["unresolved_required"], [])
+        roles = overridden["role_selections"]
+        self.assertEqual(roles["exam_reader"]["model_id"], "alpha-core")
+        self.assertEqual(roles["exam_reader"]["effort"], "high")
+        self.assertEqual(roles["difficult_scan"]["model_id"], "alpha-core")
+        self.assertEqual(roles["difficult_scan"]["effort"], "high")
+        self.assertEqual(roles["planner"]["model_id"], "alpha-deep")
+        self.assertEqual(roles["planner"]["effort"], "high")
+        self.assertTrue(roles["planner"]["overridden"])
+        self.assertEqual(roles["reviewer"]["provider"], "beta")
+        self.assertEqual(roles["reviewer"]["model_id"], "beta-review")
+        self.assertEqual(roles["reviewer"]["effort"], "high")
+        # Unspecified roles keep their suggested defaults.
+        self.assertEqual(roles["course_reader"]["model_id"], form["suggested_roles"]["course_reader"]["model_id"])
+        self.assertEqual(roles["td_tp_reader"]["model_id"], form["suggested_roles"]["td_tp_reader"]["model_id"])
+        self.assertEqual(roles["final_checker"]["model_id"], form["suggested_roles"]["final_checker"]["model_id"])
+        # Non-role numbered replies remain intact.
+        self.assertEqual(overridden["answers"]["max_workers"], 3)
+        self.assertEqual(overridden["answers"]["execution"], "autonomous")
+        self.assertEqual(overridden["answers"]["output_language"], "english")
+        self.assertEqual(overridden["grants"].get("beta"), "default_denied")
+
+        # 3. Legacy numbered role_selections form continues to parse legacy role numbers cleanly.
+        legacy_form = {
+            "schema_version": "1.2.0",
+            "has_exams": True,
+            "applicable_roles": list(intake.ROLES),
+            "suggested_roles": form["suggested_roles"],
+            "model_catalog": form["model_catalog"],
+            "questions": [
+                {"key": "role_exam_reader", "number": 1, "kind": "model_effort", "prompt": "Exam reader", "options": [], "default": "Alpha Deep high", "required": False},
+                {"key": "execution", "number": 2, "kind": "single_choice", "prompt": "Execution?", "options": [{"code": "A", "label": "Autonomous", "value": "autonomous"}], "default": None, "required": True},
+            ],
+            "key_to_number": {"role_exam_reader": 1, "execution": 2},
+            "number_to_key": {"1": "role_exam_reader", "2": "execution"},
+        }
+        legacy_parsed = intake.parse_intake_reply(legacy_form, "1 Alpha Core high, 2 A", {}, caps)
+        self.assertEqual(legacy_parsed["role_selections"]["exam_reader"]["model_id"], "alpha-core")
+        self.assertEqual(legacy_parsed["role_selections"]["exam_reader"]["effort"], "high")
+        self.assertEqual(legacy_parsed["answers"]["execution"], "autonomous")
+
+        # 4. Unknown role or read-only main_agent override inside role_assignments reports a conflict.
+        bad_role = intake.parse_intake_reply(
+            form,
+            f"{role_num} bogus_role: Alpha Core high, main_agent: Alpha Deep high",
+            {"module_name": "Linear Algebra"},
+            caps,
+        )
+        conflict_keys = {c["key"] for c in bad_role["conflicts"]}
+        self.assertIn("role_assignments", conflict_keys)
+        self.assertIn("role_main_agent", conflict_keys)
+
+        # 5. Table display-name aliases, short aliases ("course:", "scan:"), and option value "accept_suggested".
+        alias_parsed = intake.parse_intake_reply(
+            form,
+            f"{role_num} Difficult scan reader: Alpha Core high, Independent reviewer: Alpha Deep high, course: Alpha Core medium",
+            {"module_name": "Linear Algebra"},
+            caps,
+        )
+        self.assertEqual(alias_parsed["conflicts"], [])
+        self.assertEqual(alias_parsed["role_selections"]["difficult_scan"]["model_id"], "alpha-core")
+        self.assertEqual(alias_parsed["role_selections"]["reviewer"]["model_id"], "alpha-deep")
+        self.assertEqual(alias_parsed["role_selections"]["course_reader"]["model_id"], "alpha-core")
+
+        scan_parsed = intake.parse_intake_reply(
+            form,
+            f"{role_num} scan: Alpha Core high",
+            {"module_name": "Linear Algebra"},
+            caps,
+        )
+        self.assertEqual(scan_parsed["conflicts"], [])
+        self.assertEqual(scan_parsed["role_selections"]["difficult_scan"]["model_id"], "alpha-core")
+
+        opt_val_parsed = intake.parse_intake_reply(
+            form,
+            f"{role_num} accept_suggested",
+            {"module_name": "Linear Algebra"},
+            caps,
+        )
+        self.assertEqual(opt_val_parsed["conflicts"], [])
+        self.assertEqual(
+            opt_val_parsed["role_selections"]["exam_reader"]["model_id"],
+            form["suggested_roles"]["exam_reader"]["model_id"],
+        )
+
+        # 5b. "accept suggested roles except ..." and "accept all except ..." stay scoped to roles.
+        for phrase in ("accept suggested roles except", "accept all except"):
+            exc_parsed = intake.parse_intake_reply(
+                form,
+                f"{role_num} {phrase} exam_reader: Alpha Core high",
+                {"module_name": "Linear Algebra"},
+                caps,
+            )
+            self.assertEqual(exc_parsed["conflicts"], [])
+            self.assertEqual(exc_parsed["role_selections"]["exam_reader"]["model_id"], "alpha-core")
+            self.assertEqual(
+                exc_parsed["role_selections"]["reviewer"]["model_id"],
+                form["suggested_roles"]["reviewer"]["model_id"],
+            )
+            self.assertNotIn("execution", exc_parsed["answers"])
+            self.assertNotIn("max_workers", exc_parsed["answers"])
+            self.assertNotIn("spending_limit", exc_parsed["answers"])
+
+        # 6. Accept-all when difficult_scan has no vision suggestion keeps role_assignments unresolved.
+        no_vis_caps = make_base_capabilities(
+            providers=[
+                {
+                    "provider": "alpha",
+                    "model_id": "nv-only",
+                    "display_name": "NV Only",
+                    "supported_efforts": ["low", "medium", "high"],
+                    "vision": False,
+                    "available": True,
+                }
+            ]
+        )
+        no_vis_form = intake.build_intake_form({"module_name": "Optics"}, inv, no_vis_caps)
+        nv_num = no_vis_form["key_to_number"]["role_assignments"]
+        nv_q = next(q for q in no_vis_form["questions"] if q["key"] == "role_assignments")
+        self.assertTrue(nv_q["required"])
+        self.assertIsNone(nv_q["default"])
+        nv_parsed = intake.parse_intake_reply(no_vis_form, f"{nv_num} A", {"module_name": "Optics"}, no_vis_caps)
+        self.assertTrue(any(item["key"] == "role_assignments" for item in nv_parsed["unresolved_required"]))
+
+    def test_consent_and_spending_cannot_be_bypassed_by_defaults_or_oneline_overrides(self) -> None:
+        caps = make_base_capabilities()
+        caps["providers"].append({
+            "provider": "gamma",
+            "model_id": "gamma-paid",
+            "display_name": "Gamma Paid",
+            "supported_efforts": ["high"],
+            "vision": True,
+            "reasoning_tier": "high",
+            "extraction_reliability": "high",
+            "context_window": 200000,
+            "cost_tier": "high",
+            "new_spending_required": True,
+            "available": True,
+        })
+        inv = make_exam_inventory(needs_visual=True)
+        form = intake.build_intake_form({"module_name": "Physics"}, inv, caps)
+        role_num = form["key_to_number"]["role_assignments"]
+        beta_grant_num = form["key_to_number"]["provider_grant:beta"]
+        gamma_grant_num = form["key_to_number"]["provider_grant:gamma"]
+        spend_num = form["key_to_number"]["spending_limit"]
+
+        # Sharing consent and spending authorization stay separate numbered questions.
+        self.assertNotEqual(beta_grant_num, role_num)
+        self.assertNotEqual(gamma_grant_num, role_num)
+        self.assertNotEqual(spend_num, role_num)
+
+        # 1. One-line override to paid cross-provider model without sharing or spending consent is blocked.
+        no_consent = intake.parse_intake_reply(
+            form,
+            f"{role_num} exam_reader: Gamma Paid high, execution autonomous, language english",
+            {"module_name": "Physics"},
+            caps,
+        )
+        blocked = intake.validate_model_and_consent(
+            {**no_consent["answers"], "roles": no_consent["role_selections"]},
+            caps,
+            no_consent["grants"],
+            consent=no_consent["consent"],
+            has_exams=True,
+            needs_visual_escalation=True,
+        )
+        self.assertFalse(blocked["ok"])
+        bcodes = {(b["code"], b["role"]) for b in blocked["blockers"]}
+        self.assertIn(("missing_sharing_grant", "exam_reader"), bcodes)
+        self.assertIn(("missing_spending_consent", "exam_reader"), bcodes)
+
+        # 2. Granting sharing alone does NOT unlock new spending for non-planner override.
+        share_only = intake.parse_intake_reply(
+            form,
+            f"{role_num} exam_reader: Gamma Paid high, {gamma_grant_num} B, execution autonomous, language english",
+            {"module_name": "Physics"},
+            caps,
+        )
+        spend_blocked = intake.validate_model_and_consent(
+            {**share_only["answers"], "roles": share_only["role_selections"]},
+            caps,
+            share_only["grants"],
+            consent=share_only["consent"],
+            has_exams=True,
+            needs_visual_escalation=True,
+        )
+        self.assertFalse(spend_blocked["ok"])
+        self.assertIn(
+            ("missing_spending_consent", "exam_reader"),
+            {(b["code"], b["role"]) for b in spend_blocked["blockers"]},
+        )
+
+        # 3. Smuggling consent/spending flags inside the role_assignments line is rejected, not honored.
+        smuggled = intake.parse_intake_reply(
+            form,
+            f"{role_num} accept, provider_grant:gamma: true, spending_limit: B",
+            {"module_name": "Physics"},
+            caps,
+        )
+        self.assertEqual(smuggled["grants"].get("gamma"), "default_denied")
+        self.assertFalse(smuggled["consent"]["new_spending"])
+        smuggled_details = " ".join(c["detail"] for c in smuggled["conflicts"])
+        self.assertNotIn("'accept'", smuggled_details)
+        self.assertIn("provider_grant", smuggled_details)
+        self.assertIn("spending_limit", smuggled_details)
+
+        # 4. Explicit separate confirmations unlock the override cleanly.
+        approved = intake.parse_intake_reply(
+            form,
+            (
+                f"{role_num} exam_reader: Gamma Paid high, "
+                f"{gamma_grant_num} B, {spend_num} B, "
+                "execution autonomous, language english"
+            ),
+            {"module_name": "Physics"},
+            caps,
+        )
+        ok_res = intake.validate_model_and_consent(
+            {**approved["answers"], "roles": approved["role_selections"]},
+            caps,
+            approved["grants"],
+            consent=approved["consent"],
+            has_exams=True,
+            needs_visual_escalation=True,
+        )
+        self.assertTrue(ok_res["ok"], ok_res["blockers"])
+
+        # 5. Default suggestion triggering cross-provider sharing or new spending is still blocked without explicit consent.
+        cross_default_caps = make_base_capabilities(
+            providers=[
+                {
+                    "provider": "alpha",
+                    "model_id": "alpha-nv",
+                    "display_name": "Alpha NV",
+                    "supported_efforts": ["medium", "high"],
+                    "vision": False,
+                    "available": True,
+                },
+                {
+                    "provider": "gamma",
+                    "model_id": "gamma-vis-paid",
+                    "display_name": "Gamma Vis Paid",
+                    "supported_efforts": ["medium", "high"],
+                    "vision": True,
+                    "new_spending_required": True,
+                    "available": True,
+                },
+            ]
+        )
+        cd_form = intake.build_intake_form({"module_name": "Biology"}, inv, cross_default_caps)
+        self.assertEqual(cd_form["suggested_roles"]["difficult_scan"]["provider"], "gamma")
+        cd_num = cd_form["key_to_number"]["role_assignments"]
+        cd_parsed = intake.parse_intake_reply(
+            cd_form,
+            f"{cd_num} A, accept defaults, execution autonomous, language english",
+            {"module_name": "Biology"},
+            cross_default_caps,
+        )
+        self.assertEqual(cd_parsed["grants"].get("gamma"), "default_denied")
+        self.assertFalse(cd_parsed["consent"]["new_spending"])
+        cd_val = intake.validate_model_and_consent(
+            {**cd_parsed["answers"], "roles": cd_parsed["role_selections"]},
+            cross_default_caps,
+            cd_parsed["grants"],
+            consent=cd_parsed["consent"],
+            has_exams=True,
+            needs_visual_escalation=True,
+        )
+        self.assertFalse(cd_val["ok"])
+        cd_codes = {(b["code"], b["role"]) for b in cd_val["blockers"]}
+        self.assertIn(("missing_sharing_grant", "difficult_scan"), cd_codes)
+        self.assertIn(("missing_spending_consent", "difficult_scan"), cd_codes)
 
 
 if __name__ == "__main__":

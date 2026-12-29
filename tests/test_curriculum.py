@@ -737,8 +737,12 @@ class TestNoExamHostAndCLI(unittest.TestCase):
             self.assertNotIn("role_exam_reader", keys)
             self.assertNotIn("role_difficult_scan", keys)
             self.assertNotIn("role_solution_specialist", keys)
-            self.assertIn("role_course_reader", keys)
-            self.assertIn("role_td_tp_reader", keys)
+            self.assertIn("role_assignments", keys)
+            table_roles = {row["role"] for row in form["role_assignment_table"]}
+            self.assertIn("course_reader", table_roles)
+            self.assertIn("td_tp_reader", table_roles)
+            self.assertNotIn("exam_reader", table_roles)
+            self.assertNotIn("difficult_scan", table_roles)
 
             cmap = curriculum.build_course_map(
                 root,
