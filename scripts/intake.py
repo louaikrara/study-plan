@@ -1059,6 +1059,7 @@ _CLAUSE_PREFIX_RE = (
     r"module(?:\s+name)?|subject|execution|output\s+language|language|mix(?:ing)?|"
     r"professor(?:\s+messages?)?|instructor(?:\s+messages?)?|announcements?|hints?|"
     r"scope(?:\s+topics?)?|topics?|exclusions?|exclud(?:e|ed)|exam\s+format|format|continuity|"
+    r"mastered(?:\s+topics?)?|(?:i\s+)?already\s+(?:know|mastered|understand|learned|covered)|"
     r"override\s+|"
     r"course[_\s]reader|td[/_\s]?tp[_\s]reader|td[/\s]tp|td[_\s]reader|tp[_\s]reader|"
     r"exam[_\s]reader|difficult[_\s]scan|scan[_\s]reader|independent\s+reviewer|reviewer|final[_\s]checker|checker|"
@@ -1231,6 +1232,29 @@ def _split_reply_clauses(reply_text: str) -> tuple[list[str], bool]:
     return (clauses, apply_defaults)
 
 
+def _normalize_mastered_topics(raw: Any) -> list[str]:
+    if raw is None:
+        return []
+    items: list[str] = []
+    if isinstance(raw, str):
+        items = [part.strip() for part in re.split(r"[,;\n]+", raw)]
+    elif isinstance(raw, (list, tuple, set)):
+        for entry in raw:
+            if isinstance(entry, str):
+                items.extend(part.strip() for part in re.split(r"[,;\n]+", entry))
+    result: list[str] = []
+    seen: set[str] = set()
+    for item in items:
+        cleaned = " ".join(item.split()).strip().rstrip(".")
+        if not cleaned or cleaned.casefold() in {"none", "n/a", "no", "null"}:
+            continue
+        norm = cleaned.casefold()
+        if norm not in seen:
+            seen.add(norm)
+            result.append(cleaned)
+    return result
+
+
 def _match_natural_language(clause: str, catalog: list[dict[str, Any]]) -> list[tuple[str, Any]]:
     pairs: list[tuple[str, Any]] = []
 
@@ -1266,6 +1290,17 @@ def _match_natural_language(clause: str, catalog: list[dict[str, Any]]) -> list[
     m_excl = re.match(r"^(?:exclusions?|exclud(?:e|ed))\s*[:=]?\s*(.+)$", clause, re.I)
     if m_excl:
         pairs.append(("exclusions", m_excl.group(1).strip()))
+        return pairs
+
+    m_mastered = re.match(
+        r"^(?:mastered(?:\s+topics?)?\s*[:=]?\s*|(?:i\s+)?already\s+(?:know|mastered|understand|learned|covered)\s+)(.+)$",
+        clause,
+        re.I,
+    )
+    if m_mastered:
+        parsed_mastered = _normalize_mastered_topics(m_mastered.group(1))
+        if parsed_mastered:
+            pairs.append(("mastered_topics", parsed_mastered))
         return pairs
 
     m_fmt = re.match(r"^(?:exam\s+)?format\s*[:=]?\s*(.+)$", clause, re.I)
@@ -1390,6 +1425,14 @@ def parse_intake_reply(
     conflict_keys: set[str] = set()
 
     for key, vals in explicit_values.items():
+        if key == "mastered_topics":
+            merged_mastered = _normalize_mastered_topics(
+                list(_normalize_mastered_topics(prof.get("mastered_topics")))
+                + [item for val in vals for item in _normalize_mastered_topics(val)]
+            )
+            answers[key] = merged_mastered
+            explicit_keys.append(key)
+            continue
         unique_vals: list[Any] = []
         for val in vals:
             if val not in unique_vals:
@@ -1966,6 +2009,8 @@ def validate_model_and_consent(
 
     if has_exams:
         effective_settings["instructor_continuity"] = selections.get("instructor_continuity", "unknown")
+    if "mastered_topics" in selections:
+        effective_settings["mastered_topics"] = _normalize_mastered_topics(selections.get("mastered_topics"))
 
     return {
         "ok": len(blockers) == 0,

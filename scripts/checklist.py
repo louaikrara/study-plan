@@ -1553,6 +1553,7 @@ _MODULE_TEXT: dict[str, dict[str, str]] = {
         "no_extra_work": "All in-scope syllabus topics and variations are already covered in Essential (80/20); no extra in-scope work remains.",
         "h_excluded": "Excluded by exam guidance",
         "h_gaps": "Evidence gaps",
+        "missing_foundation_prefix": "Missing foundation:",
         "note": "Note",
         "hist_suffix": " (historical: {present}/{readable} exams)",
     },
@@ -1572,6 +1573,7 @@ _MODULE_TEXT: dict[str, dict[str, str]] = {
         "no_extra_work": "Tous les sujets et variantes au programme sont déjà couverts dans Essentiel (80/20) ; aucun travail supplémentaire au programme ne reste.",
         "h_excluded": "Exclu selon les consignes d'examen",
         "h_gaps": "Lacunes de preuves",
+        "missing_foundation_prefix": "Base manquante :",
         "note": "Remarque",
         "hist_suffix": " (historique : {present}/{readable} examens)",
     },
@@ -1591,6 +1593,7 @@ _MODULE_TEXT: dict[str, dict[str, str]] = {
         "no_extra_work": "جميع مواضيع المنهج وتنويعاته مغطاة بالفعل في الأساسي (80/20)؛ لا يوجد عمل إضافي متبقٍ ضمن المنهج.",
         "h_excluded": "مستبعد وفق توجيهات الامتحان",
         "h_gaps": "فجوات في الأدلة",
+        "missing_foundation_prefix": "أساس مفقود:",
         "note": "ملاحظة",
         "hist_suffix": " (تاريخيًا: {present}/{readable} امتحانات)",
     },
@@ -1714,6 +1717,7 @@ def _extract_module_structure(
     milestones: list[tuple[bool, str, bool]] = []
     tasks: list[tuple[bool, str]] = []
     orphan_tasks: list[str] = []
+    callouts: list[tuple[str, str]] = []
     task_pat = _MD_TASK_RE if is_md else _TXT_TASK_RE
     alt_pat = re.compile(r"^(?:- )?\[([xX ])\] (" + progress._MOD_ID + r") ")
     ms_pat = re.compile(r"^- \[([xX ])\] (.+)$") if is_md else re.compile(r"^\[([xX ])\] (.+)$")
@@ -1741,6 +1745,10 @@ def _extract_module_structure(
             headings.append(heading)
             current_topic = heading
             continue
+        mf_prefix, mf_rest = progress.strip_missing_foundation_prefix(clean_line)
+        if mf_prefix is not None:
+            callouts.append((mf_prefix, mf_rest))
+            continue
         tm = task_pat.match(clean_line) or alt_pat.match(clean_line)
         if tm and (not is_md or line.startswith("- [")):
             if is_md or line.startswith("["):
@@ -1760,7 +1768,7 @@ def _extract_module_structure(
                 and body_non_empty[pos + 1][1] == "---"
             )
             milestones.append((mm.group(1).strip() != "", mm.group(2).strip(), framed))
-    return title, revision, sections, headings, milestones, tasks, orphan_tasks
+    return title, revision, sections, headings, milestones, tasks, orphan_tasks, callouts
 
 
 def validate_module_parity(
@@ -1780,8 +1788,8 @@ def validate_module_parity(
         if bidi_err:
             violations.append(f"{name} contains disallowed Unicode bidi control ({bidi_err})")
 
-    md_title, md_rev, md_sections, md_headings, md_milestones, md_tasks, md_orphans = _extract_module_structure(plan_md, is_md=True)
-    txt_title, txt_rev, _txt_sections, txt_headings, txt_milestones, txt_tasks, _txt_orphans = _extract_module_structure(mobile_txt, is_md=False)
+    md_title, md_rev, md_sections, md_headings, md_milestones, md_tasks, md_orphans, md_callouts = _extract_module_structure(plan_md, is_md=True)
+    txt_title, txt_rev, _txt_sections, txt_headings, txt_milestones, txt_tasks, _txt_orphans, txt_callouts = _extract_module_structure(mobile_txt, is_md=False)
 
     if md_title != txt_title:
         violations.append(f"title mismatch: plan={md_title!r} mobile={txt_title!r}")
@@ -1806,6 +1814,8 @@ def validate_module_parity(
                 violations.append(f"{name} essential milestone must be framed between --- horizontal rules")
     if md_milestones != txt_milestones:
         violations.append(f"essential milestone mismatch: plan={md_milestones!r} mobile={txt_milestones!r}")
+    if md_callouts != txt_callouts:
+        violations.append(f"missing-foundation callout mismatch: plan={md_callouts!r} mobile={txt_callouts!r}")
     if md_tasks != txt_tasks:
         violations.append(f"task order/status mismatch: plan={md_tasks!r} mobile={txt_tasks!r}")
 
@@ -2010,7 +2020,32 @@ def render_module_outputs(
     }
     canonical_root = Path(root).resolve() if root is not None else None
 
-    def _append_task_with_notes(task: dict[str, Any]) -> None:
+    def _append_missing_foundations(entries: list[Any]) -> None:
+        prefix = tx["missing_foundation_prefix"]
+        for raw in entries:
+            if isinstance(raw, str):
+                detail_raw = raw
+            elif isinstance(raw, dict):
+                detail_raw = raw.get("detail") or raw.get("foundation") or ""
+            else:
+                continue
+            _, stripped_detail = progress.strip_missing_foundation_prefix(str(detail_raw))
+            clean_detail = _sanitize_module_text(stripped_detail or detail_raw)
+            if not clean_detail:
+                continue
+            if plan_lines and plan_lines[-1].strip():
+                plan_lines.append("")
+            if mobile_lines and mobile_lines[-1].strip():
+                mobile_lines.append("")
+            plan_lines.append(f"**{prefix}** {clean_detail}")
+            plan_lines.append("")
+            mobile_lines.append(f"{prefix} {clean_detail}")
+            mobile_lines.append("")
+
+    def _append_task_with_notes(task: dict[str, Any], *, extra_foundations: list[Any] | None = None) -> None:
+        mfs = list(extra_foundations or ()) + list(task.get("missing_foundations") or ())
+        if mfs:
+            _append_missing_foundations(mfs)
         tid = str(task.get("id") or "").strip()
         md_row, txt_row = _format_module_task_row(
             task,
@@ -2059,10 +2094,11 @@ def render_module_outputs(
             )
             plan_lines.extend([f"### {heading_text}", "", rec_md, ""])
             mobile_lines.extend([heading_text, rec_txt, ""])
-            for task in (block.get("tasks") or ()):
+            for task_idx, task in enumerate(block.get("tasks") or ()):
                 if not isinstance(task, dict):
                     continue
-                _append_task_with_notes(task)
+                extra_mfs = block.get("missing_foundations") if task_idx == 0 else None
+                _append_task_with_notes(task, extra_foundations=extra_mfs)
             plan_lines.append("")
             mobile_lines.append("")
 
