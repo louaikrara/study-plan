@@ -84,7 +84,6 @@ class TestValidationAndRelease(unittest.TestCase):
             self._copy_tracked_repo(r_meta)
             (r_meta / ".scratch" / "v1.2.0").mkdir(parents=True)
             (r_meta / ".scratch" / "v1.2.0" / "notes.md").write_text("local scratch note\n", encoding="utf-8")
-            (r_meta / "AGENTS.md").write_text("local agent instructions\n", encoding="utf-8")
             (r_meta / "docs" / "agents").mkdir(parents=True, exist_ok=True)
             (r_meta / "docs" / "agents" / "local.md").write_text("local doc note\n", encoding="utf-8")
             ok = self._run_repo_audit(r_meta)
@@ -149,12 +148,26 @@ class TestValidationAndRelease(unittest.TestCase):
         self.assertIn("optional past exams", meta.lower())
         self.assertNotIn("daily checklists", meta.lower())
 
-    def test_version_is_200_and_skill_aligned(self) -> None:
+    def test_version_is_300_and_skill_aligned(self) -> None:
         version = (ROOT / "VERSION").read_text(encoding="utf-8").strip()
-        self.assertEqual(version, "2.0.0")
+        self.assertEqual(version, "3.0.0")
         skill = (ROOT / "SKILL.md").read_text(encoding="utf-8").lower()
-        for token in ("courses", "tds", "tps", "optional past exams", "queue_manager.py", "review_flow.py", "publish-module", "progress.py", "80/20", "excellence"):
-            self.assertIn(token, skill, f"SKILL.md missing v2.0.0 reference: {token}")
+        for token in (
+            "courses",
+            "tds",
+            "tps",
+            "optional past exams",
+            "queue_manager.py",
+            "review_flow.py",
+            "doc_prep.py",
+            "native_pdf.py",
+            "zed_preview.py",
+            "publish-module",
+            "progress.py",
+            "80/20",
+            "excellence",
+        ):
+            self.assertIn(token, skill, f"SKILL.md missing v3.0.0 reference: {token}")
 
     def test_local_workflow_uses_module_outputs_without_legacy_planning_steps(self) -> None:
         skill = (ROOT / "SKILL.md").read_text(encoding="utf-8")
@@ -215,16 +228,7 @@ class TestValidationAndRelease(unittest.TestCase):
                         zout.writestr(info, zin.read(info.filename))
             shutil.move(str(trimmed_zip), str(zip_path))
             # Update checksum so archive-content check (not just checksum) catches omission
-            sums_path = bad_dist / "SHA256SUMS.txt"
-            new_hash = build_release.sha256_file(zip_path)
-            updated_sums = []
-            for line in sums_path.read_text(encoding="utf-8").splitlines():
-                _, name = line.split("  ", 1)
-                if name == zip_path.name:
-                    updated_sums.append(f"{new_hash}  {name}")
-                else:
-                    updated_sums.append(line)
-            sums_path.write_text("\n".join(updated_sums) + "\n", encoding="utf-8")
+            self._rewrite_checksum(bad_dist / "SHA256SUMS.txt", zip_path)
             r3 = self._run_repo_audit(baseline, bad_dist)
             self.assertNotEqual(r3.returncode, 0, "Omitting runtime file from archive must fail audit")
             self.assertIn("scripts/updates.py", r3.stderr)
@@ -528,13 +532,13 @@ class TestValidationAndRelease(unittest.TestCase):
         content = (ROOT / "assets" / "STUDY_PLAN_BASIC_CHAT.md").read_text(encoding="utf-8")
         return [body for lang, body in extract_fenced_blocks(content) if lang == "text"]
 
-    def test_browser_cores_carry_v200_directives_within_budget(self) -> None:
+    def test_browser_cores_carry_v300_directives_within_budget(self) -> None:
         _name, _desc, body = parse_web_skill()
         starter, _review, _cont = self._basic_blocks()
         for label, core in (("web skill", body), ("basic starter", starter)):
             self.assertLessEqual(len(core.strip()), 8000, f"{label} core exceeds 8000 chars")
             for token in self._CORE_TOKENS:
-                self.assertIn(token, core, f"{label} core missing v2.0.0 directive token: {token}")
+                self.assertIn(token, core, f"{label} core missing v3.0.0 directive token: {token}")
             lowered = core.lower()
             for token in self._CORE_LOWER:
                 self.assertIn(token, lowered, f"{label} core missing directive: {token}")
@@ -668,6 +672,14 @@ class TestValidationAndRelease(unittest.TestCase):
         subprocess.run(["git", "init", "-q"], cwd=dest, check=True)
         subprocess.run(["git", "add", "."], cwd=dest, check=True)
         return tracked_rel
+
+    def _rewrite_checksum(self, sums_path: Path, archive_path: Path) -> None:
+        new_hash = build_release.sha256_file(archive_path)
+        updated = []
+        for line in sums_path.read_text(encoding="utf-8").splitlines():
+            _, name = line.split("  ", 1)
+            updated.append(f"{new_hash}  {name}" if name == archive_path.name else line)
+        sums_path.write_text("\n".join(updated) + "\n", encoding="utf-8")
 
     def _run_repo_audit(self, repo_dir: Path, dist_dir: Path | None = None) -> subprocess.CompletedProcess[str]:
         cmd = [sys.executable, str(ROOT / "tools" / "audit_repo.py"), "--root", str(repo_dir)]
@@ -1097,6 +1109,564 @@ class TestValidationAndRelease(unittest.TestCase):
             subprocess.run(["git", "add", "docs/adr/0003-zed-preview-and-unicode-math.md"], cwd=exempt_repo, check=True)
             res_ok = self._run_repo_audit(exempt_repo)
             self.assertEqual(res_ok.returncode, 0, res_ok.stdout + res_ok.stderr)
+
+    def test_contributor_agent_docs_policy_and_non_packaged_guards(self) -> None:
+        contributor_docs = (
+            "AGENTS.md",
+            "CODING_STANDARDS.md",
+            "docs/agents/domain.md",
+            "docs/agents/issue-tracker.md",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+
+            # 1. Baseline copy with built release archives passes and excludes all contributor docs from outputs.
+            baseline = base / "baseline"
+            self._copy_tracked_repo(baseline)
+            base_dist = base / "base-dist"
+            artifacts = build_release.build_release(base_dist)
+            ok = self._run_repo_audit(baseline, base_dist)
+            self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
+            for zip_key in ("zip", "web_zip"):
+                with zipfile.ZipFile(artifacts[zip_key], "r") as zf:
+                    member_names = set(zf.namelist())
+                for rel in contributor_docs:
+                    self.assertNotIn(f"study-plan/{rel}", member_names)
+            sh_text = (ROOT / "install.sh").read_text(encoding="utf-8")
+            ps_text = (ROOT / "install.ps1").read_text(encoding="utf-8")
+            for rel in contributor_docs:
+                self.assertNotIn(rel, sh_text)
+                self.assertNotIn(rel, ps_text)
+
+            # 2. Removing any contributor doc from git tracking or disk fails audit.
+            for idx, rel in enumerate(contributor_docs):
+                with self.subTest(missing_contributor_doc=rel):
+                    repo = base / f"missing-doc-{idx}"
+                    self._copy_tracked_repo(repo)
+                    subprocess.run(["git", "rm", "--cached", "-q", rel], cwd=repo, check=True)
+                    res = self._run_repo_audit(repo)
+                    self.assertNotEqual(res.returncode, 0, f"Untracked {rel} must fail audit")
+                    self.assertIn(f"Missing tracked contributor agent doc: {rel}", res.stderr)
+
+                    subprocess.run(["git", "add", rel], cwd=repo, check=True)
+                    (repo / rel).unlink()
+                    res_disk = self._run_repo_audit(repo)
+                    self.assertNotEqual(res_disk.returncode, 0, f"Deleted {rel} must fail audit")
+                    self.assertIn(f"Missing tracked contributor agent doc: {rel}", res_disk.stderr)
+
+            # 3. Removing /writing-for-agents, narrowing scope, or dropping update trigger from AGENTS.md fails audit.
+            doc_hdr = "## Documentation standard\n\n"
+            lead = "- **Agent-consumed documents:** "
+            policy_core = (
+                "Apply `/writing-for-agents` when creating or updating "
+                "any agent-consumed document, regardless of file extension"
+            )
+            policy_mutations: tuple[tuple[str, object], ...] = (
+                ("missing-skill", lambda s: s.replace("/writing-for-agents", "style guide")),
+                ("missing-target", lambda s: re.sub(r"any agent-consumed document", "README files", s, flags=re.I)),
+                (
+                    "missing-extension-scope",
+                    lambda s: re.sub(r",?\s*regardless of (?:the )?file extension", " in Markdown files", s, flags=re.I),
+                ),
+                ("missing-update-verb", lambda s: re.sub(r"(?:creating|writing) or updating", "reading", s, flags=re.I)),
+                (
+                    "split-across-unrelated-bullets",
+                    "- Apply `/writing-for-agents` to docs.\n"
+                    "- Note: this applies to any agent-consumed document, regardless of file extension, when creating or updating.\n",
+                ),
+                ("negated-policy", f"- Do NOT {policy_core[0].lower()}{policy_core[1:]}.\n"),
+                (
+                    "negated-extension-scope",
+                    "- Apply `/writing-for-agents` when creating or updating "
+                    "any agent-consumed document only in Markdown, not regardless of file extension.\n",
+                ),
+                ("html-commented-policy", f"<!-- {policy_core}. -->\n"),
+                ("fenced-block-policy", f"```md\n{policy_core}.\n```\n"),
+                (
+                    "negated-then-split-sentence",
+                    "Never use `/writing-for-agents`.\n"
+                    "Check docs when creating or updating any agent-consumed document regardless of file extension.\n",
+                ),
+                ("optionally-apply", f"- Optionally {policy_core[0].lower()}{policy_core[1:]}.\n"),
+                ("skip-policy", f"- Skip {policy_core.removeprefix('Apply ')}.\n"),
+                ("trailing-except-yaml", f"- {policy_core}, except for YAML files.\n"),
+                ("trailing-not-required", f"- {policy_core}, or is not required.\n"),
+                ("skill-suffix-legacy", f"- {policy_core.replace('/writing-for-agents', '/writing-for-agents-legacy')}.\n"),
+                ("fence-indented-2-spaces", f"  ```md\n  {policy_core}.\n  ```\n"),
+                ("fence-indented-3-spaces-tilde", f"   ~~~md\n   {policy_core}.\n   ~~~\n"),
+                ("nested-4-tick-fence", f"````md\n```md\nexample\n```\n{policy_core}.\n````\n"),
+                ("indented-code-block", f"    {policy_core}.\n"),
+                ("indented-code-after-heading", f"## Documentation standard\n    {policy_core}.\n"),
+                ("indented-code-after-bullet-blank", f"- Example:\n\n    {policy_core}.\n"),
+                ("curly-dont-apply", f"- Don\u2019t {policy_core[0].lower()}{policy_core[1:]}.\n"),
+                ("discouraged-policy", f"- {policy_core}, is discouraged.\n"),
+                ("question-policy", f"- Should we {policy_core[0].lower()}{policy_core[1:]}?\n"),
+                ("imperative-question-policy", f"- {policy_core}?\n"),
+                ("exception-inside-example", f"- {policy_core} (including non-Markdown files except YAML).\n"),
+                ("carveout-not-yaml", f"- {policy_core} (including non-Markdown files, not YAML).\n"),
+                ("carveout-markdown-only", f"- {policy_core} (including Markdown only).\n"),
+                ("carveout-omitting-yaml", f"- {policy_core} (including non-Markdown files, omitting YAML).\n"),
+                ("carveout-without-openai-yaml", f"- {policy_core} (such as foo.md without agents/openai.yaml).\n"),
+                ("carveout-skip-yaml", f"- {policy_core} (including non-Markdown files, skip YAML).\n"),
+                ("carveout-outside-agents", f"- {policy_core} (e.g. foo.md, outside agents/).\n"),
+                ("repeated-dots-path", f"- {policy_core} (including agents/openai..yaml).\n"),
+                ("repeated-dots-filename", f"- {policy_core} (e.g. foo..md).\n"),
+                ("unpaired-backtick-path", f"- {policy_core} (including `agents/openai.yaml).\n"),
+            )
+            expected_policy_err = (
+                "AGENTS.md: must explicitly require /writing-for-agents when creating or updating "
+                "any agent-consumed document regardless of file extension"
+            )
+            for label, spec in policy_mutations:
+                with self.subTest(policy_mutation=label):
+                    repo = base / f"policy-{label}"
+                    self._copy_tracked_repo(repo)
+                    agents_path = repo / "AGENTS.md"
+                    original = agents_path.read_text(encoding="utf-8")
+                    if callable(spec):
+                        mutated = spec(original)
+                    elif spec.startswith("## "):
+                        mutated = spec
+                    else:
+                        mutated = doc_hdr + spec
+                    self.assertNotEqual(mutated, original, f"Mutation {label} did not alter AGENTS.md")
+                    agents_path.write_text(mutated, encoding="utf-8")
+                    res = self._run_repo_audit(repo)
+                    self.assertNotEqual(res.returncode, 0, f"AGENTS.md mutation ({label}) must fail audit")
+                    self.assertIn(expected_policy_err, res.stderr)
+
+            valid_prefix = f"{lead}Apply `/writing-for-agents` whenever creating or updating any agent-consumed document"
+            valid_policies = (
+                ("yaml-before-scope", f"{valid_prefix} (including `agents/openai.yaml`), regardless of file extension.\n"),
+                ("not-only-markdown", f"{valid_prefix} (not only Markdown), regardless of file extension.\n"),
+                (
+                    "yaml-and-not-only-markdown",
+                    f"{valid_prefix} (`agents/openai.yaml`, not only Markdown files), regardless of file extension.\n",
+                ),
+                (
+                    "policy-after-nested-4-tick-fence",
+                    f"````md\n```md\nExample only.\n```\n````\n\n{valid_prefix}, regardless of file extension.\n",
+                ),
+                (
+                    "policy-with-inline-html-comment",
+                    f"{lead}Apply `/writing-for-agents` <!-- policy --> whenever creating or updating "
+                    "any agent-consumed document, regardless of file extension.\n",
+                ),
+                ("eg-yaml-before-scope", f"{valid_prefix} (e.g. agents/openai.yaml), regardless of file extension.\n"),
+                ("comma-eg-yaml-before-scope", f"{valid_prefix}, e.g. agents/openai.yaml, regardless of file extension.\n"),
+                (
+                    "non-markdown-metadata-and-prompts",
+                    f"{valid_prefix} in this repository, regardless of file extension "
+                    "(including non-Markdown metadata such as `agents/openai.yaml` and standalone prompts).\n",
+                ),
+                (
+                    "non-markdown-files-multi-path",
+                    f"{valid_prefix} (including non-Markdown files such as `agents/openai.yaml` and `prompts/review.txt`), "
+                    "regardless of file extension.\n",
+                ),
+                ("hidden-dir-path", f"{valid_prefix} (e.g. `.github/workflows/ci.yml`), regardless of file extension.\n"),
+                (
+                    "indented-code-unclosed-html-comment",
+                    f"    <!-- example opener\n\n{valid_prefix}, regardless of file extension.\n",
+                ),
+            )
+            for label, body in valid_policies:
+                with self.subTest(valid_policy=label):
+                    repo = base / f"valid-policy-{label}"
+                    self._copy_tracked_repo(repo)
+                    (repo / "AGENTS.md").write_text(doc_hdr + body, encoding="utf-8")
+                    res = self._run_repo_audit(repo)
+                    self.assertEqual(res.returncode, 0, f"Valid AGENTS.md ({label}) failed:\n{res.stdout}{res.stderr}")
+
+            # 4. Packaging a contributor doc in manifest 'files', dropping it from non_packaged.exact,
+            #    or assigning a non-'documentation' category fails audit.
+            for idx, rel in enumerate(contributor_docs):
+                with self.subTest(manifest_packaged=rel):
+                    repo = base / f"pkg-doc-{idx}"
+                    self._copy_tracked_repo(repo)
+                    mp = repo / "distribution-manifest.json"
+                    data = json.loads(mp.read_text(encoding="utf-8"))
+                    data["files"][rel] = {
+                        "disposition": "documentation",
+                        "local": True,
+                        "web": False,
+                        "release": True,
+                    }
+                    mp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+                    res = self._run_repo_audit(repo)
+                    self.assertNotEqual(res.returncode, 0, f"Packaging {rel} must fail audit")
+                    self.assertIn(f"must not be packaged in 'files': {rel}", res.stderr)
+
+                with self.subTest(manifest_non_packaged_missing=rel):
+                    repo = base / f"unclassified-doc-{idx}"
+                    self._copy_tracked_repo(repo)
+                    mp = repo / "distribution-manifest.json"
+                    data = json.loads(mp.read_text(encoding="utf-8"))
+                    del data["non_packaged"]["exact"][rel]
+                    mp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+                    res = self._run_repo_audit(repo)
+                    self.assertNotEqual(res.returncode, 0, f"Unclassified {rel} must fail audit")
+                    self.assertIn(f"must be declared as 'documentation' under non_packaged.exact: {rel}", res.stderr)
+
+                with self.subTest(manifest_non_packaged_bad_category=rel):
+                    repo = base / f"badcat-doc-{idx}"
+                    self._copy_tracked_repo(repo)
+                    mp = repo / "distribution-manifest.json"
+                    data = json.loads(mp.read_text(encoding="utf-8"))
+                    data["non_packaged"]["exact"][rel] = ""
+                    mp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+                    res = self._run_repo_audit(repo)
+                    self.assertNotEqual(res.returncode, 0, f"Empty category for {rel} must fail audit")
+                    self.assertIn(f"must be declared as 'documentation' under non_packaged.exact: {rel}", res.stderr)
+
+            # 5. Injecting contributor docs into built local or web release ZIPs fails audit.
+            for zip_key, leaked_rel in (("zip", "AGENTS.md"), ("web_zip", "docs/agents/issue-tracker.md")):
+                with self.subTest(zip_leak=zip_key, leaked=leaked_rel):
+                    bad_dist = base / f"bad-dist-leak-{zip_key}"
+                    bad_artifacts = build_release.build_release(bad_dist)
+                    archive_path = bad_artifacts[zip_key]
+                    with zipfile.ZipFile(archive_path, "a") as zf:
+                        zf.writestr(f"study-plan/{leaked_rel}", (ROOT / leaked_rel).read_bytes())
+                    self._rewrite_checksum(bad_dist / "SHA256SUMS.txt", archive_path)
+                    res_zip = self._run_repo_audit(baseline, bad_dist)
+                    self.assertNotEqual(res_zip.returncode, 0, f"Leaking {leaked_rel} into {zip_key} must fail audit")
+                    self.assertIn(f"unexpected entries: study-plan/{leaked_rel}", res_zip.stderr)
+
+            # 6. Injecting contributor docs or docs/agents copies/globs into install.sh or install.ps1 fails audit
+            #    with the specific installer exclusion diagnostic (even when list parity also fails).
+            doc_diag = "contributor agent doc must not be referenced in installer: "
+            dir_diag = "contributor agent doc directory must not be referenced in installer: docs/agents"
+            installer_leaks: tuple[tuple[str, str, str | None, str, str], ...] = (
+                ("sh-array-entry", "install.sh", '  "SKILL.md"\n', '  "SKILL.md"\n  "AGENTS.md"\n', doc_diag + "AGENTS.md"),
+                ("sh-direct-copy", "install.sh", None, '\ncp "$PAYLOAD_SOURCE/AGENTS.md" "$STAGE_DIR/AGENTS.md"\n', doc_diag + "AGENTS.md"),
+                ("sh-docs-agents-dir", "install.sh", None, '\ncp -R "$PAYLOAD_SOURCE/docs/agents" "$STAGE_DIR/docs/agents"\n', dir_diag),
+                ("sh-docs-agents-glob", "install.sh", None, '\ncp "$PAYLOAD_SOURCE"/docs/agents/* "$STAGE_DIR/"\n', dir_diag),
+                ("sh-docs-agents-star", "install.sh", None, '\ncp -R "$PAYLOAD_SOURCE"/docs/agents* "$STAGE_DIR/"\n', dir_diag),
+                ("sh-docs-agents-star-slash", "install.sh", None, '\ncp "$PAYLOAD_SOURCE"/docs/agents*/* "$STAGE_DIR/"\n', dir_diag),
+                ("sh-docs-agents-doublestar", "install.sh", None, '\ncp -R "$PAYLOAD_SOURCE"/docs/agents** "$STAGE_DIR/"\n', dir_diag),
+                ("sh-doc-with-trailing-comment", "install.sh", None, '\ncp "$PAYLOAD_SOURCE/AGENTS.md" "$STAGE_DIR/AGENTS.md" # copy doc\n', doc_diag + "AGENTS.md"),
+                ("sh-quoted-hash-not-comment", "install.sh", None, '\necho "not a comment # AGENTS.md"\n', doc_diag + "AGENTS.md"),
+                ("sh-lowercase-doc", "install.sh", None, '\ncp "$PAYLOAD_SOURCE/agents.md" "$STAGE_DIR/agents.md"\n', doc_diag + "AGENTS.md"),
+                ("ps1-array-entry", "install.ps1", '    "SKILL.md",\n', '    "SKILL.md",\n    "CODING_STANDARDS.md",\n', doc_diag + "CODING_STANDARDS.md"),
+                ("ps1-direct-copy-backslash", "install.ps1", None, '\nCopy-Item "docs\\agents\\domain.md" "$Dest"\n', doc_diag + "docs/agents/domain.md"),
+                ("ps1-windows-upper-backslash", "install.ps1", None, '\nCopy-Item "DOCS\\AGENTS\\ISSUE-TRACKER.MD" "$Dest"\n', doc_diag + "docs/agents/issue-tracker.md"),
+                ("ps1-windows-lowercase", "install.ps1", None, '\nCopy-Item "$Source\\agents.md" "$Dest"\n', doc_diag + "AGENTS.md"),
+                ("ps1-docs-agents-dir", "install.ps1", None, '\nCopy-Item -LiteralPath "$Source\\docs\\agents" -Destination "$Dest" -Recurse\n', dir_diag),
+                ("ps1-docs-agents-glob", "install.ps1", None, '\nCopy-Item "$Source\\docs\\agents\\*" "$Dest" -Recurse\n', dir_diag),
+                ("ps1-docs-agents-star", "install.ps1", None, '\nCopy-Item "$Source\\docs\\agents*" "$Dest" -Recurse\n', dir_diag),
+                ("ps1-docs-agents-star-slash", "install.ps1", None, '\nCopy-Item "$Source\\docs\\agents*\\*" "$Dest" -Recurse\n', dir_diag),
+                ("ps1-docs-agents-doublestar", "install.ps1", None, '\nCopy-Item "$Source\\docs\\agents**" "$Dest" -Recurse\n', dir_diag),
+                ("ps1-unquoted-hash-bareword", "install.ps1", None, '\nCopy-Item foo#bar/AGENTS.md "$Dest"\n', doc_diag + "AGENTS.md"),
+                ("ps1-herestring-hash-leak", "install.ps1", None, '\n$Note = @"\n# AGENTS.md\n"@\n', doc_diag + "AGENTS.md"),
+                ("ps1-single-herestring-hash-leak", "install.ps1", None, "\n$Note = @'\n# AGENTS.md\n'@\n", doc_diag + "AGENTS.md"),
+                (
+                    "ps1-after-block-comment-and-trailing-slash",
+                    "install.ps1",
+                    None,
+                    '\n<#\nnote\n#>\nWrite-Output "ok"; <# skip #> Copy-Item "$Source\\docs\\agents\\" "$Dest" # copy\n',
+                    dir_diag,
+                ),
+                ("ps1-quoted-hash-not-comment", "install.ps1", None, '\nWrite-Output "not a comment # AGENTS.md"\n', doc_diag + "AGENTS.md"),
+                ("ps1-quoted-block-comment-not-comment", "install.ps1", None, '\nWrite-Output "literal <# AGENTS.md"\n', doc_diag + "AGENTS.md"),
+            )
+            for label, inst_name, anchor, replacement, expected_diag in installer_leaks:
+                with self.subTest(installer_leak=label):
+                    inst_repo = base / f"inst-leak-{label}"
+                    self._copy_tracked_repo(inst_repo)
+                    inst_path = inst_repo / inst_name
+                    orig = inst_path.read_text(encoding="utf-8")
+                    if anchor is None:
+                        mutated = orig + replacement
+                    else:
+                        self.assertIn(anchor, orig, f"Expected anchor missing from {inst_name} ({label})")
+                        mutated = orig.replace(anchor, replacement, 1)
+                    inst_path.write_text(mutated, encoding="utf-8")
+                    res_inst = self._run_repo_audit(inst_repo)
+                    self.assertNotEqual(res_inst.returncode, 0, f"Installer leak ({label}) must fail audit")
+                    self.assertIn(f"{inst_name}:", res_inst.stderr)
+                    self.assertIn(expected_diag, res_inst.stderr)
+                    if label == "ps1-after-block-comment-and-trailing-slash":
+                        expected_line = len(orig.splitlines()) + 5
+                        self.assertIn(f"{inst_name}:{expected_line}: {expected_diag}", res_inst.stderr)
+
+            # 7. Untracked .scratch/AGENTS.md, comments/unrelated filenames in both installers, and wrapped AGENTS.md stay exempt.
+            exempt_repo = base / "contrib-exempt"
+            self._copy_tracked_repo(exempt_repo)
+            scratch_agents = exempt_repo / ".scratch" / "AGENTS.md"
+            scratch_agents.parent.mkdir(parents=True)
+            scratch_agents.write_text("draft without policy\n", encoding="utf-8")
+            inst_sh = exempt_repo / "install.sh"
+            inst_sh.write_text(
+                inst_sh.read_text(encoding="utf-8")
+                + "\n# Note: AGENTS.md is intentionally non-packaged.\n"
+                + 'echo ok # Note: AGENTS.md and docs/agents/* are excluded.\n'
+                + 'echo "$PAYLOAD_SOURCE/SUBAGENTS.md"\n'
+                + 'echo "$PAYLOAD_SOURCE/mydocs/agents/note.md" "$PAYLOAD_SOURCE/docs/agents-extra/note.md"\n'
+                + 'echo "$PAYLOAD_SOURCE/docs/agents-extra" "$PAYLOAD_SOURCE/docs/agents?" "$PAYLOAD_SOURCE/docs/agents[1]"\n'
+                + 'echo "$PAYLOAD_SOURCE/docs/agents*?" "$PAYLOAD_SOURCE/docs/agents*[1]" "$PAYLOAD_SOURCE/docs/agents*-extra"\n'
+                + 'echo "$PAYLOAD_SOURCE/docs/agents*.md" "$PAYLOAD_SOURCE/mydocs/agents*" # docs/agents*\n',
+                encoding="utf-8",
+            )
+            inst_ps1 = exempt_repo / "install.ps1"
+            inst_ps1.write_text(
+                inst_ps1.read_text(encoding="utf-8")
+                + "\n# Note: CODING_STANDARDS.md is intentionally non-packaged.\n"
+                + 'Write-Output "ok" # Note: AGENTS.md and docs\\agents\\* are excluded.\n'
+                + 'Write-Output "ok"# AGENTS.md\n'
+                + "Write-Output 'ok'# AGENTS.md\n"
+                + '(Write-Output "ok")# AGENTS.md\n'
+                + 'if ($true) { Write-Output "ok" }# AGENTS.md\n'
+                + "<#\nAGENTS.md\ndocs\\agents\\domain.md\ndocs\\agents\\*\n#>\n"
+                + 'Write-Output "ok" <# AGENTS.md #>\n'
+                + '$SafeDouble = @"\nSUBAGENTS.md\n"@ # AGENTS.md\n'
+                + "$SafeSingle = @'\nSUBAGENTS.md\n'@# AGENTS.md\n"
+                + 'Write-Output "$Source\\SUBAGENTS.md"\n'
+                + 'Write-Output "$Source\\mydocs\\agents\\note.md" "$Source\\docs\\agents-extra\\note.md"\n'
+                + 'Write-Output "$Source\\docs\\agents-extra" "$Source\\docs\\agents?" "$Source\\docs\\agents[1]"\n'
+                + 'Write-Output "$Source\\docs\\agents*?" "$Source\\docs\\agents*[1]" "$Source\\docs\\agents*-extra"\n'
+                + 'Write-Output "$Source\\docs\\agents*.md" "$Source\\mydocs\\agents*" # docs\\agents*\n',
+                encoding="utf-8",
+            )
+            wrapped_agents = exempt_repo / "AGENTS.md"
+            wrapped_orig = wrapped_agents.read_text(encoding="utf-8")
+            wrapped_mut = wrapped_orig.replace(
+                "whenever creating or updating any agent-consumed document",
+                "whenever creating or updating\n  any agent-consumed document",
+            )
+            self.assertNotEqual(wrapped_mut, wrapped_orig, "Wrapped AGENTS.md mutation did not alter text")
+            wrapped_agents.write_text(wrapped_mut, encoding="utf-8")
+            res_exempt = self._run_repo_audit(exempt_repo)
+            self.assertEqual(res_exempt.returncode, 0, res_exempt.stdout + res_exempt.stderr)
+
+    def test_contributor_directory_at_shell_boundaries(self) -> None:
+        for path in ("docs/agents*&& echo ok", "docs/agents| cat", "docs//agents"):
+            with self.subTest(path=path), tempfile.TemporaryDirectory() as tmp:
+                repo = Path(tmp) / "directory"
+                self._copy_tracked_repo(repo)
+                with (repo / "install.sh").open("a", encoding="utf-8") as sh:
+                    sh.write(f'\ncp -R -t "$STAGE_DIR" "$PAYLOAD_SOURCE"/{path}\n')
+                result = self._run_repo_audit(repo)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("contributor agent doc directory must not be referenced", result.stderr)
+
+    def test_installer_comment_boundaries(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "comments"
+            self._copy_tracked_repo(repo)
+            with (repo / "install.ps1").open("a", encoding="utf-8") as ps:
+                ps.write("\n<# note #># AGENTS.md\n$a[0]# AGENTS.md\n")
+            with (repo / "install.sh").open("a", encoding="utf-8") as sh:
+                sh.write("\n(echo ok)# AGENTS.md\necho docs//agents-extra| cat\necho docs/agents*.md&& echo ok\n")
+            result = self._run_repo_audit(repo)
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+            with (repo / "install.ps1").open("a", encoding="utf-8") as ps:
+                ps.write('Copy-Item foo[0]#AGENTS.md "$Dest"\n')
+            result = self._run_repo_audit(repo)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("install.ps1", result.stderr)
+            self.assertIn("contributor agent doc must not be referenced in installer: AGENTS.md", result.stderr)
+
+    def test_bash_expansion_hash_keeps_following_copy_visible(self) -> None:
+        for word in ("$(echo ok)", "$((1+1))", "<(true)", ">(true)", r"\)"):
+            with self.subTest(word=word), tempfile.TemporaryDirectory() as tmp:
+                repo = Path(tmp) / "expansion"
+                self._copy_tracked_repo(repo)
+                with (repo / "install.sh").open("a", encoding="utf-8") as sh:
+                    sh.write(f'\necho {word}#tag && cp "$PAYLOAD_SOURCE/AGENTS.md" "$STAGE_DIR/"\n')
+                result = self._run_repo_audit(repo)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("contributor agent doc must not be referenced in installer: AGENTS.md", result.stderr)
+
+    def test_readme_desktop_mobile_and_v3_contract(self) -> None:
+        readme = (ROOT / "README.md").read_text(encoding="utf-8")
+        lowered = readme.lower()
+
+        # Desktop + mobile layout: no 4-column table, collapsible secondary presets, GFM admonitions.
+        self.assertIsNone(
+            re.search(r"^\|\s*:?-{3,}:?\s*\|\s*:?-{3,}:?\s*\|\s*:?-{3,}:?\s*\|\s*:?-{3,}:?\s*\|", readme, re.M),
+            "README.md must not use a wide 4-column Markdown table",
+        )
+        self.assertIn("<details>", readme)
+        self.assertIn("</details>", readme)
+        self.assertIsNotNone(re.search(r"^>\s*\[!(?:NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]", readme, re.M))
+
+        # No long unwrapped lines inside install shell/powershell fences that force mobile horizontal scroll.
+        for lang, body in extract_fenced_blocks(readme):
+            if lang in {"bash", "sh", "powershell", "pwsh"}:
+                for line in body.splitlines():
+                    self.assertLessEqual(
+                        len(line),
+                        90,
+                        f"README.md {lang} block line exceeds 90 chars ({len(line)}): {line}",
+                    )
+
+        # Required v3 content overview markers.
+        for marker in (
+            "essential (80/20)",
+            "road to excellence",
+            "essential milestone",
+            "zero prior knowledge",
+            "arabic",
+            "english",
+            "french",
+            "verbatim",
+            "bidi",
+            "zed",
+            "okular",
+            "native_pdf.py",
+            "study-plan-pdf://",
+            "doc_prep.py",
+            "five mandatory audits",
+            "semantic digest",
+            "progress bar",
+            "no_color",
+            "contributing.md",
+            "changelog.md",
+        ):
+            self.assertIn(marker, lowered, f"README.md missing expected v3 overview marker: {marker!r}")
+
+        # Zero stale v2 strategy, custom-mix, undo, or domain-term regressions.
+        # (MIT License, stale license, and npx guards are owned by tools/audit_repo.py.)
+        stale_phrases = (
+            "use " + "80/20",
+            "custom " + "mixed-language",
+            "keep " + "french technical terms",
+            "explicit " + "undo",
+            "question " + "family",
+            "question " + "families",
+        )
+        for phrase in stale_phrases:
+            self.assertNotIn(phrase, lowered, f"README.md contains stale phrase: {phrase!r}")
+
+        # Follow /create-readme: link to dedicated metadata files rather than duplicating standalone sections.
+        for heading in ("license", "contributing", "changelog"):
+            self.assertIsNone(
+                re.search(rf"^##\s+{heading}\b", lowered, re.M),
+                f"README.md should link to {heading.upper()} in the footer instead of a standalone ## {heading} section",
+            )
+
+    def test_contributing_and_human_guides_aligned_with_v3(self) -> None:
+        manifest = json.loads((ROOT / "distribution-manifest.json").read_text(encoding="utf-8"))
+        local_count = sum(1 for entry in manifest["files"].values() if entry.get("local"))
+        py_count = sum(
+            1 for entry in manifest["files"].values()
+            if entry.get("local") and entry.get("disposition") == "runtime_helper"
+        )
+        human_docs = (
+            "CONTRIBUTING.md",
+            "docs/architecture.md",
+            "docs/basic-chat-guide.md",
+            "docs/benchmark.md",
+            "docs/chatgpt-web-guide.md",
+            "docs/claude-web-guide.md",
+            "docs/gemini-web-guide.md",
+            "docs/release-evidence.md",
+            "docs/troubleshooting.md",
+            "docs/upgrading-and-uninstall.md",
+        )
+        # Stale license patterns are owned by tools/audit_repo.py (STALE_LICENSE_PATTERNS).
+        stale_phrases = (
+            "explicit " + "undo",
+            "16 local " + "helper",
+            "all 16 " + "helpers",
+            "question " + "family",
+            "question " + "families",
+            "exercise " + "family",
+            "exercise " + "families",
+            "80/20 " + "strategy",
+            "80/20 " + "mode",
+            "excellence " + "strategy",
+            "excellence " + "mode",
+            "optional " + "work",
+            "custom " + "mix",
+            "custom " + "mixed-language",
+        )
+        for rel in human_docs:
+            text = (ROOT / rel).read_text(encoding="utf-8")
+            lowered = text.lower()
+            with self.subTest(doc=rel, check="stale_phrases"):
+                for phrase in stale_phrases:
+                    self.assertNotIn(phrase, lowered, f"{rel} contains stale phrase: {phrase!r}")
+            with self.subTest(doc=rel, check="mobile_shell_width"):
+                for lang, body in extract_fenced_blocks(text):
+                    if lang in {"bash", "sh", "powershell", "pwsh"}:
+                        for line in body.splitlines():
+                            self.assertLessEqual(
+                                len(line),
+                                90,
+                                f"{rel} {lang} line exceeds 90 chars ({len(line)}): {line}",
+                            )
+            with self.subTest(doc=rel, check="in_page_anchors"):
+                stripped = re.sub(r"```.*?```", "", text, flags=re.S)
+                headings = {
+                    re.sub(r"[^\w\s-]", "", h.strip().lower()).replace(" ", "-")
+                    for h in re.findall(r"^#{1,6}\s+(.+)$", stripped, flags=re.M)
+                }
+                for anchor in re.findall(r"\]\(#([^)]+)\)", stripped):
+                    self.assertIn(anchor, headings, f"{rel} has broken in-page anchor: #{anchor}")
+
+        with self.subTest(check="manifest_counts"):
+            self.assertIn(
+                f"{local_count} files including all {py_count} Python helpers",
+                (ROOT / "docs/architecture.md").read_text(encoding="utf-8"),
+            )
+            release_ev = (ROOT / "docs/release-evidence.md").read_text(encoding="utf-8")
+            self.assertIn(f"contains {local_count} files", release_ev)
+            self.assertIn(f"all {py_count} Python helpers", release_ev)
+            self.assertIn(
+                f"{py_count} local helper scripts",
+                (ROOT / "docs/troubleshooting.md").read_text(encoding="utf-8"),
+            )
+            self.assertIn(
+                f"all {py_count} helpers",
+                (ROOT / "docs/upgrading-and-uninstall.md").read_text(encoding="utf-8"),
+            )
+
+        with self.subTest(check="v3_feature_coverage"):
+            expected_markers = {
+                "CONTRIBUTING.md": (
+                    "doc_prep.py", "five mandatory audits", "semantic digest",
+                    "progress bar", "native_pdf.py", "glossary.md",
+                ),
+                "docs/architecture.md": (
+                    "eight differentiated roles", "doc_prep.py", "five mandatory audits",
+                    "distinct learning value", "semantic digest", "native_pdf.py",
+                    "study-plan-pdf://", "okular", "mit license", "progress bar",
+                ),
+                "docs/troubleshooting.md": (
+                    "doc_prep.py", "native_pdf.py", "relink", "okular",
+                    "progress bar", "no_color", "<module> plan mobile.txt",
+                    "publish-module", "import-progress",
+                ),
+                "docs/upgrading-and-uninstall.md": (
+                    "native_pdf.py", "uninstall", "relink", "progress bar",
+                    "five mandatory audits", "mit license", "unresolvable",
+                ),
+                "docs/release-evidence.md": (
+                    "distinct learning value", "five mandatory audits", "mit license",
+                ),
+            }
+            for rel in (
+                "docs/gemini-web-guide.md",
+                "docs/claude-web-guide.md",
+                "docs/chatgpt-web-guide.md",
+                "docs/basic-chat-guide.md",
+            ):
+                expected_markers[rel] = (
+                    "essential (80/20)", "road to excellence", "five mandatory audits",
+                    "zero prior knowledge", "mit license",
+                )
+            for rel, markers in expected_markers.items():
+                lowered = (ROOT / rel).read_text(encoding="utf-8").lower()
+                for token in markers:
+                    self.assertIn(token, lowered, f"{rel} missing v3 marker: {token!r}")
+
+        with self.subTest(check="factual_guards"):
+            arch = (ROOT / "docs/architecture.md").read_text(encoding="utf-8")
+            self.assertNotIn("`native_pdf_navigation` and `validate`", arch)
+            trouble = (ROOT / "docs/troubleshooting.md").read_text(encoding="utf-8")
+            self.assertNotIn("`import-progress` honors on-disk", trouble)
 
 
 if __name__ == "__main__":
