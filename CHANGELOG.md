@@ -11,6 +11,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Optional per-user Linux + Zed + Okular native PDF page navigation (`scripts/native_pdf.py`, `#43`) using a dedicated `study-plan-pdf://` scheme with explicit `setup`, `register`/`relink`, `unregister`, `uninstall`, and `status` commands, strict subject/inventory/symlink/page-bound validation, direct `okular --page <N>` dispatch, `publish-module --native-pdf` / `--portable-only`, and `markdown_lint.py --allow-native-pdf-links` while keeping default output 100% portable and leaving `application/pdf` and pre-existing handlers untouched.
 
 ### Changed
+- Upgraded `install.sh` and `install.ps1` UX and diagnostics with a unified monotonic progress bar, PowerShell download/extraction overlay suppression, UTF-8/ASCII/pipe/`NO_COLOR` console fallbacks, and actionable Python, download, checksum, extraction, and target errors.
 - Reopen review automatically when approved planning evidence changes. Incremental updates reuse verified slices with matching content and schema and re-audit affected topics and study tasks (#68).
 - Relicensed the repository from the custom source-available no-sale license to the MIT License (`SPDX: MIT`), removed `NOTICE`, and updated packaging, installers, documentation, assets, and validation checks accordingly.
 - Follow Essential and Road to Excellence in one progressive plan with targeted readings, manual progress, wrapped mobile checklists and Zed preview checks. Choose Arabic, English or French with original source titles.

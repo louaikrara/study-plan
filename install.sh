@@ -135,14 +135,15 @@ run_preserving_progress() {
 
 progress_bar() {
   local pct="$1"
-  local width=20
-  local filled=$(( pct * width / 100 ))
+  local width=10
   local fill_char="#"
   local empty_char="-"
   if [ "$PROGRESS_MODE" = "unicode" ]; then
+    width=20
     fill_char="█"
     empty_char="░"
   fi
+  local filled=$(( (pct * width + 50) / 100 ))
   local bar=""
   local i=0
   while [ "$i" -lt "$filled" ]; do
@@ -159,21 +160,33 @@ progress_bar() {
 progress_update() {
   local pct="$1"
   local label="$2"
+  if [ "$pct" -lt 0 ]; then
+    pct=0
+  elif [ "$pct" -gt 100 ]; then
+    pct=100
+  fi
   if [ "$pct" -lt "$PROGRESS_MAX_PCT" ]; then
-    pct="$PROGRESS_MAX_PCT"
+    return
+  fi
+  # After a warning closes an active interactive bar (e.g. ZIP -> source fallback at 20%),
+  # re-open the bar below the warning; in plain mode skip duplicate percentage lines.
+  if [ "$pct" -eq "$PROGRESS_MAX_PCT" ]; then
+    if [ "$PROGRESS_MODE" = "plain" ] || [ "$PROGRESS_LINE_ACTIVE" -eq 1 ]; then
+      return
+    fi
   fi
   PROGRESS_MAX_PCT="$pct"
 
-  local bar line
-  bar="$(progress_bar "$pct")"
-  line="$(printf '[%s] %3d%%  %s' "$bar" "$pct" "$label")"
-
   if [ "$PROGRESS_MODE" = "plain" ]; then
-    printf '%s\n' "$line"
+    printf '%d%%  %s\n' "$pct" "$label"
     PROGRESS_LINE_ACTIVE=0
     PROGRESS_LAST_LEN=0
     return
   fi
+
+  local bar line
+  bar="$(progress_bar "$pct")"
+  line="$(printf '[%s] %d%%  %s' "$bar" "$pct" "$label")"
 
   local line_len="${#line}"
   local pad=""
@@ -410,12 +423,31 @@ progress_update 0 "Starting..."
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/study-plan-install.XXXXXX")"
 
 find_python() {
-  if command -v python3 >/dev/null 2>&1; then
-    printf 'python3'
+  local first_found=""
+  local first_versioned=""
+  local candidate ver
+  for candidate in python3 python; do
+    if ! command -v "$candidate" >/dev/null 2>&1; then
+      continue
+    fi
+    if [ -z "$first_found" ]; then
+      first_found="$candidate"
+    fi
+    if ver="$("$candidate" -c 'import sys; print("%d.%d.%d" % sys.version_info[:3]); sys.exit(0 if sys.version_info >= (3, 10) else 1)' 2>/dev/null)"; then
+      if [[ "$ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+        printf '%s' "$candidate"
+        return 0
+      fi
+    elif [ -z "$first_versioned" ] && [[ "$ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+      first_versioned="$candidate"
+    fi
+  done
+  if [ -n "$first_versioned" ]; then
+    printf '%s' "$first_versioned"
     return 0
   fi
-  if command -v python >/dev/null 2>&1; then
-    printf 'python'
+  if [ -n "$first_found" ]; then
+    printf '%s' "$first_found"
     return 0
   fi
   return 1
@@ -444,7 +476,7 @@ PYEOF
 extract_zip() {
   local zip_file="$1"
   local dest_dir="$2"
-  mkdir -p "$dest_dir"
+  run_preserving_progress mkdir -p "$dest_dir"
   if command -v unzip >/dev/null 2>&1; then
     run_preserving_progress unzip -q "$zip_file" -d "$dest_dir" \
       || die "Failed to extract '$zip_file' with unzip. Re-download the archive or extract it manually and re-run with --source <extracted-dir>."
@@ -469,9 +501,45 @@ extract_tar() {
   if ! command -v tar >/dev/null 2>&1; then
     die "Cannot extract '$tar_file': 'tar' is not installed. Install tar, or $hint"
   fi
-  mkdir -p "$dest_dir"
+  run_preserving_progress mkdir -p "$dest_dir"
   run_preserving_progress tar -xzf "$tar_file" -C "$dest_dir" \
     || die "Failed to extract '$tar_file'. Check that the archive is intact, or $hint"
+}
+
+extract_last_error_line() {
+  local input="$1"
+  local prefer_prefix="${2:-}"
+  if [ -z "$input" ]; then
+    return 0
+  fi
+  if ! command -v awk >/dev/null 2>&1; then
+    local single="${input//$'\r'/}"
+    single="${single//$'\n'/ }"
+    while [[ "$single" == *. ]]; do
+      single="${single%.}"
+    done
+    printf '%s' "$single"
+    return 0
+  fi
+  printf '%s\n' "$input" | awk -v pfx="$prefer_prefix" '
+    {
+      gsub(/\r/, "")
+      gsub(/^[[:space:]]+|[[:space:]]+$/, "")
+      if (length($0) == 0) next
+      if (pfx != "") {
+        last = $0
+        if (index($0, pfx) == 1) matched = $0
+      } else {
+        combined = (combined == "") ? $0 : (combined " " $0)
+      }
+    }
+    END {
+      out = (pfx != "") ? ((matched != "") ? matched : last) : combined
+      gsub(/[[:space:]]+/, " ", out)
+      sub(/\.+$/, "", out)
+      print out
+    }
+  ' 2>/dev/null || true
 }
 
 LAST_CURL_ERR=""
@@ -489,8 +557,7 @@ curl_fetch() {
     return 0
   fi
   if [ -s "$err_file" ]; then
-    LAST_CURL_ERR="$(awk '/^curl:/ { curl_line=$0 } NF { last=$0 } END { if (curl_line != "") print curl_line; else print last }' "$err_file" 2>/dev/null || true)"
-    LAST_CURL_ERR="${LAST_CURL_ERR%.}"
+    LAST_CURL_ERR="$(extract_last_error_line "$(cat "$err_file")" "curl:")"
   fi
   rm -f "$err_file"
   return "$rc"
@@ -568,13 +635,13 @@ else
           if [ -z "$EXPECTED" ]; then
             die "Checksum entry for $ZIP_NAME is missing from SHA256SUMS.txt. Verify --ref '$REF' or retry later, or pass --skip-checksum only if you accept unverified downloads."
           fi
+          EXPECTED="$(printf '%s' "$EXPECTED" | tr '[:upper:]' '[:lower:]')"
           SHA_ERR_FILE="$TMP_DIR/sha.err"
           SHA_ERR_TEXT=""
           SHA_RC=0
           ACTUAL="$(sha256_file "$TMP_DIR/$ZIP_NAME" 2>"$SHA_ERR_FILE")" || SHA_RC=$?
           if [ -s "$SHA_ERR_FILE" ]; then
-            SHA_ERR_TEXT="$(awk 'NF { last=$0 } END { print last }' "$SHA_ERR_FILE" 2>/dev/null || true)"
-            SHA_ERR_TEXT="${SHA_ERR_TEXT%.}"
+            SHA_ERR_TEXT="$(extract_last_error_line "$(cat "$SHA_ERR_FILE")")"
           fi
           rm -f "$SHA_ERR_FILE"
           if [ "$SHA_RC" -ne 0 ]; then
@@ -583,6 +650,7 @@ else
             fi
             die "No SHA-256 verification tool available (tried sha256sum, shasum, python3, python). Install one of them, or pass --skip-checksum only if you accept unverified downloads."
           fi
+          ACTUAL="$(printf '%s' "$ACTUAL" | tr '[:upper:]' '[:lower:]')"
           if [ "$ACTUAL" != "$EXPECTED" ]; then
             die "SHA-256 checksum mismatch for $ZIP_NAME (expected $EXPECTED, got $ACTUAL). The download may be corrupted or tampered with; retry or download a verified release manually."
           fi
@@ -617,19 +685,17 @@ else
   fi
 fi
 
-if [ "$PROGRESS_MAX_PCT" -lt 60 ]; then
-  progress_update 60 "Extracting & staging..."
-fi
+progress_update 60 "Extracting & staging..."
 STAGE_DIR="$TMP_DIR/stage"
-mkdir -p "$STAGE_DIR"
+run_preserving_progress mkdir -p "$STAGE_DIR"
 
 for rel in "${SKILL_FILES[@]}"; do
   if [ ! -f "$PAYLOAD_SOURCE/$rel" ]; then
     die "Missing required skill file in source: $rel"
   fi
   dest_parent="$STAGE_DIR/$(dirname "$rel")"
-  mkdir -p "$dest_parent"
-  cp "$PAYLOAD_SOURCE/$rel" "$STAGE_DIR/$rel"
+  run_preserving_progress mkdir -p "$dest_parent"
+  run_preserving_progress cp "$PAYLOAD_SOURCE/$rel" "$STAGE_DIR/$rel"
 done
 
 INSTALLED_VERSION="$(tr -d '\r\n' < "$STAGE_DIR/VERSION")"
@@ -674,6 +740,7 @@ for path in sys.argv[2:]:
         sys.exit(1)
 PYEOF
       )"; then
+        PY_CHECK_ERR="$(extract_last_error_line "$PY_CHECK_ERR")"
         die "Helper syntax check failed: ${PY_CHECK_ERR:-unknown error}. No existing installation was modified; retry with a valid release or check your source files."
       fi
     fi

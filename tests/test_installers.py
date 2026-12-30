@@ -3,7 +3,10 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -16,8 +19,6 @@ import build_release  # noqa: E402
 
 
 def _unwrap_ps_stderr(text: str) -> str:
-    import re
-
     clean = re.sub(r"\x1b\[[0-9;]*m", "", text)
     return re.sub(r"\r?\n[ \t]*\|[ \t]*", " ", clean)
 
@@ -197,8 +198,6 @@ class TestBashInstaller(unittest.TestCase):
 
     @unittest.skipIf(os.name == "nt" or shutil.which("bash") is None, "Bash installer tests run on POSIX")
     def test_pipe_progress_header_completion_backup_and_uninstall(self) -> None:
-        import re
-
         install_sh = ROOT / "install.sh"
         version = (ROOT / "VERSION").read_text(encoding="utf-8").strip()
         with tempfile.TemporaryDirectory() as tmp:
@@ -218,13 +217,15 @@ class TestBashInstaller(unittest.TestCase):
             self.assertNotIn("\r", r1.stdout)
             self.assertNotIn("█", r1.stdout)
             self.assertNotIn("░", r1.stdout)
+            self.assertNotIn("[#", r1.stdout)
+            self.assertNotIn("[-", r1.stdout)
 
             lines = r1.stdout.splitlines()
             self.assertGreaterEqual(len(lines), 2, r1.stdout)
             self.assertEqual(lines[0], "study-plan installer (local)")
-            self.assertIn("0%", lines[1])
+            self.assertEqual(lines[1], "0%  Starting...")
 
-            pcts = [int(m) for m in re.findall(r"\[[#\-]+\]\s+(\d+)%", r1.stdout)]
+            pcts = [int(m) for m in re.findall(r"^(\d{1,3})%\s{2}", r1.stdout, re.MULTILINE)]
             self.assertEqual(pcts, [0, 20, 60, 80, 90, 100], r1.stdout)
             done_bar_line = next(line for line in lines if "100%" in line)
             self.assertIn(f"v{version}", done_bar_line)
@@ -265,7 +266,7 @@ class TestBashInstaller(unittest.TestCase):
                 errors="replace",
             )
             self.assertEqual(r3.returncode, 0, r3.stdout + r3.stderr)
-            self.assertIsNone(re.search(r"\[[#\-█░]+\]\s*\d+%", r3.stdout), r3.stdout)
+            self.assertIsNone(re.search(r"^(?:\[[#\-█░]+\]\s+)?\d+%\s{2}", r3.stdout, re.MULTILINE), r3.stdout)
             self.assertNotIn("study-plan installer", r3.stdout)
 
     @staticmethod
@@ -339,14 +340,12 @@ class TestBashInstaller(unittest.TestCase):
 
     @unittest.skipIf(os.name == "nt" or shutil.which("bash") is None, "Bash installer tests run on POSIX")
     def test_tty_utf8_ascii_and_no_color_fallbacks(self) -> None:
-        import re
-
         install_sh = ROOT / "install.sh"
         version = (ROOT / "VERSION").read_text(encoding="utf-8").strip()
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
 
-            # 1. Interactive UTF-8 TTY -> Unicode blocks + in-place \r updates
+            # 1. Interactive UTF-8 TTY -> Unicode 20-char blocks + unpadded % + in-place \r updates
             utf8_env = self._utf8_tty_env()
             rc, out = self._run_in_pty(
                 ["bash", str(install_sh), "--source", str(ROOT), "--target", str(base / "utf8" / "study-plan")],
@@ -357,7 +356,7 @@ class TestBashInstaller(unittest.TestCase):
             self.assertIn("█", out)
             self.assertIn("░", out)
             self.assertIn("\r", out)
-            pcts = [int(m) for m in re.findall(r"\[[█░]+\]\s+(\d+)%", out)]
+            pcts = [int(m) for m in re.findall(r"\[[█░]{20}\]\s(\d{1,3})%\s{2}", out)]
             self.assertEqual(pcts, [0, 20, 60, 80, 90, 100], repr(out))
             self.assertIn(f"v{version}", out)
             self.assertTrue(
@@ -365,7 +364,7 @@ class TestBashInstaller(unittest.TestCase):
                 repr(out),
             )
 
-            # 2. Interactive non-UTF-8 TTY -> ASCII [#-] + in-place \r updates, no Unicode blocks
+            # 2. Interactive non-UTF-8 TTY -> ASCII 10-char [#-] + unpadded % + in-place \r updates
             ascii_env = self._utf8_tty_env({"LC_ALL": "C", "LC_CTYPE": "C", "LANG": "C", "TERM": "xterm"})
             rc, out = self._run_in_pty(
                 ["bash", str(install_sh), "--source", str(ROOT), "--target", str(base / "ascii" / "study-plan")],
@@ -374,12 +373,13 @@ class TestBashInstaller(unittest.TestCase):
             self.assertEqual(rc, 0, out)
             self.assertNotIn("█", out)
             self.assertNotIn("░", out)
-            self.assertIn("[####", out)
+            self.assertIn("[##--------] 20%  ", out)
+            self.assertIn("[##########] 100%  ", out)
             self.assertIn("\r", out)
-            pcts = [int(m) for m in re.findall(r"\[[#\-]+\]\s+(\d+)%", out)]
+            pcts = [int(m) for m in re.findall(r"\[[#\-]{10}\]\s(\d{1,3})%\s{2}", out)]
             self.assertEqual(pcts, [0, 20, 60, 80, 90, 100], repr(out))
 
-            # 3. NO_COLOR=1 on UTF-8 TTY -> clean milestone lines, zero \r, no Unicode blocks
+            # 3. NO_COLOR=1 on UTF-8 TTY -> bare milestone lines, zero \r, no bar prefix
             nocolor_env = self._utf8_tty_env({"NO_COLOR": "1"})
             rc, out = self._run_in_pty(
                 ["bash", str(install_sh), "--source", str(ROOT), "--target", str(base / "nocolor" / "study-plan")],
@@ -389,7 +389,9 @@ class TestBashInstaller(unittest.TestCase):
             self.assertNotIn("\r", out)
             self.assertNotIn("█", out)
             self.assertNotIn("░", out)
-            pcts = [int(m) for m in re.findall(r"\[[#\-]+\]\s+(\d+)%", out)]
+            self.assertNotIn("[#", out)
+            self.assertNotIn("[-", out)
+            pcts = [int(m) for m in re.findall(r"^(\d{1,3})%\s{2}", out, re.MULTILINE)]
             self.assertEqual(pcts, [0, 20, 60, 80, 90, 100], repr(out))
 
     @unittest.skipIf(os.name == "nt" or shutil.which("bash") is None, "Bash installer tests run on POSIX")
@@ -449,8 +451,6 @@ class TestBashInstaller(unittest.TestCase):
             self.assertEqual(out[err_idx - 1], "\n", repr(out[max(0, err_idx - 40):err_idx + 20]))
 
             # 4. Failed replacement after backup still reports where the backup was saved
-            import stat
-
             target = base / "fail-replace" / "study-plan"
             backup_dir = base / "fail-replace-backups"
             r_init = subprocess.run(
@@ -480,9 +480,6 @@ class TestBashInstaller(unittest.TestCase):
 
     @unittest.skipIf(os.name == "nt" or shutil.which("bash") is None, "Bash installer tests run on POSIX")
     def test_remote_six_stages_and_fallback_monotonic_progress(self) -> None:
-        import re
-        import shlex
-        import stat
         import tarfile
 
         install_sh = ROOT / "install.sh"
@@ -547,8 +544,9 @@ class TestBashInstaller(unittest.TestCase):
             )
             self.assertEqual(r1.returncode, 0, r1.stdout + r1.stderr)
             self.assertEqual(r1.stdout.splitlines()[0], f"study-plan installer ({ref})")
-            pcts = [int(m) for m in re.findall(r"\[[#\-]+\]\s+(\d+)%", r1.stdout)]
+            pcts = [int(m) for m in re.findall(r"^(\d{1,3})%\s{2}", r1.stdout, re.MULTILINE)]
             self.assertEqual(pcts, [0, 20, 40, 60, 80, 90, 100], r1.stdout)
+            self.assertNotIn("[#", r1.stdout)
             self._assert_matches_manifest(base / "remote" / "study-plan")
 
             # 2. Missing release ZIP -> fallback to source tarball stays monotonic (>= 20%)
@@ -560,7 +558,7 @@ class TestBashInstaller(unittest.TestCase):
             self.assertEqual(rc, 0, repr(out))
             self.assertIn(f"study-plan installer ({ref})", out)
             self.assertIn("\nWarning:", out, repr(out))
-            fb_pcts = [int(m) for m in re.findall(r"\[[█░]+\]\s+(\d+)%", out)]
+            fb_pcts = [int(m) for m in re.findall(r"\[[█░]{20}\]\s(\d{1,3})%\s{2}", out)]
             self.assertEqual(fb_pcts, sorted(fb_pcts), repr(fb_pcts))
             self.assertEqual(fb_pcts[0], 0, repr(fb_pcts))
             self.assertEqual(fb_pcts[-1], 100, repr(fb_pcts))
@@ -581,8 +579,6 @@ class TestBashInstaller(unittest.TestCase):
 
     @unittest.skipIf(os.name == "nt" or shutil.which("bash") is None, "Bash installer tests run on POSIX")
     def test_python_missing_and_outdated_version_diagnostics(self) -> None:
-        import stat
-
         install_sh = ROOT / "install.sh"
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
@@ -607,8 +603,10 @@ class TestBashInstaller(unittest.TestCase):
             )
 
             # 2. Outdated Python (3.8.10) reports exact major.minor.patch version and terminates TTY line
-            old_py_bin = base / "old-py-bin"
-            old_py_bin.mkdir()
+            old_py_bin = self._make_restricted_bin(
+                base / "old-py-bin",
+                ("bash", "dirname", "basename", "date", "mktemp", "mkdir", "cp", "mv", "rm", "tr", "cat", "grep"),
+            )
             py_stub = old_py_bin / "python3"
             py_stub.write_text(
                 "#!/usr/bin/env bash\n"
@@ -619,13 +617,35 @@ class TestBashInstaller(unittest.TestCase):
             py_stub.chmod(py_stub.stat().st_mode | stat.S_IXUSR)
             rc_old, out_old = self._run_in_pty(
                 ["bash", str(install_sh), "--source", str(ROOT), "--target", str(base / "outdated" / "study-plan")],
-                self._utf8_tty_env({"PATH": f"{old_py_bin}:{os.environ.get('PATH', '')}"}),
+                self._utf8_tty_env({"PATH": str(old_py_bin)}),
             )
             self.assertEqual(rc_old, 0, repr(out_old))
             self.assertIn(
                 "\nWarning: Found Python 3.8.10, but Python 3.10+ is required for local helper scripts.",
                 out_old,
             )
+
+            # 3. Outdated python3 + valid Python 3.10+ on `python` succeeds with no outdated warning
+            real_py3 = shutil.which("python3")
+            if real_py3:
+                mixed_py_bin = self._make_restricted_bin(
+                    base / "mixed-py-bin",
+                    ("bash", "dirname", "basename", "date", "mktemp", "mkdir", "cp", "mv", "rm", "tr", "cat", "grep"),
+                )
+                old_py3_stub = mixed_py_bin / "python3"
+                old_py3_stub.write_text("#!/usr/bin/env bash\necho '3.8.10'\nexit 1\n", encoding="utf-8")
+                old_py3_stub.chmod(old_py3_stub.stat().st_mode | stat.S_IXUSR)
+                (mixed_py_bin / "python").symlink_to(real_py3)
+                r_mixed = subprocess.run(
+                    ["bash", str(install_sh), "--source", str(ROOT), "--target", str(base / "mixed" / "study-plan")],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    env=self._utf8_tty_env({"PATH": str(mixed_py_bin)}),
+                )
+                self.assertEqual(r_mixed.returncode, 0, r_mixed.stdout + r_mixed.stderr)
+                self.assertNotIn("Warning:", r_mixed.stderr)
 
     @unittest.skipIf(os.name == "nt" or shutil.which("bash") is None, "Bash installer tests run on POSIX")
     def test_missing_curl_and_missing_zip_extractors_report_manual_alternatives(self) -> None:
@@ -683,8 +703,6 @@ class TestBashInstaller(unittest.TestCase):
     @unittest.skipIf(os.name == "nt" or shutil.which("bash") is None, "Bash installer tests run on POSIX")
     def test_download_checksum_and_unrecognized_target_diagnostics(self) -> None:
         import hashlib
-        import shlex
-        import stat
 
         install_sh = ROOT / "install.sh"
         version = (ROOT / "VERSION").read_text(encoding="utf-8").strip()
@@ -801,6 +819,42 @@ class TestBashInstaller(unittest.TestCase):
             self.assertIn("python3", r_no_sha.stderr)
             self.assertIn("python", r_no_sha.stderr)
             self.assertIn("--skip-checksum", r_no_sha.stderr)
+
+            # 3b. Uppercase SHA-256 hex digest in SHA256SUMS.txt verifies cleanly
+            upper_sums = base / "upper-SHA256SUMS.txt"
+            upper_sums.write_text(f"{actual_sha.upper()}  {zip_name}\n", encoding="utf-8")
+            upper_bin = base / "upper-stub-bin"
+            upper_bin.mkdir()
+            upper_curl = upper_bin / "curl"
+            upper_curl.write_text(
+                "#!/usr/bin/env bash\n"
+                "set -euo pipefail\n"
+                'url=""; out=""\n'
+                'while [ "$#" -gt 0 ]; do\n'
+                '  case "$1" in\n'
+                '    -o) out="$2"; shift 2 ;;\n'
+                '    http://*|https://*) url="$1"; shift ;;\n'
+                '    --retry|--connect-timeout) shift 2 ;;\n'
+                '    *) shift ;;\n'
+                '  esac\n'
+                'done\n'
+                'case "$url" in\n'
+                f'  *.zip) cp {shlex.quote(str(zip_path))} "$out" ;;\n'
+                f'  *SHA256SUMS.txt) cp {shlex.quote(str(upper_sums))} "$out" ;;\n'
+                '  *) exit 22 ;;\n'
+                'esac\n',
+                encoding="utf-8",
+            )
+            upper_curl.chmod(upper_curl.stat().st_mode | stat.S_IXUSR)
+            r_upper = subprocess.run(
+                ["bash", str(install_sh), "--ref", ref, "--target", str(base / "sums-upper" / "study-plan")],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                env=self._utf8_tty_env({"PATH": f"{upper_bin}:{os.environ.get('PATH', '')}"}),
+            )
+            self.assertEqual(r_upper.returncode, 0, r_upper.stdout + r_upper.stderr)
 
             # 4. SHA-256 mismatch (via PTY, must NOT suggest --skip-checksum)
             rc_mm, out_mm = self._run_in_pty(
@@ -955,7 +1009,6 @@ class TestPowerShellInstaller(unittest.TestCase):
 
     @staticmethod
     def _extract_percentages(text: str) -> list[int]:
-        import re
         return [int(m) for m in re.findall(r"(?<!\d)(\d{1,3})%", text)]
 
     _DONE_LINE = "Done! Open your subject folder in your agent and run: $study-plan"
@@ -1116,7 +1169,6 @@ class TestPowerShellInstaller(unittest.TestCase):
             self.assertEqual((target / "scripts" / "updates.py").read_bytes(), good_updates_bytes)
 
     def test_piped_progress_header_completion_backup_and_uninstall(self) -> None:
-        import re
         ps = self._ps_exe()
         if not ps:
             self.skipTest("PowerShell not available in this environment")
@@ -1278,7 +1330,6 @@ class TestPowerShellInstaller(unittest.TestCase):
             )
             rc, out = self._run_ps_in_pty(ps, xdg, cmd)
             self.assertNotEqual(rc, 0, out)
-            import re
             clean_out = re.sub(r"\x1b\[[0-9;]*m", "", out)
             self.assertIn(
                 "Locating local source...\n",
@@ -1315,9 +1366,6 @@ class TestPowerShellInstaller(unittest.TestCase):
             self.assertNotIn("Traceback", clean_py)
 
     def test_python_missing_and_outdated_version_diagnostics(self) -> None:
-        import re
-        import stat
-
         ps = self._ps_exe()
         if not ps:
             self.skipTest("PowerShell not available in this environment")
@@ -1498,7 +1546,6 @@ class TestPowerShellInstaller(unittest.TestCase):
 
     def test_download_checksum_extract_and_unrecognized_target_diagnostics(self) -> None:
         import hashlib
-        import re
 
         ps = self._ps_exe()
         if not ps:
@@ -1686,11 +1733,9 @@ class TestPowerShellInstaller(unittest.TestCase):
 class TestCrossPlatformInstallerParity(unittest.TestCase):
     @staticmethod
     def _extract_milestones(text: str) -> list[tuple[int, str]]:
-        import re
-
         milestones: list[tuple[int, str]] = []
         for line in text.splitlines():
-            m = re.match(r"^(?:\[[#\-]+\]\s+)?(\d{1,3})%\s{2}(.+?)\s*$", line)
+            m = re.match(r"^(\d{1,3})%\s{2}(.+?)\s*$", line)
             if m:
                 milestones.append((int(m.group(1)), m.group(2)))
         return milestones
@@ -1811,9 +1856,6 @@ class TestCrossPlatformInstallerParity(unittest.TestCase):
             self.assertIn(f"Nothing to uninstall: '{ps_target}' does not exist.", r_ps_noop.stdout)
 
             # 4. Remote release ZIP -> identical 6-stage milestones across both installers
-            import shlex
-            import stat
-
             artifacts = build_release.build_release(base / "dist")
             zip_path = artifacts["zip"]
             sums_path = artifacts["checksums"]
@@ -1901,7 +1943,8 @@ class TestCrossPlatformInstallerParity(unittest.TestCase):
             for out in (sh_ascii, ps_ascii):
                 self.assertNotIn("\u2588", out)
                 self.assertNotIn("\u2591", out)
-                self.assertIn("[##", out)
+                self.assertIn("[##--------] 20%  ", out)
+                self.assertIn("[##########] 100%  ", out)
                 self.assertIn("\r", out)
 
             sh_nc_rc, sh_nc = TestBashInstaller._run_in_pty(
@@ -1921,9 +1964,138 @@ class TestCrossPlatformInstallerParity(unittest.TestCase):
                 self.assertNotIn("\r", out)
 
     @unittest.skipIf(os.name == "nt" or shutil.which("bash") is None, "Cross-platform parity tests run on POSIX")
-    def test_diagnostic_phrasing_and_exit_code_parity(self) -> None:
-        import stat
+    def test_fallback_parity_plain_and_tty(self) -> None:
+        import tarfile
 
+        ps = TestPowerShellInstaller._ps_exe()
+        if not ps:
+            self.skipTest("PowerShell not available in this environment")
+
+        ps_helper = TestPowerShellInstaller()
+        install_sh = ROOT / "install.sh"
+        install_ps1 = ROOT / "install.ps1"
+        version = (ROOT / "VERSION").read_text(encoding="utf-8").strip()
+        ref = f"v{version}"
+        zip_url = f"https://github.com/louaikrara/study-plan/releases/download/{ref}/study-plan-{ref}.zip"
+        expected_warning = f"Warning: Release ZIP unavailable at {zip_url}; falling back to source tag archive."
+        expected_plain_milestones = [
+            (0, "Starting..."),
+            (20, "Downloading release archive..."),
+            (60, "Extracting & staging..."),
+            (80, "Checking Python 3.10+..."),
+            (90, "Installing..."),
+            (100, f"Installed v{version}"),
+        ]
+        expected_tty_milestones = [
+            (0, "Starting..."),
+            (20, "Downloading release archive..."),
+            (20, "Downloading source archive..."),
+            (60, "Extracting & staging..."),
+            (80, "Checking Python 3.10+..."),
+            (90, "Installing..."),
+            (100, f"Installed v{version}"),
+        ]
+        done_line = TestPowerShellInstaller._DONE_LINE
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            xdg = base / "xdg"
+            artifacts = build_release.build_release(base / "dist")
+            zip_path = artifacts["zip"]
+
+            tar_path = base / f"source-{ref}.tar.gz"
+            with tarfile.open(tar_path, "w:gz") as tf:
+                for rel in build_release.load_local_files():
+                    tf.add(ROOT / rel, arcname=f"study-plan-{version}/{rel}")
+
+            stub_bin = base / "stub-bin"
+            stub_bin.mkdir()
+            curl_stub = stub_bin / "curl"
+            curl_stub.write_text(
+                "#!/usr/bin/env bash\n"
+                "set -euo pipefail\n"
+                'url=""; out=""\n'
+                'while [ "$#" -gt 0 ]; do\n'
+                '  case "$1" in\n'
+                '    -o) out="$2"; shift 2 ;;\n'
+                '    http://*|https://*) url="$1"; shift ;;\n'
+                '    --retry|--connect-timeout) shift 2 ;;\n'
+                '    *) shift ;;\n'
+                '  esac\n'
+                'done\n'
+                'case "$url" in\n'
+                '  *.zip) exit 22 ;;\n'
+                f'  *.tar.gz) cp {shlex.quote(str(tar_path))} "$out" ;;\n'
+                '  *) exit 22 ;;\n'
+                'esac\n',
+                encoding="utf-8",
+            )
+            curl_stub.chmod(curl_stub.stat().st_mode | stat.S_IXUSR)
+            sh_env = dict(os.environ)
+            sh_env["PATH"] = f"{stub_bin}:{sh_env.get('PATH', '')}"
+
+            ps_stub_prefix = (
+                "$ErrorActionPreference = 'Stop'\n"
+                "function Invoke-WebRequest {\n"
+                "    param($Uri, $OutFile, [switch]$UseBasicParsing, $ErrorAction)\n"
+                "    if ($Uri -like '*releases/download/*') { throw '404 Not Found' }\n"
+                f"    Copy-Item -LiteralPath {ps_helper._ps_quote(str(zip_path))} -Destination $OutFile -Force\n"
+                "}\n"
+            )
+
+            # 1. Plain mode (non-TTY pipe): strictly increasing [0, 20, 60, 80, 90, 100], no duplicate 20%
+            r_sh_plain = subprocess.run(
+                ["bash", str(install_sh), "--ref", ref, "--target", str(base / "sh-fb-plain" / "study-plan")],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                env=sh_env,
+            )
+            r_ps_plain = ps_helper._run_ps_command(
+                ps,
+                xdg,
+                ps_stub_prefix
+                + f"& {ps_helper._ps_quote(str(install_ps1))} -Ref {ps_helper._ps_quote(ref)} "
+                f"-Target {ps_helper._ps_quote(str(base / 'ps-fb-plain' / 'study-plan'))}\n",
+            )
+            self.assertEqual((r_sh_plain.returncode, r_ps_plain.returncode), (0, 0), r_sh_plain.stderr + r_ps_plain.stderr)
+            self.assertEqual(self._extract_milestones(r_sh_plain.stdout), expected_plain_milestones)
+            self.assertEqual(self._extract_milestones(r_ps_plain.stdout), expected_plain_milestones)
+            self.assertEqual(r_sh_plain.stderr.count(expected_warning), 1, r_sh_plain.stderr)
+            self.assertEqual(r_ps_plain.stderr.count(expected_warning), 1, r_ps_plain.stderr)
+            self.assertNotIn("\r", r_sh_plain.stdout)
+            self.assertNotIn("\r", r_ps_plain.stdout)
+            self.assertEqual(r_sh_plain.stdout.splitlines()[-1], done_line)
+            self.assertEqual(r_ps_plain.stdout.splitlines()[-1], done_line)
+
+            # 2. UTF-8 PTY: single warning line + bar re-opened at 20% below warning, exact matching sequence
+            sh_tty_rc, sh_tty_out = TestBashInstaller._run_in_pty(
+                ["bash", str(install_sh), "--ref", ref, "--target", str(base / "sh-fb-tty" / "study-plan")],
+                TestBashInstaller._utf8_tty_env({"PATH": sh_env["PATH"]}),
+            )
+            ps_tty_rc, ps_tty_out = ps_helper._run_ps_in_pty(
+                ps,
+                xdg,
+                ps_stub_prefix
+                + f"& {ps_helper._ps_quote(str(install_ps1))} -Ref {ps_helper._ps_quote(ref)} "
+                f"-Target {ps_helper._ps_quote(str(base / 'ps-fb-tty' / 'study-plan'))}\n",
+                env_overrides={"LC_ALL": "C.UTF-8", "LANG": "C.UTF-8", "TERM": "xterm-256color"},
+            )
+            self.assertEqual((sh_tty_rc, ps_tty_rc), (0, 0), sh_tty_out + ps_tty_out)
+            ansi_re = re.compile(r"\x1b\][^\x07]*\x07|\x1b\[[0-9;?]*[A-Za-z]|\x1b=")
+            milestone_re = re.compile(r"\[[█░]{20}\]\s(\d{1,3})%\s{2}(.+?)(?=\s*(?:\r|\n|$))")
+            sh_tty_clean = ansi_re.sub("", sh_tty_out)
+            ps_tty_clean = ansi_re.sub("", ps_tty_out)
+            sh_tty_ms = [(int(m.group(1)), m.group(2)) for m in milestone_re.finditer(sh_tty_clean)]
+            ps_tty_ms = [(int(m.group(1)), m.group(2)) for m in milestone_re.finditer(ps_tty_clean)]
+            self.assertEqual(sh_tty_ms, expected_tty_milestones, repr(sh_tty_out))
+            self.assertEqual(ps_tty_ms, expected_tty_milestones, repr(ps_tty_out))
+            self.assertEqual(sh_tty_clean.count(f"\n{expected_warning}"), 1, repr(sh_tty_out))
+            self.assertEqual(ps_tty_clean.count(f"\n{expected_warning}"), 1, repr(ps_tty_out))
+
+    @unittest.skipIf(os.name == "nt" or shutil.which("bash") is None, "Cross-platform parity tests run on POSIX")
+    def test_diagnostic_phrasing_and_exit_code_parity(self) -> None:
         ps = TestPowerShellInstaller._ps_exe()
         if not ps:
             self.skipTest("PowerShell not available in this environment")
@@ -1963,8 +2135,10 @@ class TestCrossPlatformInstallerParity(unittest.TestCase):
             self.assertIn(expected_missing_warn, r_ps_no_py.stderr)
 
             # 2. Outdated Python exact version warning wording
-            old_py_bin = base / "old-py-bin"
-            old_py_bin.mkdir()
+            old_py_bin = TestBashInstaller._make_restricted_bin(
+                base / "old-py-bin",
+                ("bash", "dirname", "basename", "date", "mktemp", "mkdir", "cp", "mv", "rm", "tr", "cat", "grep"),
+            )
             py_stub = old_py_bin / "python3"
             py_stub.write_text("#!/bin/sh\necho '3.8.10'\nexit 1\n", encoding="utf-8")
             py_stub.chmod(py_stub.stat().st_mode | stat.S_IXUSR)
@@ -1974,7 +2148,7 @@ class TestCrossPlatformInstallerParity(unittest.TestCase):
                 text=True,
                 encoding="utf-8",
                 errors="replace",
-                env=TestBashInstaller._utf8_tty_env({"PATH": f"{old_py_bin}:{os.environ.get('PATH', '')}"}),
+                env=TestBashInstaller._utf8_tty_env({"PATH": str(old_py_bin)}),
             )
             r_ps_old = ps_helper._run_ps(
                 ps,
