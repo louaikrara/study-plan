@@ -1668,6 +1668,122 @@ class TestValidationAndRelease(unittest.TestCase):
             trouble = (ROOT / "docs/troubleshooting.md").read_text(encoding="utf-8")
             self.assertNotIn("`import-progress` honors on-disk", trouble)
 
+    def test_scripts_stdlib_only_audit_guards(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            # 1. Failing cases: top-level and from-import third-party packages in scripts/.
+            for idx, snippet in enumerate([
+                "import " + "requests\n",
+                "from " + "yaml import safe_load\n",
+            ]):
+                with self.subTest(failing=snippet.strip()):
+                    repo = base / f"stdlib-fail-{idx}"
+                    self._copy_tracked_repo(repo)
+                    target = repo / "scripts" / "timer.py"
+                    target.write_text(target.read_text(encoding="utf-8") + "\n" + snippet, encoding="utf-8")
+                    res = self._run_repo_audit(repo)
+                    self.assertNotEqual(res.returncode, 0)
+                    self.assertIn("scripts/timer.py", res.stderr)
+                    self.assertIn("non-stdlib import in scripts/", res.stderr)
+
+            # 2. Exempt cases: stdlib + sibling script imports in scripts/, third-party imports in tests/, and untracked .scratch/.
+            repo = base / "stdlib-exempt"
+            self._copy_tracked_repo(repo)
+            script_target = repo / "scripts" / "timer.py"
+            script_target.write_text(
+                script_target.read_text(encoding="utf-8")
+                + "\nimport json\nfrom scripts import subject_state\n",
+                encoding="utf-8",
+            )
+            test_target = repo / "tests" / "test_scripts.py"
+            test_target.write_text(
+                test_target.read_text(encoding="utf-8")
+                + "\ndef _unused_probe():\n    import " + "requests\n",
+                encoding="utf-8",
+            )
+            scratch = repo / ".scratch" / "probe.py"
+            scratch.parent.mkdir(parents=True)
+            scratch.write_text("import " + "requests\n", encoding="utf-8")
+            res_ok = self._run_repo_audit(repo)
+            self.assertEqual(res_ok.returncode, 0, res_ok.stdout + res_ok.stderr)
+
+    def test_utf8_io_audit_guards(self) -> None:
+        rt = "read" + "_text"
+        wt = "write" + "_text"
+        op = "op" + "en"
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            # 1. Failing cases across scripts/ and tests/: missing encoding or non-UTF-8 encoding.
+            failing_probes = [
+                ("scripts/timer.py", f"def _p(p):\n    return p.{rt}()\n", "read_text() missing explicit UTF-8 encoding"),
+                ("tests/test_scripts.py", f"def _p(p):\n    p.{wt}('x')\n", "write_text() missing explicit UTF-8 encoding"),
+                ("scripts/timer.py", f"def _p():\n    return {op}('f', 'w')\n", "open() missing explicit UTF-8 encoding"),
+                ("tests/test_scripts.py", f"def _p(p):\n    return p.{op}('r')\n", "Path.open() missing explicit UTF-8 encoding"),
+                ("scripts/timer.py", f"def _p(p):\n    return p.{rt}(encoding='latin-1')\n", "read_text() missing explicit UTF-8 encoding"),
+            ]
+            for idx, (rel, snippet, expected_msg) in enumerate(failing_probes):
+                with self.subTest(rel=rel, expected_msg=expected_msg):
+                    repo = base / f"utf8-fail-{idx}"
+                    self._copy_tracked_repo(repo)
+                    target = repo / rel
+                    target.write_text(target.read_text(encoding="utf-8") + "\n" + snippet, encoding="utf-8")
+                    res = self._run_repo_audit(repo)
+                    self.assertNotEqual(res.returncode, 0)
+                    self.assertIn(rel, res.stderr)
+                    self.assertIn(expected_msg, res.stderr)
+
+            # 2. Exempt cases: explicit UTF-8 / UTF-8-SIG, binary modes, os.open / mod.open, and untracked .scratch/.
+            repo = base / "utf8-exempt"
+            self._copy_tracked_repo(repo)
+            exempt_snippet = (
+                f"\ndef _exempt(p, mod, os):\n"
+                f"    p.{rt}(encoding='utf-8')\n"
+                f"    p.{wt}('x', encoding='utf-8-sig')\n"
+                f"    {op}('f', 'rb')\n"
+                f"    p.{op}('wb')\n"
+                f"    os.{op}('f', 0)\n"
+                f"    mod.{op}('f')\n"
+            )
+            target = repo / "scripts" / "timer.py"
+            target.write_text(target.read_text(encoding="utf-8") + exempt_snippet, encoding="utf-8")
+            scratch = repo / ".scratch" / "probe.py"
+            scratch.parent.mkdir(parents=True)
+            scratch.write_text(f"def _s(p):\n    return p.{rt}()\n", encoding="utf-8")
+            res_ok = self._run_repo_audit(repo)
+            self.assertEqual(res_ok.returncode, 0, res_ok.stdout + res_ok.stderr)
+
+    def test_install_ps1_pure_ascii_and_no_bom_audit_guard(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+
+            # 1. Clean repo passes pure-ASCII / no-BOM check.
+            clean_repo = base / "ps1-clean"
+            self._copy_tracked_repo(clean_repo)
+            res_clean = self._run_repo_audit(clean_repo)
+            self.assertEqual(res_clean.returncode, 0, res_clean.stdout + res_clean.stderr)
+
+            # 2. Non-ASCII character in install.ps1 fails audit (Windows PowerShell 5.1 mojibake guard).
+            non_ascii_repo = base / "ps1-non-ascii"
+            self._copy_tracked_repo(non_ascii_repo)
+            ps_path = non_ascii_repo / "install.ps1"
+            ps_path.write_text(
+                ps_path.read_text(encoding="utf-8") + "\n# block: \u2588\n",
+                encoding="utf-8",
+            )
+            res_non_ascii = self._run_repo_audit(non_ascii_repo)
+            self.assertNotEqual(res_non_ascii.returncode, 0, "Non-ASCII byte in install.ps1 must fail audit")
+            self.assertIn("install.ps1", res_non_ascii.stderr)
+            self.assertIn("pure ASCII", res_non_ascii.stderr)
+
+            # 3. UTF-8 BOM prefix on install.ps1 fails audit.
+            bom_repo = base / "ps1-bom"
+            self._copy_tracked_repo(bom_repo)
+            bom_ps = bom_repo / "install.ps1"
+            bom_ps.write_bytes(b"\xef\xbb\xbf" + bom_ps.read_bytes())
+            res_bom = self._run_repo_audit(bom_repo)
+            self.assertNotEqual(res_bom.returncode, 0, "UTF-8 BOM in install.ps1 must fail audit")
+            self.assertIn("UTF-8 BOM", res_bom.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
