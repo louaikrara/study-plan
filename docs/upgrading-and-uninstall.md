@@ -101,7 +101,7 @@ python3 "$S/scripts/native_pdf.py" uninstall
 3. Confirm the module name and any ambiguous matches. Progress imports directly from on-disk `[x]` / `[ ]` states and inline notes before replacement. Matching tasks keep completed work and notes, and ambiguous legacy IDs are kept separately so they cannot check off a different task. Day-to-day checking and unchecking (including the manual Essential milestone) is 100% manual in your files; updates never re-check boxes you unchecked on disk.
 4. Legacy settings migrate automatically without prompting on retired options:
    - Saved `strategy` values are ignored in favor of the progressive **Essential (80/20) → Road to Excellence** plan.
-   - Saved `"custom"` language profiles resolve silently to their base standalone language (`arabic`, `english`, or `french`) with disclosure, dropping legacy mixing fields.
+   - Saved `"custom"` language profiles resolve silently to their base standalone language (`arabic`, `english`, or `french`) with disclosure, dropping legacy mixing fields (prompting only if unresolvable).
    - Legacy Unicode bidi control characters are stripped on read inside `scripts/progress.py`.
    - Historical `v2.0.0` review records and `links_and_pdf_jumps` preview verdicts remain readable, while all fresh runs enforce the **five mandatory audits**, canonical SHA-256 semantic digest invalidation, and split preview checks (`ordinary_links`, `portable_pdf_references`, and optional `native_pdf_navigation`).
 5. Check the new files against your old copies. `STUDY_PLAN.md` and `STUDY_CHECKLIST.md` become one `<Module> plan.md`. `STUDY_CHECKLIST_MOBILE.txt` becomes `<Module> plan mobile.txt`. With past papers, `<Module> exam patterns.md` replaces `EXAM_PATTERNS.md`.

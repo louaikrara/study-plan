@@ -21,7 +21,7 @@ python3 tools/audit_repo.py --dist-dir dist/v2.0.0
 
 ## v3 Verification Status
 
-Current v3 work (progressive **Essential (80/20) → Road to Excellence** plan, zero-prior-knowledge targeted reading, Track 3 eight differentiated roles / `scripts/doc_prep.py` / five mandatory audits / SHA-256 semantic digest invalidation, Track 4 installer progress bar and diagnostics, opt-in Linux + Zed + Okular PDF navigation via `scripts/native_pdf.py`, and MIT licensing) is verified locally via the automated unit, integration, installer, web-asset parity, and `tools/audit_repo.py` suites.
+Current v3 work (progressive **Essential (80/20) → Road to Excellence** plan, zero-prior-knowledge targeted reading, Track 3 eight differentiated roles / `scripts/doc_prep.py` / five mandatory audits / distinct learning value / SHA-256 semantic digest invalidation, Track 4 installer progress bar and diagnostics, opt-in Linux + Zed + Okular PDF navigation via `scripts/native_pdf.py`, and MIT licensing) is verified locally via the automated unit, integration, installer, web-asset parity, and `tools/audit_repo.py` suites.
 
 Final `v3.0.0` version bump, reproducible release archives, checksums, and any live Zed/Okular/browser end-to-end acceptance runs are tracked separately for the final release cut.
 

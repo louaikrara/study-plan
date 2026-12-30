@@ -12,7 +12,7 @@ Use `study-plan` directly in **Google Gemini on the web** ([gemini.google.com](h
 - **Navigation (may vary slightly by rollout):**
   - Google's Help Center describes opening the sidebar -> **Customize** (or **More -> Customize**) -> **Skills**.
   - On some Gemini Web accounts, **Skills** appears directly as a top tab beside **Discover** and **Connectors**, listing **Installed** skills and a **Create** dropdown.
-- If **Skills** is not visible on your account yet, see [If Skills Is Absent on Your Account](#if-skills-is-absent-on-your-account) below.
+- If **Skills** is not visible on your account yet, paste the **Instructions** block below directly into a new chat, or use the [Basic Chat Guide](basic-chat-guide.md) ([`assets/STUDY_PLAN_BASIC_CHAT.md`](../assets/STUDY_PLAN_BASIC_CHAT.md)).
 
 ---
 

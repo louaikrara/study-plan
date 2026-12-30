@@ -58,11 +58,18 @@ python3 "$S/scripts/native_pdf.py" relink --root "<new-path>"
 ```
 
 - **Refused setup / foreign handler**: `setup` refuses to overwrite unmanaged files or foreign `x-scheme-handler/study-plan-pdf` bindings and never modifies `application/pdf`. Inspect state with `python3 "$S/scripts/native_pdf.py" status`.
-- **Arabic multi-line wrap in Zed 1.34.0**: Wrapped multi-line Arabic paragraphs reverse visual line order in Zed 1.34.0. Generated Arabic recurrence lines therefore start with the Arabic label (`**التكرار: N/M امتحانات**`) and parenthesized counts, and the limitation is recorded in `.exam-prep/planning/zed-preview.json`.
+- **Arabic rendering quirks in Zed 1.34.0**: Two separate bugs affect live Arabic preview:
+  1. Lines starting with `N/M` before Arabic text drop the ratio and displace a bare trailing `×`. Generated Arabic recurrence lines therefore start with the Arabic label (`**التكرار: N/M امتحانات**`) and parenthesized counts (`(N×)`).
+  2. Wrapped multi-line Arabic paragraphs reverse visual line order. Generated Arabic lines stay concise with compact bold callouts instead of blockquotes, and the limitation is recorded in `.exam-prep/planning/zed-preview.json`.
 
 ## Progress Conflicts
 
-Day-to-day checking and unchecking (including the plain manual **Essential milestone** checkbox) is 100% manual in `<Module> plan.md` and `<Module> plan mobile.txt`. Before updates or rebuilds, bring both copies back and ask the agent to run `import-progress`. Resolve unversioned edits explicitly—`import-progress` honors on-disk `[ ]` / `[x]` states directly so stale `progress.json` or `undo_revisions` never re-check a task you unchecked on disk. See [progress and updates](../references/outputs.md) and [migration](upgrading-and-uninstall.md).
+Day-to-day checking and unchecking (including the plain manual **Essential milestone** checkbox) is 100% manual in `<Module> plan.md` and `<Module> plan mobile.txt`. Before updates or rebuilds, bring both copies back:
+
+- **`publish-module`** reads on-disk `[ ]` / `[x]` states and inline notes directly (taking the union across desktop and mobile when both exist) and clears stale `undo_revisions` for governed tasks so boxes unchecked on disk stay unchecked.
+- **`import-progress`** merges checked IDs as a positive union where a blank box does not cancel a prior completion; resolve any reported unversioned edit conflicts explicitly before publishing.
+
+See [progress and updates](../references/outputs.md) and [migration](upgrading-and-uninstall.md).
 
 ## Locked / Password-Protected PDFs
 
