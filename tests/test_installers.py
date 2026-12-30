@@ -1737,7 +1737,11 @@ class TestPowerShellInstaller(unittest.TestCase):
             self.assertNotEqual(r_fail_rep.returncode, 0, r_fail_rep.stdout + r_fail_rep.stderr)
             saved_backups = list(fail_backups.iterdir())
             self.assertEqual(len(saved_backups), 1)
-            self.assertIn(f"Backup saved to: {saved_backups[0]}", _unwrap_ps_stderr(r_fail_rep.stderr))
+            fail_err = _unwrap_ps_stderr(r_fail_rep.stderr)
+            backup_lines = [ln for ln in fail_err.splitlines() if ln.startswith("Backup saved to: ")]
+            self.assertEqual(len(backup_lines), 1, fail_err)
+            reported_backup = Path(backup_lines[0].removeprefix("Backup saved to: ").strip())
+            self.assertEqual(reported_backup.resolve(), saved_backups[0].resolve())
 
 
 class TestCrossPlatformInstallerParity(unittest.TestCase):
