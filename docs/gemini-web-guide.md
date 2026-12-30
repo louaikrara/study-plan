@@ -2,7 +2,7 @@
 
 Use `study-plan` directly in **Google Gemini on the web** ([gemini.google.com](https://gemini.google.com)) with **native Gemini Skills**—no terminal, no Python, no local coding-agent CLI, and no legacy Gems setup required.
 
-> **Web Skills vs. Local Agent CLI Skills:** Gemini Web Skills are built into `gemini.google.com` (and the Gemini mobile and Mac apps) for browser conversations. They are separate from the local coding-agent skill installed by `install.sh` / `install.ps1` (which uses local Python scripts). **Do not upload the local agent `study-plan-v2.0.0.zip` to Gemini Web**—use the manual 3-field setup or the web-only [`assets/web-skill/SKILL.md`](../assets/web-skill/SKILL.md) below.
+> **Web Skills vs. Local Agent CLI Skills:** Gemini Web Skills are built into `gemini.google.com` (and the Gemini mobile and Mac apps) for browser conversations. They are separate from the local coding-agent skill installed by `install.sh` / `install.ps1` (which uses local Python scripts). **Do not upload the local agent `study-plan-v3.0.0.zip` to Gemini Web**—use the manual 3-field setup or the web-only [`assets/web-skill/SKILL.md`](../assets/web-skill/SKILL.md) below.
 
 ---
 
@@ -113,7 +113,7 @@ Gemini generates **one progressive plan**: **Essential (80/20)** built from **ze
 
 For **Manual Parallel**, open a fresh chat for each assigned batch, paste its instructions and only the relevant sources, then return the labeled findings to the planning chat. Keep `STUDY_EVIDENCE_<batch>.md` private. Use a separate fresh chat to run the **five mandatory audits** (Evidence, Foundations, Minimality, Coverage, Progression) and log cited proof in private `STUDY_REVIEW.md`. Checking and unchecking are 100% manual in your saved files; bring back edited copies to update progress. If file features are missing, use the [text-only fallback](../assets/STUDY_PLAN_BASIC_CHAT.md). Live Zed Markdown preview verification is disclosed as unverified.
 
-Prefer a downloadable file? Grab [`STUDY_PLAN_GEMINI.md`](https://github.com/louaikrara/study-plan/releases/download/v2.0.0/STUDY_PLAN_GEMINI.md) from the `v2.0.0` release. `study-plan` is open source under the [MIT License](../LICENSE).
+Prefer a downloadable file? Grab [`STUDY_PLAN_GEMINI.md`](https://github.com/louaikrara/study-plan/releases/download/v3.0.0/STUDY_PLAN_GEMINI.md) from the `v3.0.0` release. `study-plan` is open source under the [MIT License](../LICENSE).
 
 ## Live verification rubric
 

@@ -64,18 +64,18 @@ Answer one numbered form to confirm the module name, execution mode, and suggest
 ## Choose your platform
 
 - **Local Coding Agents** (Codex, Claude Code, Antigravity, T3 Code, OpenCode)
-  One-line installer (`install.sh` / `install.ps1`) or portable ZIP — [Quick Install](#quick-install-local-coding-agents) · [`study-plan-v2.0.0.zip`](https://github.com/louaikrara/study-plan/releases/download/v2.0.0/study-plan-v2.0.0.zip)
+  One-line installer (`install.sh` / `install.ps1`) or portable ZIP — [Quick Install](#quick-install-local-coding-agents) · [`study-plan-v3.0.0.zip`](https://github.com/louaikrara/study-plan/releases/download/v3.0.0/study-plan-v3.0.0.zip)
 - **Gemini Web** (`gemini.google.com`)
-  Native Gemini Skills (3 fields or upload `SKILL.md`) — [Guide](docs/gemini-web-guide.md) · [`SKILL.md`](https://raw.githubusercontent.com/louaikrara/study-plan/v2.0.0/assets/web-skill/SKILL.md) · [`STUDY_PLAN_GEMINI.md`](https://github.com/louaikrara/study-plan/releases/download/v2.0.0/STUDY_PLAN_GEMINI.md)
+  Native Gemini Skills (3 fields or upload `SKILL.md`) — [Guide](docs/gemini-web-guide.md) · [`SKILL.md`](https://raw.githubusercontent.com/louaikrara/study-plan/v3.0.0/assets/web-skill/SKILL.md) · [`STUDY_PLAN_GEMINI.md`](https://github.com/louaikrara/study-plan/releases/download/v3.0.0/STUDY_PLAN_GEMINI.md)
 - **Claude Web** (`claude.ai`)
-  Native Claude Skills (web `.zip` upload) or Projects — [Guide](docs/claude-web-guide.md) · [`study-plan-web-skill-v2.0.0.zip`](https://github.com/louaikrara/study-plan/releases/download/v2.0.0/study-plan-web-skill-v2.0.0.zip)
+  Native Claude Skills (web `.zip` upload) or Projects — [Guide](docs/claude-web-guide.md) · [`study-plan-web-skill-v3.0.0.zip`](https://github.com/louaikrara/study-plan/releases/download/v3.0.0/study-plan-web-skill-v3.0.0.zip)
 - **ChatGPT Web** (`chatgpt.com`)
-  Projects or workspace skills where enabled — [Guide](docs/chatgpt-web-guide.md) · [`SKILL.md`](https://raw.githubusercontent.com/louaikrara/study-plan/v2.0.0/assets/web-skill/SKILL.md) · [`study-plan-web-skill-v2.0.0.zip`](https://github.com/louaikrara/study-plan/releases/download/v2.0.0/study-plan-web-skill-v2.0.0.zip)
+  Projects or workspace skills where enabled — [Guide](docs/chatgpt-web-guide.md) · [`SKILL.md`](https://raw.githubusercontent.com/louaikrara/study-plan/v3.0.0/assets/web-skill/SKILL.md) · [`study-plan-web-skill-v3.0.0.zip`](https://github.com/louaikrara/study-plan/releases/download/v3.0.0/study-plan-web-skill-v3.0.0.zip)
 - **Any Basic Chatbot** (no skills, projects, uploads, or memory)
-  Copy-paste starter prompt + pasted text chunks — [Guide](docs/basic-chat-guide.md) · [`STUDY_PLAN_BASIC_CHAT.md`](https://github.com/louaikrara/study-plan/releases/download/v2.0.0/STUDY_PLAN_BASIC_CHAT.md)
+  Copy-paste starter prompt + pasted text chunks — [Guide](docs/basic-chat-guide.md) · [`STUDY_PLAN_BASIC_CHAT.md`](https://github.com/louaikrara/study-plan/releases/download/v3.0.0/STUDY_PLAN_BASIC_CHAT.md)
 
 > [!IMPORTANT]
-> Browser chatbots must use the web-only assets above. Do **not** upload `study-plan-v2.0.0.zip` to a web chatbot — it directs local Python scripts and local subagents.
+> Browser chatbots must use the web-only assets above. Do **not** upload `study-plan-v3.0.0.zip` to a web chatbot — it directs local Python scripts and local subagents.
 
 ## Quick Install (Local Coding Agents)
 
@@ -84,7 +84,7 @@ Both installers require **no root or administrator privileges**, back up existin
 They feature a unified monotonic **progress bar** (`0% → 100%`) with UTF-8, ASCII, piped, `NO_COLOR`, and `TERM=dumb` (Bash) fallbacks, PowerShell download/extraction overlay suppression, and actionable diagnostics for Python 3.10+, network, checksum, extraction, and target errors.
 
 > [!NOTE]
-> Pinned download URLs below match the current repository `VERSION` (`v2.0.0`).
+> Pinned download URLs below match the current repository `VERSION` (`v3.0.0`).
 
 ### Linux and macOS
 
@@ -92,7 +92,7 @@ Install into `~/.agents/skills/study-plan`:
 
 ```bash
 curl -fsSL \
-  https://raw.githubusercontent.com/louaikrara/study-plan/v2.0.0/install.sh \
+  https://raw.githubusercontent.com/louaikrara/study-plan/v3.0.0/install.sh \
   | bash
 ```
 
@@ -103,7 +103,7 @@ OpenAI Codex (`~/.codex/skills/study-plan`):
 
 ```bash
 curl -fsSL \
-  https://raw.githubusercontent.com/louaikrara/study-plan/v2.0.0/install.sh \
+  https://raw.githubusercontent.com/louaikrara/study-plan/v3.0.0/install.sh \
   | bash -s -- --agent codex
 ```
 
@@ -111,7 +111,7 @@ Claude Code (`~/.claude/skills/study-plan`):
 
 ```bash
 curl -fsSL \
-  https://raw.githubusercontent.com/louaikrara/study-plan/v2.0.0/install.sh \
+  https://raw.githubusercontent.com/louaikrara/study-plan/v3.0.0/install.sh \
   | bash -s -- --agent claude
 ```
 
@@ -119,7 +119,7 @@ Antigravity (`~/.gemini/antigravity/skills/study-plan`):
 
 ```bash
 curl -fsSL \
-  https://raw.githubusercontent.com/louaikrara/study-plan/v2.0.0/install.sh \
+  https://raw.githubusercontent.com/louaikrara/study-plan/v3.0.0/install.sh \
   | bash -s -- --agent antigravity
 ```
 
@@ -127,7 +127,7 @@ Custom path (spaces supported):
 
 ```bash
 curl -fsSL \
-  https://raw.githubusercontent.com/louaikrara/study-plan/v2.0.0/install.sh \
+  https://raw.githubusercontent.com/louaikrara/study-plan/v3.0.0/install.sh \
   | bash -s -- --target "$HOME/My Skills/study-plan"
 ```
 
@@ -138,7 +138,7 @@ curl -fsSL \
 Install into `%USERPROFILE%\.agents\skills\study-plan`:
 
 ```powershell
-irm "https://raw.githubusercontent.com/louaikrara/study-plan/v2.0.0/install.ps1" |
+irm "https://raw.githubusercontent.com/louaikrara/study-plan/v3.0.0/install.ps1" |
   iex
 ```
 
@@ -149,7 +149,7 @@ OpenAI Codex (`%USERPROFILE%\.codex\skills\study-plan`):
 
 ```powershell
 & ([scriptblock]::Create((
-  irm "https://raw.githubusercontent.com/louaikrara/study-plan/v2.0.0/install.ps1"
+  irm "https://raw.githubusercontent.com/louaikrara/study-plan/v3.0.0/install.ps1"
 ))) -Agent codex
 ```
 
@@ -157,7 +157,7 @@ Claude Code (`%USERPROFILE%\.claude\skills\study-plan`):
 
 ```powershell
 & ([scriptblock]::Create((
-  irm "https://raw.githubusercontent.com/louaikrara/study-plan/v2.0.0/install.ps1"
+  irm "https://raw.githubusercontent.com/louaikrara/study-plan/v3.0.0/install.ps1"
 ))) -Agent claude
 ```
 
@@ -165,7 +165,7 @@ Antigravity (`%USERPROFILE%\.gemini\antigravity\skills\study-plan`):
 
 ```powershell
 & ([scriptblock]::Create((
-  irm "https://raw.githubusercontent.com/louaikrara/study-plan/v2.0.0/install.ps1"
+  irm "https://raw.githubusercontent.com/louaikrara/study-plan/v3.0.0/install.ps1"
 ))) -Agent antigravity
 ```
 
@@ -173,7 +173,7 @@ Custom path (spaces supported):
 
 ```powershell
 & ([scriptblock]::Create((
-  irm "https://raw.githubusercontent.com/louaikrara/study-plan/v2.0.0/install.ps1"
+  irm "https://raw.githubusercontent.com/louaikrara/study-plan/v3.0.0/install.ps1"
 ))) -Target "$env:USERPROFILE\My Skills\study-plan"
 ```
 
@@ -182,20 +182,20 @@ Custom path (spaces supported):
 <details>
 <summary>Manual portable ZIP or local clone</summary>
 
-1. Download [`study-plan-v2.0.0.zip`](https://github.com/louaikrara/study-plan/releases/download/v2.0.0/study-plan-v2.0.0.zip) and [`SHA256SUMS.txt`](https://github.com/louaikrara/study-plan/releases/download/v2.0.0/SHA256SUMS.txt) from the [v2.0.0 release](https://github.com/louaikrara/study-plan/releases/tag/v2.0.0).
-2. Verify automatically on Linux with `sha256sum --ignore-missing -c SHA256SUMS.txt`, or print and compare the hash with `shasum -a 256 study-plan-v2.0.0.zip` (macOS) or `Get-FileHash study-plan-v2.0.0.zip -Algorithm SHA256` (Windows).
+1. Download [`study-plan-v3.0.0.zip`](https://github.com/louaikrara/study-plan/releases/download/v3.0.0/study-plan-v3.0.0.zip) and [`SHA256SUMS.txt`](https://github.com/louaikrara/study-plan/releases/download/v3.0.0/SHA256SUMS.txt) from the [v3.0.0 release](https://github.com/louaikrara/study-plan/releases/tag/v3.0.0).
+2. Verify automatically on Linux with `sha256sum --ignore-missing -c SHA256SUMS.txt`, or print and compare the hash with `shasum -a 256 study-plan-v3.0.0.zip` (macOS) or `Get-FileHash study-plan-v3.0.0.zip -Algorithm SHA256` (Windows).
 3. Extract `study-plan/` into your skills folder, or install offline from a local checkout or archive:
 
 ```bash
 # Linux and macOS
 ./install.sh --source .
-./install.sh --source ./study-plan-v2.0.0.zip
+./install.sh --source ./study-plan-v3.0.0.zip
 ```
 
 ```powershell
 # Windows PowerShell
 .\install.ps1 -Source .
-.\install.ps1 -Source .\study-plan-v2.0.0.zip
+.\install.ps1 -Source .\study-plan-v3.0.0.zip
 ```
 
 </details>

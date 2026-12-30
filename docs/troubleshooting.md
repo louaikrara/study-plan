@@ -12,7 +12,7 @@ The 19 local helper scripts under `scripts/` require Python 3.10 or newer and us
 Both `install.sh` and `install.ps1` show a monotonic **progress bar** (`0% → 100%`) and actionable diagnostics for Python 3.10+, `curl`/network failures, SHA-256 checksum mismatches, archive extraction errors, and unsafe or unrecognized target paths.
 
 - **Piped, non-color, or dumb terminals**: The progress bar automatically falls back from UTF-8 to ASCII or plain lines when output is redirected/piped, `NO_COLOR` is set, or `TERM=dumb` (Bash). On Windows PowerShell, built-in download and `Expand-Archive` progress overlays are suppressed so only the single unified bar renders.
-- **Checksum or network errors**: Pass `--skip-checksum` / `-SkipChecksum` only if you intentionally accept unverified downloads. Otherwise download the release ZIP manually and install offline with `--source ./study-plan-v2.0.0.zip` or `-Source .\study-plan-v2.0.0.zip`.
+- **Checksum or network errors**: Pass `--skip-checksum` / `-SkipChecksum` only if you intentionally accept unverified downloads. Otherwise download the release ZIP manually and install offline with `--source ./study-plan-v3.0.0.zip` or `-Source .\study-plan-v3.0.0.zip`.
 
 ## Document Preparation Tools Missing (`doc_prep.py`)
 
@@ -36,7 +36,7 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 Or run the direct release command without changing global system policies:
 
 ```powershell
-irm "https://raw.githubusercontent.com/louaikrara/study-plan/v2.0.0/install.ps1" |
+irm "https://raw.githubusercontent.com/louaikrara/study-plan/v3.0.0/install.ps1" |
   iex
 ```
 

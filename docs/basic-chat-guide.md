@@ -1,6 +1,6 @@
 # Basic Chat Guide
 
-Use `study-plan` in any text-only chatbot with no skills, projects, file uploads, or memory. Copy the **Starter** block from [`assets/STUDY_PLAN_BASIC_CHAT.md`](../assets/STUDY_PLAN_BASIC_CHAT.md) (or download [`STUDY_PLAN_BASIC_CHAT.md`](https://github.com/louaikrara/study-plan/releases/download/v2.0.0/STUDY_PLAN_BASIC_CHAT.md) from the `v2.0.0` release — open source under the [MIT License](../LICENSE)) into a new conversation, paste text in small labeled chunks, and save each returned block under its suggested filename.
+Use `study-plan` in any text-only chatbot with no skills, projects, file uploads, or memory. Copy the **Starter** block from [`assets/STUDY_PLAN_BASIC_CHAT.md`](../assets/STUDY_PLAN_BASIC_CHAT.md) (or download [`STUDY_PLAN_BASIC_CHAT.md`](https://github.com/louaikrara/study-plan/releases/download/v3.0.0/STUDY_PLAN_BASIC_CHAT.md) from the `v3.0.0` release — open source under the [MIT License](../LICENSE)) into a new conversation, paste text in small labeled chunks, and save each returned block under its suggested filename.
 
 ## Run a Module
 

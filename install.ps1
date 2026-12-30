@@ -10,7 +10,7 @@
   SPDX-License-Identifier: MIT
 
 .EXAMPLE
-  irm https://raw.githubusercontent.com/louaikrara/study-plan/v2.0.0/install.ps1 | iex
+  irm https://raw.githubusercontent.com/louaikrara/study-plan/v3.0.0/install.ps1 | iex
 
 .EXAMPLE
   .\install.ps1 -Agent codex
@@ -28,7 +28,7 @@ param(
     [string]$Agent = "agents",
     [string]$SkillsDir = "",
     [string]$Target = "",
-    [string]$Ref = "v2.0.0",
+    [string]$Ref = "v3.0.0",
     [string]$Source = "",
     [string]$BackupDir = "",
     [switch]$Uninstall,
@@ -92,7 +92,7 @@ Options:
                       antigravity  -> `$HOME\.gemini\antigravity\skills\study-plan
   -SkillsDir DIR    Parent skills directory (installs to DIR\study-plan)
   -Target DIR       Exact destination directory for the skill
-  -Ref REF          Git tag or branch to download (default: v2.0.0)
+  -Ref REF          Git tag or branch to download (default: v3.0.0)
   -Source PATH      Install from a local repo directory or portable .zip file
   -BackupDir DIR    Directory where backups of previous installs are stored
   -NoBackup         Skip creating a backup before update or uninstall

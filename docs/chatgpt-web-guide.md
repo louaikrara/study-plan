@@ -3,7 +3,7 @@
 Use `study-plan` directly in **ChatGPT on the web** ([chatgpt.com](https://chatgpt.com)) using **ChatGPT Projects** (recommended for Free, Plus, and Pro accounts) or native **ChatGPT Skills** (for eligible Business, Enterprise, Healthcare, and Edu workspaces)—no local terminal, Python, or Codex CLI required.
 
 > **ChatGPT Web vs. Codex CLI / API / Retired Custom GPTs (checked 2026-12-24):**
-> - This guide covers `chatgpt.com` only. If you use **OpenAI Codex CLI** locally, install with `./install.sh --agent codex` from [README.md](../README.md). Never upload the local CLI archive (`study-plan-v2.0.0.zip`) to ChatGPT Web—its instructions expect local Python scripts and local subagents.
+> - This guide covers `chatgpt.com` only. If you use **OpenAI Codex CLI** locally, install with `./install.sh --agent codex` from [README.md](../README.md). Never upload the local CLI archive (`study-plan-v3.0.0.zip`) to ChatGPT Web—its instructions expect local Python scripts and local subagents.
 > - **Custom GPTs were retired** across standard ChatGPT plans on **December 11, 2026** (with approved Enterprise/FedRAMP deferrals ending February 28, 2027), with workflows transitioning to **Projects** and **Plugins/Skills** ([Custom GPT retirement and migration FAQ](https://help.openai.com/en/articles/20001519-custom-gpt-retirement-and-migration-faq)).
 
 ---
@@ -20,7 +20,7 @@ Use `study-plan` directly in **ChatGPT on the web** ([chatgpt.com](https://chatg
 1. In the ChatGPT sidebar, hover over **Projects** and click **+** (*New project*).
 2. Name the project for your subject (for example `Algorithms Exam Prep`) and click **Create project**.
 3. Open the project's **Instructions** setting and paste the **Instructions** body from [`assets/web-skill/SKILL.md`](../assets/web-skill/SKILL.md) (everything below the second `---` line—kept under 8,000 characters so it fits standard project-instruction boxes; also available as a copyable block in [docs/gemini-web-guide.md](gemini-web-guide.md)).
-   - *If your ChatGPT interface truncates long project instructions:* attach [`assets/web-skill/SKILL.md`](https://raw.githubusercontent.com/louaikrara/study-plan/v2.0.0/assets/web-skill/SKILL.md) to the project's files and put this short pointer in Project instructions instead:
+   - *If your ChatGPT interface truncates long project instructions:* attach [`assets/web-skill/SKILL.md`](https://raw.githubusercontent.com/louaikrara/study-plan/v3.0.0/assets/web-skill/SKILL.md) to the project's files and put this short pointer in Project instructions instead:
      ```text
      Follow the staged study-plan workflow in the attached SKILL.md for every exam-planning request in this project. Start at the numbered intake unless I provide STUDY_HANDOFF.md. Never skip ahead or ask for all files at once.
      ```
@@ -37,7 +37,7 @@ Keep personal materials out of reusable instructions. Share only the relevant pa
 
 1. In the sidebar, open **Plugins** -> **Plugin Directory** -> **Skills**.
 2. Choose either:
-   - **Upload from computer:** upload [`study-plan-web-skill-v2.0.0.zip`](https://github.com/louaikrara/study-plan/releases/download/v2.0.0/study-plan-web-skill-v2.0.0.zip) (or the single [`assets/web-skill/SKILL.md`](https://raw.githubusercontent.com/louaikrara/study-plan/v2.0.0/assets/web-skill/SKILL.md) file), **or**
+   - **Upload from computer:** upload [`study-plan-web-skill-v3.0.0.zip`](https://github.com/louaikrara/study-plan/releases/download/v3.0.0/study-plan-web-skill-v3.0.0.zip) (or the single [`assets/web-skill/SKILL.md`](https://raw.githubusercontent.com/louaikrara/study-plan/v3.0.0/assets/web-skill/SKILL.md) file), **or**
    - **Create with Editor:** paste `study-plan`, the `Description`, and the `Instructions` from [`assets/web-skill/SKILL.md`](../assets/web-skill/SKILL.md).
 3. Keep personal course notes and past exams out of the skill package. Start a new chat and ask `"Help me build an exam study plan"` to confirm ChatGPT triggers the numbered intake.
 

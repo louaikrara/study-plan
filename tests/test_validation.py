@@ -148,12 +148,26 @@ class TestValidationAndRelease(unittest.TestCase):
         self.assertIn("optional past exams", meta.lower())
         self.assertNotIn("daily checklists", meta.lower())
 
-    def test_version_is_200_and_skill_aligned(self) -> None:
+    def test_version_is_300_and_skill_aligned(self) -> None:
         version = (ROOT / "VERSION").read_text(encoding="utf-8").strip()
-        self.assertEqual(version, "2.0.0")
+        self.assertEqual(version, "3.0.0")
         skill = (ROOT / "SKILL.md").read_text(encoding="utf-8").lower()
-        for token in ("courses", "tds", "tps", "optional past exams", "queue_manager.py", "review_flow.py", "publish-module", "progress.py", "80/20", "excellence"):
-            self.assertIn(token, skill, f"SKILL.md missing v2.0.0 reference: {token}")
+        for token in (
+            "courses",
+            "tds",
+            "tps",
+            "optional past exams",
+            "queue_manager.py",
+            "review_flow.py",
+            "doc_prep.py",
+            "native_pdf.py",
+            "zed_preview.py",
+            "publish-module",
+            "progress.py",
+            "80/20",
+            "excellence",
+        ):
+            self.assertIn(token, skill, f"SKILL.md missing v3.0.0 reference: {token}")
 
     def test_local_workflow_uses_module_outputs_without_legacy_planning_steps(self) -> None:
         skill = (ROOT / "SKILL.md").read_text(encoding="utf-8")

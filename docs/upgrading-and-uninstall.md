@@ -18,8 +18,8 @@ Linux and macOS:
 ```bash
 # Specific release tag (recommended)
 curl -fsSL \
-  https://raw.githubusercontent.com/louaikrara/study-plan/v2.0.0/install.sh \
-  | bash -s -- --ref v2.0.0
+  https://raw.githubusercontent.com/louaikrara/study-plan/v3.0.0/install.sh \
+  | bash -s -- --ref v3.0.0
 
 # Track latest main branch
 curl -fsSL https://raw.githubusercontent.com/louaikrara/study-plan/main/install.sh \
@@ -31,8 +31,8 @@ Windows PowerShell:
 ```powershell
 # Specific release tag (recommended)
 & ([scriptblock]::Create((
-  irm "https://raw.githubusercontent.com/louaikrara/study-plan/v2.0.0/install.ps1"
-))) -Ref v2.0.0
+  irm "https://raw.githubusercontent.com/louaikrara/study-plan/v3.0.0/install.ps1"
+))) -Ref v3.0.0
 
 # Track latest main branch
 $u = "https://raw.githubusercontent.com/louaikrara/study-plan/main/install.ps1"
@@ -52,12 +52,12 @@ Linux and macOS:
 ```bash
 # Default (~/.agents/skills/study-plan)
 curl -fsSL \
-  https://raw.githubusercontent.com/louaikrara/study-plan/v2.0.0/install.sh \
+  https://raw.githubusercontent.com/louaikrara/study-plan/v3.0.0/install.sh \
   | bash -s -- --uninstall
 
 # Specific agent or custom target
 curl -fsSL \
-  https://raw.githubusercontent.com/louaikrara/study-plan/v2.0.0/install.sh \
+  https://raw.githubusercontent.com/louaikrara/study-plan/v3.0.0/install.sh \
   | bash -s -- --uninstall --agent codex
 ./install.sh --uninstall --target "$HOME/My Skills/study-plan"
 ```
@@ -67,12 +67,12 @@ Windows PowerShell:
 ```powershell
 # Default (%USERPROFILE%\.agents\skills\study-plan)
 & ([scriptblock]::Create((
-  irm "https://raw.githubusercontent.com/louaikrara/study-plan/v2.0.0/install.ps1"
+  irm "https://raw.githubusercontent.com/louaikrara/study-plan/v3.0.0/install.ps1"
 ))) -Uninstall
 
 # Specific agent or custom target
 & ([scriptblock]::Create((
-  irm "https://raw.githubusercontent.com/louaikrara/study-plan/v2.0.0/install.ps1"
+  irm "https://raw.githubusercontent.com/louaikrara/study-plan/v3.0.0/install.ps1"
 ))) -Uninstall -Agent codex
 .\install.ps1 -Uninstall -Target "$env:USERPROFILE\My Skills\study-plan"
 ```
