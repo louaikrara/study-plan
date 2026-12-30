@@ -1,25 +1,41 @@
-# The opening conversation
+# One numbered intake
 
-Resolve the subject root once before any write. Run `python3 "$S/scripts/inventory.py" --root "$ROOT" --check-conflicts --json` and inspect saved state, source metadata, and live host capabilities before presenting the form. Never start analysis, overwrite an unrelated plan, or share material during discovery. Never assume pricing, vision support, speed, context limit, or effort from a model name, and never apply hardcoded vendor rankings.
+Resolve `--root` first per [`../SKILL.md`](../SKILL.md#core-rules), then run `python3 "$S/scripts/inventory.py" --root "$ROOT" --check-conflicts --json` and inspect saved state, source metadata, and live host capabilities before presenting the form.
 
-## Single numbered intake form
+## Discovery before the form
+
+- Keep discovery strictly read-only: gather metadata without analyzing material, overwriting an unrelated plan, or sharing source content.
+- Read model capabilities solely from live host output; leave pricing, vision support, speed, context limit, and effort unassumed from model names, and apply zero hardcoded vendor rankings.
+
+## Numbered form and reply parsing
 
 Render **one continuous numbered sequence** (`1.`, `2.`, ..., `N.`) with one answerable decision per line, unnumbered section labels, lettered options (`A`, `B`, ...), and visible defaults or suggested assignments. Persist the key-to-number map in `.exam-prep/intake-map.json` via `python3 "$S/scripts/intake.py" --root "$ROOT"`.
 
-- **Discovery and clarifications first:** Infer the module name from profile, saved state, folder name, or source metadata. Include destination conflicts (`destination_conflict`), module-name conflicts (`module_name`), ambiguous source roles (`source_role:<source_id>`), unavailable session inheritance, and zero-slot delegation clarifications in the same numbered form. Never hide a required decision or authorization behind a collapsed section.
-- **Reply parsing and resume:** Accept one-message replies combining bulk acceptance (`"accept suggestions"`, `"accept defaults"`, `"rest defaults"`, `"accept defaults except ..."`), individual overrides by role and model name (including `provider/model_id` and `effort`), numbered answers, and natural language. On resume, reuse settled choices and suppress already-settled items; follow up only on unresolved blockers or real conflicts.
-- **Required preferences and optional exam guidance:** Capture execution mode (`autonomous` / `interactive`), standalone output language (`A Arabic` / `B English` / `C French` only — preserve original source titles verbatim across outputs), optional professor messages/hints, scope, exclusions, exam format, and (when past exams exist) `instructor_continuity`. Assume zero prior knowledge by default with zero new intake questions (mandatory or optional); if the student mentions already-known foundations in free text, persist them opportunistically as `mastered_topics` separately from `exclusions`. On resume or upgrade, ignore retired saved `strategy` values without prompting, and silently resolve saved `"custom"` language profiles to their base prose language (`arabic`, `english`, or `french`) while dropping legacy mixing fields with disclosure (prompting only if unresolvable). Do not ask retired strategy, timing, availability-window, diagnostic, solution-depth, answer-visibility, phone-layout, or render-retention questions.
-- **No-exam rules:** Declaring `"no previous exams"` (or zero exam candidates) suppresses `role_exam_reader` and `instructor_continuity`, ignores stale exam-reader selections, preserves `course_reader`, `td_tp_reader`, `reviewer`, `final_checker`, `max_workers`, and `retry_limit`, and records any promised future exam upload. No-exam plans still render the progressive two-section layout with the manual Essential milestone and the one-line empty-Section-2 disclosure when all in-scope work fits in Essential (80/20). Suppress `role_difficult_scan` only when no source needs visual escalation, and suppress `course_reader` or `td_tp_reader` when no matching materials (or ambiguous files) are present.
+- **Clarifications first:** Infer the module name from profile, saved state, folder name, or source metadata. Keep every required decision and authorization visible (never behind a collapsed section), including `destination_conflict`, `module_name`, `source_role:<source_id>`, unavailable session inheritance, and zero-slot delegation clarifications.
+- **Reply parsing:** Accept one-message replies combining bulk acceptance (`"accept suggestions"`, `"accept defaults"`, `"rest defaults"`, `"accept defaults except ..."`), individual overrides by role and model name (including `provider/model_id` and `effort`), numbered answers, and natural language.
+- **Resume:** Reuse settled choices and suppress already-settled items; ask only about unresolved blockers or real conflicts.
 
-## Per-role model selection, inheritance, and consent
+## Preferences, exam guidance, and resume migration
 
-Display the module and disclose planner inheritance before work. Default to the exact main session unless the student gives an explicit intake override for the fresh planner.
+- **Capture:** execution mode (`autonomous` / `interactive`), standalone output language (`A Arabic` / `B English` / `C French` only — original source titles stay verbatim across outputs), optional professor messages/hints, scope, exclusions, exam format, and (when past exams exist) `instructor_continuity`.
+- **Zero prior knowledge:** Default to zero prior knowledge with zero new intake questions (mandatory or optional). Persist any student-mentioned known foundations from free text opportunistically as `mastered_topics`, kept separate from `exclusions`.
+- **Upgrade/resume migration:** Ignore retired saved `strategy` values without prompting. Silently resolve saved `"custom"` language profiles to their base prose language (`arabic`, `english`, or `french`) and drop legacy mixing fields with disclosure; prompt only if unresolvable.
+- **Omit retired questions:** strategy, timing, availability-window, diagnostic, solution-depth, answer-visibility, phone-layout, and render-retention.
 
-- `guaranteed_with_effort`: planner matches main agent's provider, model, and effort.
+## No-exam and role suppression
+
+- **`"no previous exams"` (or zero exam candidates):** Suppress `role_exam_reader` and `instructor_continuity`, ignore stale exam-reader selections, keep `course_reader`, `td_tp_reader`, `reviewer`, `final_checker`, `max_workers`, and `retry_limit`, and record any promised future exam upload. Plan structure and omitted-report handling follow [`planning.md`](planning.md) and [`outputs.md`](outputs.md).
+- **Reader suppression:** Suppress `role_difficult_scan` only when no source needs visual escalation. Suppress `course_reader` or `td_tp_reader` when no matching materials (or ambiguous files) are present.
+
+## Role assignment, inheritance, and ranking
+
+Display the module name and disclose planner inheritance before work starts. Default the fresh planner to the exact main session unless the student supplies an **explicit intake override**.
+
+- `guaranteed_with_effort`: planner matches the main agent's provider, model, and effort.
 - `guaranteed_effort_unreported`: record `"inherited, effort unreported"` and leave observed effort unknown (`null`).
-- `unavailable`: disclose the limitation before work starts and offer the guided manual workflow without silently switching.
+- `unavailable`: disclose the limitation before work starts and offer the guided manual workflow instead of switching silently.
 
-Keep the available-models list to names and supported efforts. Render one compact role-assignment table with role, target effort, suggested model, supported effort and provider. Include applicable rows only.
+List available models using only names and supported efforts. Render one compact **role-assignment table** containing applicable rows only (role, target effort, suggested model, supported effort, and provider):
 
 | Role | Target | Assignment |
 | --- | --- | --- |
@@ -32,24 +48,36 @@ Keep the available-models list to names and supported efforts. Render one compac
 | Independent reviewer | High | Challenge all five audits |
 | Final checker | Medium + vision | Verify staged outputs |
 
-Rank per role by reasoning, vision, context window, extraction reliability and cost. Match normalized effort labels first. On the minimal → low → medium → high → xhigh/max ladder prefer the next higher effort for High and the nearest for Medium. Disclose provider default when efforts are unreported. Without vision, flag unresolved scans as evidence gaps and use the best Medium non-vision final checker with an explicit manual preview requirement.
+- **Ranking:** Rank per role by reasoning, vision, context window, extraction reliability, and cost. Match normalized effort labels first. On `minimal → low → medium → high → xhigh/max`, pick the next higher effort for High and the nearest for Medium. Disclose the provider default when efforts are unreported.
+- **No-vision fallback:** Flag unresolved scans as evidence gaps and pick the best Medium non-vision final checker with an explicit manual preview requirement.
+- **Override prompt:** Ask one numbered `role_assignments` question to accept suggestions or override on one line (e.g., `exam_reader: ModelX high, reviewer: ModelY high`).
 
-Ask one numbered `role_assignments` question to accept suggestions or override on one line, e.g. `exam_reader: ModelX high, reviewer: ModelY high`. Ask separately for each provider's sharing grant and for spending authorization. Bulk acceptance never grants either.
+## Consent, dispatch blockers, and fallbacks
 
-Before dispatch, block:
-- missing assignments for any applicable role (or missing effort when the model lists supported efforts),
-- unsupported efforts (list supported efforts explicitly),
-- unavailable, unknown, or ambiguous model names (no model codes; no silent substitution),
-- visually incapable models assigned to `difficult_scan`,
-- cross-role fallbacks (a fallback scoped to one role cannot replace another),
-- cross-provider transfers lacking an explicit per-provider grant (default `A No`; default denial triggers one targeted clarification, while an explicit denial stands without re-asking permission),
-- inferred consent for external sharing, new spending, or destructive actions.
+Ask separately for each provider's sharing grant and for spending authorization; bulk acceptance grants neither.
 
-Preserve role-scoped ordered `fallbacks`, `max_workers`, `retry_limit`, `final_check_policy`, `spending_limit`, and honest capability disclosures. If a model disappears mid-run, pick only an approved compatible fallback for that same role; otherwise pause that role with a recovery instruction while independent work continues. If delegation capacity is `0`, disclose it and offer the guided manual route (`assets/web-skill/SKILL.md` or standalone browser workflow files) during intake without switching silently.
+Block dispatch until every condition passes:
+
+- every applicable role has an assignment (and an effort when the model lists supported efforts),
+- every effort is supported (list supported efforts explicitly when rejecting an invalid choice),
+- every model name is available, known, and unambiguous (no model codes; no silent substitution),
+- `difficult_scan` uses a visually capable model,
+- any fallback is scoped to the same role (no cross-role fallbacks),
+- every cross-provider transfer has an explicit per-provider grant (default `A No`: a default denial triggers one targeted clarification, while an explicit denial stands without re-asking permission),
+- external sharing, new spending, and destructive actions rely on explicit consent rather than inference.
+
+Persist role-scoped ordered `fallbacks`, `max_workers`, `retry_limit`, `final_check_policy`, `spending_limit`, and honest capability disclosures.
+
+- **Mid-run model disappearance:** Switch only to an approved compatible fallback for that same role; otherwise pause that role with a recovery instruction while independent work continues.
+- **Zero delegation capacity (`0`):** Disclose it during intake and offer the guided manual route (`assets/web-skill/SKILL.md` or standalone browser workflow files) without switching silently.
 
 ## Interactive approval gates
 
-Interactive review gates remain separate from intake. Persist approval state in `.exam-prep/state.json` across the six stages in order: `intake`, `course_map`, `evidence_synthesis`, `draft`, `adjudicated_plan`, and `checklists`.
+Keep interactive review gates separate from intake. In **interactive** mode, persist approval state in `.exam-prep/state.json` across the six ordered stages: `intake` → `course_map` → `evidence_synthesis` → `draft` → `adjudicated_plan` → `checklists`.
 
-- **Interactive mode:** Save pending status before waiting; rejecting a gate invalidates only that stage and downstream stages while preserving upstream approvals, and restarts resume at the exact rejected gate. Prior-revision approvals never satisfy a newer revision.
-- **Autonomous mode:** Skip routine approvals and proceed directly from intake to delivery.
+- Save `pending` status before waiting.
+- Rejecting a gate invalidates only that stage and downstream stages while preserving upstream approvals; restarts resume at the exact rejected gate.
+- Require approvals bound to the active revision; prior-revision approvals never satisfy a newer revision.
+- In **autonomous** mode, skip routine approvals per [`../SKILL.md`](../SKILL.md#core-rules).
+
+**Done when:** `.exam-prep/intake-map.json`, preferences, separate sharing/spending grants, role assignments (or manual fallback), and active-revision gate state are persisted with zero unresolved blockers, dispatch-gate failures, or missing disclosures.
