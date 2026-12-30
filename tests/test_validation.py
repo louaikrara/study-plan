@@ -1166,6 +1166,91 @@ class TestValidationAndRelease(unittest.TestCase):
                 f"README.md should link to {heading.upper()} in the footer instead of a standalone ## {heading} section",
             )
 
+    def test_contributing_and_human_guides_aligned_with_v3(self) -> None:
+        manifest = json.loads((ROOT / "distribution-manifest.json").read_text(encoding="utf-8"))
+        py_count = sum(
+            1 for entry in manifest["files"].values()
+            if entry.get("local") and entry.get("disposition") == "runtime_helper"
+        )
+        human_docs = (
+            "CONTRIBUTING.md",
+            "docs/architecture.md",
+            "docs/basic-chat-guide.md",
+            "docs/benchmark.md",
+            "docs/chatgpt-web-guide.md",
+            "docs/claude-web-guide.md",
+            "docs/gemini-web-guide.md",
+            "docs/release-evidence.md",
+            "docs/troubleshooting.md",
+            "docs/upgrading-and-uninstall.md",
+        )
+        stale_phrases = (
+            "explicit " + "undo",
+            "16 local " + "helper",
+            "all 16 " + "helpers",
+            "question " + "family",
+            "question " + "families",
+            "exercise " + "family",
+            "exercise " + "families",
+            "80/20 " + "strategy",
+            "excellence " + "strategy",
+            "custom " + "mix",
+            "custom " + "mixed-language",
+            "source-" + "available",
+            "no-sale " + "license",
+        )
+        for rel in human_docs:
+            text = (ROOT / rel).read_text(encoding="utf-8")
+            lowered = text.lower()
+            for phrase in stale_phrases:
+                self.assertNotIn(phrase, lowered, f"{rel} contains stale phrase: {phrase!r}")
+            # Keep shell/PowerShell code snippets scannable on mobile viewports.
+            for lang, body in extract_fenced_blocks(text):
+                if lang in {"bash", "sh", "powershell", "pwsh"}:
+                    for line in body.splitlines():
+                        self.assertLessEqual(
+                            len(line),
+                            96,
+                            f"{rel} {lang} line exceeds 96 chars ({len(line)}): {line}",
+                        )
+
+        # Helper counts must match distribution-manifest.json.
+        self.assertIn(f"{py_count} local helper scripts", (ROOT / "docs/troubleshooting.md").read_text(encoding="utf-8"))
+        self.assertIn(f"all {py_count} helpers", (ROOT / "docs/upgrading-and-uninstall.md").read_text(encoding="utf-8"))
+
+        # Key v3 features must be documented accurately across primary guides.
+        arch = (ROOT / "docs/architecture.md").read_text(encoding="utf-8").lower()
+        for token in (
+            "eight differentiated roles",
+            "doc_prep.py",
+            "five mandatory audits",
+            "distinct learning value",
+            "semantic digest",
+            "native_pdf.py",
+            "study-plan-pdf://",
+            "okular",
+            "mit license",
+            "progress bar",
+        ):
+            self.assertIn(token, arch, f"docs/architecture.md missing v3 marker: {token!r}")
+
+        trouble = (ROOT / "docs/troubleshooting.md").read_text(encoding="utf-8").lower()
+        for token in ("doc_prep.py", "native_pdf.py", "relink", "okular", "progress bar", "no_color", "<module> plan mobile.txt"):
+            self.assertIn(token, trouble, f"docs/troubleshooting.md missing v3 marker: {token!r}")
+
+        upgrade = (ROOT / "docs/upgrading-and-uninstall.md").read_text(encoding="utf-8").lower()
+        for token in ("native_pdf.py", "uninstall", "relink", "progress bar", "five mandatory audits", "mit license"):
+            self.assertIn(token, upgrade, f"docs/upgrading-and-uninstall.md missing v3 marker: {token!r}")
+
+        contrib = (ROOT / "CONTRIBUTING.md").read_text(encoding="utf-8").lower()
+        for token in ("doc_prep.py", "five mandatory audits", "semantic digest", "progress bar", "native_pdf.py", "glossary.md"):
+            self.assertIn(token, contrib, f"CONTRIBUTING.md missing v3 marker: {token!r}")
+
+        for rel in ("docs/gemini-web-guide.md", "docs/claude-web-guide.md", "docs/chatgpt-web-guide.md", "docs/basic-chat-guide.md"):
+            lowered = (ROOT / rel).read_text(encoding="utf-8").lower()
+            for token in ("essential (80/20)", "road to excellence", "five mandatory audits", "zero prior knowledge", "mit license"):
+                self.assertIn(token, lowered, f"{rel} missing v3 marker: {token!r}")
+
 
 if __name__ == "__main__":
     unittest.main()
