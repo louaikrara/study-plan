@@ -1,11 +1,10 @@
 # Issue tracker: GitHub
 
-Issues and specs live in GitHub Issues. Use `gh` CLI (inferred from `git remote -v`).
+Issues and specs for `louaikrara/study-plan` live in GitHub Issues. Use `gh` CLI (inferred from `git remote -v`).
 
 ## Safety
 
-- File issues only into the user's own repo—never `mattpocock/skills` unless owned by the user.
-- In a fork, `gh` can default to the upstream parent: before the first `gh issue create` of a session, run `gh repo view --json nameWithOwner` and confirm with the user if it differs from their repo.
+- File issues only into the user's own repo. In a fork, `gh` can default to the upstream parent: before the first `gh issue create` of a session, run `gh repo view --json nameWithOwner` and confirm with the user if it differs from their repo.
 
 ## Skill phrasing
 
@@ -42,9 +41,9 @@ Issues and specs live in GitHub Issues. Use `gh` CLI (inferred from `git remote 
 
 One map issue + child sub-issues:
 
-- **Map:** `gh issue create --label wayfinder:map` (body holds Notes / Decisions-so-far / Fog).
+- **Map:** `gh issue create --label wayfinder:map` (body holds Notes / Decisions so far / Fog).
 - **Child ticket:** link as a sub-issue (fallback: task list in map body + `Part of #<map>` at top of child body); label `wayfinder:<type>` (`research`/`prototype`/`grilling`/`task`); assign to the driving dev on claim.
 - **Blocking:** use **Relationships & blockers** above.
-- **Frontier query:** `gh api --paginate repos/<owner>/<repo>/issues/<map>/sub_issues --jq '.[] | select(.state == "open" and (.assignees | length) == 0 and .issue_dependencies_summary.blocked_by == 0) | "#\(.number) \(.title)"'` (first in map order wins). Fallback without sub-issues: read children from map task list and drop assigned entries or open `Blocked by` lines.
+- **Frontier query:** `gh api --paginate repos/{owner}/{repo}/issues/<map>/sub_issues --jq '.[] | select(.state == "open" and (.assignees | length) == 0 and .issue_dependencies_summary.blocked_by == 0) | "#\(.number) \(.title)"'` (first in map order wins). Fallback without sub-issues: read children from map task list and drop assigned entries or open `Blocked by` lines.
 - **Claim:** `gh issue edit <n> --add-assignee @me` (first write of the session).
 - **Resolve:** `gh issue comment <n> --body "<answer>"`, then `gh issue close <n>`, then add a context pointer (gist + link) under the map's `## Decisions so far`.

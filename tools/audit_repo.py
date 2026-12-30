@@ -129,12 +129,13 @@ CONTRIBUTOR_AGENT_DOCS: tuple[str, ...] = (
     "docs/agents/issue-tracker.md",
 )
 AGENT_DOC_POLICY_SKILL = "/writing-for-agents"
-AGENT_DOC_POLICY_UPDATE_RE = re.compile(r"\b(?:creating|writing)\s+or\s+updating\b", re.I)
+AGENT_DOC_POLICY_UPDATE_RE = re.compile(r"\bcreating\s+or\s+updating\b", re.I)
 AGENT_DOC_POLICY_TARGET_RE = re.compile(r"\bany\s+agent-consumed\s+document\b", re.I)
-AGENT_DOC_POLICY_SCOPE_RE = re.compile(
-    r"\b(?:regardless\s+of\s+(?:the\s+)?file\s+extension|any\s+file\s+extension|not\s+only\s+(?:markdown|\.md))\b",
-    re.I,
-)
+AGENT_DOC_POLICY_SCOPE_RE = re.compile(r"\bregardless\s+of\s+file\s+extension\b", re.I)
+_MARKDOWN_UNIT_START_RE = re.compile(r"^(?:[-*+]\s|\d+\.\s|#{1,6}\s)")
+_HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.S)
+_FENCED_BLOCK_RE = re.compile(r"^(?:```|~~~).*?^(?:```|~~~)[ \t]*$", re.M | re.S)
+_INSTALLER_NAMES: tuple[str, ...] = ("install.sh", "install.ps1")
 
 
 def _local_texts(root: Path, tracked_files: list[Path]) -> Iterator[tuple[str, str]]:
@@ -696,17 +697,18 @@ def audit_license_consistency(root: Path, tracked_files: list[Path], errors: lis
 
 
 def _markdown_units(text: str) -> list[str]:
-    """Split Markdown into paragraph/list-item units so wrapped bullets stay intact."""
+    """Strip comments/fences and split Markdown into paragraph or list-item units."""
+    cleaned = _FENCED_BLOCK_RE.sub("", _HTML_COMMENT_RE.sub("", text))
     units: list[str] = []
     current: list[str] = []
-    for line in text.splitlines():
+    for line in cleaned.splitlines():
         stripped = line.strip()
         if not stripped:
             if current:
                 units.append(" ".join(current))
                 current = []
             continue
-        if re.match(r"^(?:[-*+]\s|\d+\.\s|#{1,6}\s)", stripped) and current:
+        if _MARKDOWN_UNIT_START_RE.match(stripped) and current:
             units.append(" ".join(current))
             current = [stripped]
         else:
@@ -716,17 +718,39 @@ def _markdown_units(text: str) -> list[str]:
     return units
 
 
+def _has_affirmative_policy(unit: str) -> bool:
+    for sentence in re.split(r"[.;!]", unit):
+        skill_idx = sentence.find(AGENT_DOC_POLICY_SKILL)
+        if skill_idx == -1:
+            continue
+        if _CLAUSE_NEGATION_RE.search(sentence[:skill_idx]):
+            continue
+        if not (AGENT_DOC_POLICY_UPDATE_RE.search(sentence) and AGENT_DOC_POLICY_TARGET_RE.search(sentence)):
+            continue
+        scope_match = AGENT_DOC_POLICY_SCOPE_RE.search(sentence)
+        if scope_match is None:
+            continue
+        if _CLAUSE_NEGATION_RE.search(sentence[: scope_match.start()]):
+            continue
+        return True
+    return False
+
+
 def audit_contributor_agent_docs(
     root: Path,
     tracked_files: list[Path],
     manifest: dict | None,
     errors: list[str],
 ) -> None:
-    """Require tracked non-packaged contributor steering docs and ongoing /writing-for-agents policy."""
+    """Require tracked non-packaged contributor steering docs, installer exclusion, and /writing-for-agents policy."""
     tracked_rels = {p.relative_to(root).as_posix() for p in tracked_files}
-    declared = manifest.get("files", {}) if isinstance(manifest, dict) and isinstance(manifest.get("files"), dict) else {}
-    non_pkg = manifest.get("non_packaged", {}) if isinstance(manifest, dict) and isinstance(manifest.get("non_packaged"), dict) else {}
-    non_pkg_exact = non_pkg.get("exact", {}) if isinstance(non_pkg.get("exact"), dict) else {}
+    if isinstance(manifest, dict):
+        declared = manifest.get("files") if isinstance(manifest.get("files"), dict) else {}
+        non_pkg = manifest.get("non_packaged") if isinstance(manifest.get("non_packaged"), dict) else {}
+        non_pkg_exact = non_pkg.get("exact") if isinstance(non_pkg.get("exact"), dict) else {}
+    else:
+        declared = {}
+        non_pkg_exact = {}
 
     for rel in CONTRIBUTOR_AGENT_DOCS:
         if rel not in tracked_rels or not (root / rel).is_file():
@@ -734,8 +758,30 @@ def audit_contributor_agent_docs(
         if manifest is not None:
             if rel in declared:
                 errors.append(f"{MANIFEST_NAME}: contributor agent doc must not be packaged in 'files': {rel}")
-            if rel not in non_pkg_exact:
-                errors.append(f"{MANIFEST_NAME}: contributor agent doc must be declared under non_packaged.exact: {rel}")
+            if non_pkg_exact.get(rel) != "documentation":
+                errors.append(
+                    f"{MANIFEST_NAME}: contributor agent doc must be declared as 'documentation' "
+                    f"under non_packaged.exact: {rel}"
+                )
+
+    for installer_name in _INSTALLER_NAMES:
+        installer_path = root / installer_name
+        if not installer_path.is_file():
+            continue
+        try:
+            installer_text = installer_path.read_text(encoding="utf-8")
+        except UnicodeDecodeError:
+            continue
+        for lineno, line in enumerate(installer_text.splitlines(), start=1):
+            stripped = line.lstrip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            normalized = line.replace("\\", "/")
+            for rel in CONTRIBUTOR_AGENT_DOCS:
+                if rel in normalized:
+                    errors.append(
+                        f"{installer_name}:{lineno}: contributor agent doc must not be referenced in installer: {rel}"
+                    )
 
     agents_path = root / "AGENTS.md"
     if "AGENTS.md" in tracked_rels and agents_path.is_file():
@@ -743,14 +789,7 @@ def audit_contributor_agent_docs(
             agents_text = agents_path.read_text(encoding="utf-8")
         except UnicodeDecodeError:
             return  # The general file audit already reports invalid UTF-8.
-        has_policy = any(
-            AGENT_DOC_POLICY_SKILL in unit
-            and AGENT_DOC_POLICY_UPDATE_RE.search(unit)
-            and AGENT_DOC_POLICY_TARGET_RE.search(unit)
-            and AGENT_DOC_POLICY_SCOPE_RE.search(unit)
-            for unit in _markdown_units(agents_text)
-        )
-        if not has_policy:
+        if not any(_has_affirmative_policy(unit) for unit in _markdown_units(agents_text)):
             errors.append(
                 "AGENTS.md: must explicitly require /writing-for-agents when creating or updating "
                 "any agent-consumed document regardless of file extension"
