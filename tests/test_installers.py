@@ -1160,12 +1160,13 @@ class TestPowerShellInstaller(unittest.TestCase):
 
             r2 = self._run_ps(ps, xdg, "-Source", str(bad_src), "-Target", str(target), "-BackupDir", str(backup_dir))
             self.assertNotEqual(r2.returncode, 0, "Installer must reject syntax error in scripts/updates.py")
-            self.assertIn("Error:", r2.stderr)
-            self.assertIn("scripts/updates.py", r2.stderr)
-            self.assertIn("line 1", r2.stderr)
-            self.assertIn("Syntax error", r2.stderr)
-            self.assertIn("No existing installation was modified", r2.stderr)
-            self.assertNotIn("Traceback", r2.stderr)
+            r2_err = _unwrap_ps_stderr(r2.stderr)
+            self.assertIn("Error:", r2_err)
+            self.assertIn("scripts/updates.py", r2_err)
+            self.assertIn("line 1", r2_err)
+            self.assertIn("Syntax error", r2_err)
+            self.assertIn("No existing installation was modified", r2_err)
+            self.assertNotIn("Traceback", r2_err)
             self.assertEqual((target / "scripts" / "updates.py").read_bytes(), good_updates_bytes)
 
     def test_piped_progress_header_completion_backup_and_uninstall(self) -> None:
@@ -1715,7 +1716,7 @@ class TestPowerShellInstaller(unittest.TestCase):
                 "$ErrorActionPreference = 'Stop'\n"
                 "function Copy-Item {\n"
                 "    param([string]$LiteralPath, [string]$Destination, [switch]$Recurse, [switch]$Force)\n"
-                "    if ($Destination -eq " + self._ps_quote(str(fail_target)) + ") {\n"
+                "    if ($Recurse -and $Destination -and (Split-Path -Leaf $Destination) -eq 'study-plan') {\n"
                 "        throw 'simulated copy failure'\n"
                 "    }\n"
                 "    Microsoft.PowerShell.Management\\Copy-Item @PSBoundParameters\n"
@@ -1723,11 +1724,20 @@ class TestPowerShellInstaller(unittest.TestCase):
                 f"& {self._ps_quote(str(install_ps1))} -Source {self._ps_quote(str(ROOT))} "
                 f"-Target {self._ps_quote(str(fail_target))} -BackupDir {self._ps_quote(str(fail_backups))}\n"
             )
-            r_fail_rep = self._run_ps_command(ps, xdg, fail_copy_script)
-            self.assertNotEqual(r_fail_rep.returncode, 0)
+            fail_wrapper = base / "fail_copy_wrapper.ps1"
+            fail_wrapper.write_text(fail_copy_script, encoding="utf-8")
+            r_fail_rep = subprocess.run(
+                [ps, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(fail_wrapper)],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                env=self._ps_env(xdg),
+            )
+            self.assertNotEqual(r_fail_rep.returncode, 0, r_fail_rep.stdout + r_fail_rep.stderr)
             saved_backups = list(fail_backups.iterdir())
             self.assertEqual(len(saved_backups), 1)
-            self.assertIn(f"Backup saved to: {saved_backups[0]}", r_fail_rep.stderr)
+            self.assertIn(f"Backup saved to: {saved_backups[0]}", _unwrap_ps_stderr(r_fail_rep.stderr))
 
 
 class TestCrossPlatformInstallerParity(unittest.TestCase):
