@@ -84,7 +84,6 @@ class TestValidationAndRelease(unittest.TestCase):
             self._copy_tracked_repo(r_meta)
             (r_meta / ".scratch" / "v1.2.0").mkdir(parents=True)
             (r_meta / ".scratch" / "v1.2.0" / "notes.md").write_text("local scratch note\n", encoding="utf-8")
-            (r_meta / "AGENTS.md").write_text("local agent instructions\n", encoding="utf-8")
             (r_meta / "docs" / "agents").mkdir(parents=True, exist_ok=True)
             (r_meta / "docs" / "agents" / "local.md").write_text("local doc note\n", encoding="utf-8")
             ok = self._run_repo_audit(r_meta)
@@ -1097,6 +1096,167 @@ class TestValidationAndRelease(unittest.TestCase):
             subprocess.run(["git", "add", "docs/adr/0003-zed-preview-and-unicode-math.md"], cwd=exempt_repo, check=True)
             res_ok = self._run_repo_audit(exempt_repo)
             self.assertEqual(res_ok.returncode, 0, res_ok.stdout + res_ok.stderr)
+
+    def test_contributor_agent_docs_policy_and_non_packaged_guards(self) -> None:
+        contributor_docs = (
+            "AGENTS.md",
+            "CODING_STANDARDS.md",
+            "docs/agents/domain.md",
+            "docs/agents/issue-tracker.md",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+
+            # 1. Baseline copy with built release archives passes and excludes all contributor docs from outputs.
+            baseline = base / "baseline"
+            self._copy_tracked_repo(baseline)
+            base_dist = base / "base-dist"
+            artifacts = build_release.build_release(base_dist)
+            ok = self._run_repo_audit(baseline, base_dist)
+            self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
+            for zip_key in ("zip", "web_zip"):
+                with zipfile.ZipFile(artifacts[zip_key], "r") as zf:
+                    member_names = set(zf.namelist())
+                for rel in contributor_docs:
+                    self.assertNotIn(f"study-plan/{rel}", member_names)
+            sh_text = (ROOT / "install.sh").read_text(encoding="utf-8")
+            ps_text = (ROOT / "install.ps1").read_text(encoding="utf-8")
+            for rel in contributor_docs:
+                self.assertNotIn(rel, sh_text)
+                self.assertNotIn(rel, ps_text)
+
+            # 2. Removing any contributor doc from git tracking or disk fails audit.
+            for idx, rel in enumerate(contributor_docs):
+                with self.subTest(missing_contributor_doc=rel):
+                    repo = base / f"missing-doc-{idx}"
+                    self._copy_tracked_repo(repo)
+                    subprocess.run(["git", "rm", "--cached", "-q", rel], cwd=repo, check=True)
+                    res = self._run_repo_audit(repo)
+                    self.assertNotEqual(res.returncode, 0, f"Untracked {rel} must fail audit")
+                    self.assertIn(f"Missing tracked contributor agent doc: {rel}", res.stderr)
+
+                    subprocess.run(["git", "add", rel], cwd=repo, check=True)
+                    (repo / rel).unlink()
+                    res_disk = self._run_repo_audit(repo)
+                    self.assertNotEqual(res_disk.returncode, 0, f"Deleted {rel} must fail audit")
+                    self.assertIn(f"Missing tracked contributor agent doc: {rel}", res_disk.stderr)
+
+            # 3. Removing /writing-for-agents, narrowing scope, or dropping update trigger from AGENTS.md fails audit.
+            policy_mutations = (
+                ("missing-skill", lambda s: s.replace("/writing-for-agents", "style guide")),
+                ("missing-target", lambda s: re.sub(r"any agent-consumed document", "README files", s, flags=re.I)),
+                (
+                    "missing-extension-scope",
+                    lambda s: re.sub(
+                        r",?\s*regardless of (?:the )?file extension",
+                        " in Markdown files",
+                        s,
+                        flags=re.I,
+                    ),
+                ),
+                (
+                    "missing-update-verb",
+                    lambda s: re.sub(r"(?:creating|writing) or updating", "reading", s, flags=re.I),
+                ),
+                (
+                    "split-across-unrelated-bullets",
+                    lambda _s: (
+                        "## Documentation standard\n\n"
+                        "- Apply `/writing-for-agents` to docs.\n"
+                        "- Note: this applies to any agent-consumed document, regardless of file extension, when creating or updating.\n"
+                    ),
+                ),
+            )
+            for label, mutate in policy_mutations:
+                with self.subTest(policy_mutation=label):
+                    repo = base / f"policy-{label}"
+                    self._copy_tracked_repo(repo)
+                    agents_path = repo / "AGENTS.md"
+                    original = agents_path.read_text(encoding="utf-8")
+                    mutated = mutate(original)
+                    self.assertNotEqual(mutated, original, f"Mutation {label} did not alter AGENTS.md")
+                    agents_path.write_text(mutated, encoding="utf-8")
+                    res = self._run_repo_audit(repo)
+                    self.assertNotEqual(res.returncode, 0, f"AGENTS.md mutation ({label}) must fail audit")
+                    self.assertIn("AGENTS.md", res.stderr)
+                    self.assertIn("/writing-for-agents", res.stderr)
+
+            # 4. Packaging a contributor doc in manifest 'files' or dropping it from non_packaged.exact fails audit.
+            for idx, rel in enumerate(contributor_docs):
+                with self.subTest(manifest_packaged=rel):
+                    repo = base / f"pkg-doc-{idx}"
+                    self._copy_tracked_repo(repo)
+                    mp = repo / "distribution-manifest.json"
+                    data = json.loads(mp.read_text(encoding="utf-8"))
+                    data["files"][rel] = {
+                        "disposition": "documentation",
+                        "local": True,
+                        "web": False,
+                        "release": True,
+                    }
+                    mp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+                    res = self._run_repo_audit(repo)
+                    self.assertNotEqual(res.returncode, 0, f"Packaging {rel} must fail audit")
+                    self.assertIn(f"must not be packaged in 'files': {rel}", res.stderr)
+
+                with self.subTest(manifest_non_packaged_missing=rel):
+                    repo = base / f"unclassified-doc-{idx}"
+                    self._copy_tracked_repo(repo)
+                    mp = repo / "distribution-manifest.json"
+                    data = json.loads(mp.read_text(encoding="utf-8"))
+                    del data["non_packaged"]["exact"][rel]
+                    mp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+                    res = self._run_repo_audit(repo)
+                    self.assertNotEqual(res.returncode, 0, f"Unclassified {rel} must fail audit")
+                    self.assertIn(f"must be declared under non_packaged.exact: {rel}", res.stderr)
+
+            # 5. Injecting a contributor doc into the built local release ZIP fails audit.
+            bad_dist = base / "bad-dist-leak"
+            bad_artifacts = build_release.build_release(bad_dist)
+            local_zip = bad_artifacts["zip"]
+            with zipfile.ZipFile(local_zip, "a") as zf:
+                zf.writestr("study-plan/AGENTS.md", (ROOT / "AGENTS.md").read_bytes())
+            sums_path = bad_dist / "SHA256SUMS.txt"
+            new_hash = build_release.sha256_file(local_zip)
+            sums_lines = [
+                f"{new_hash}  {name}" if name == local_zip.name else line
+                for line in sums_path.read_text(encoding="utf-8").splitlines()
+                for _, name in [line.split("  ", 1)]
+            ]
+            sums_path.write_text("\n".join(sums_lines) + "\n", encoding="utf-8")
+            res_zip = self._run_repo_audit(baseline, bad_dist)
+            self.assertNotEqual(res_zip.returncode, 0, "Leaking AGENTS.md into local release ZIP must fail audit")
+            self.assertIn("study-plan/AGENTS.md", res_zip.stderr)
+
+            # 6. Injecting a contributor doc into install.sh fails audit.
+            sh_leak = base / "sh-leak"
+            self._copy_tracked_repo(sh_leak)
+            sh_path = sh_leak / "install.sh"
+            sh_orig = sh_path.read_text(encoding="utf-8")
+            sh_path.write_text(
+                sh_orig.replace('  "SKILL.md"\n', '  "SKILL.md"\n  "AGENTS.md"\n', 1),
+                encoding="utf-8",
+            )
+            res_sh = self._run_repo_audit(sh_leak)
+            self.assertNotEqual(res_sh.returncode, 0, "Leaking AGENTS.md into install.sh must fail audit")
+            self.assertIn("AGENTS.md", res_sh.stderr)
+
+            # 7. Untracked .scratch/AGENTS.md and wrapped AGENTS.md policy wording remain valid (exempt/passing paths).
+            exempt_repo = base / "contrib-exempt"
+            self._copy_tracked_repo(exempt_repo)
+            scratch_agents = exempt_repo / ".scratch" / "AGENTS.md"
+            scratch_agents.parent.mkdir(parents=True)
+            scratch_agents.write_text("draft without policy\n", encoding="utf-8")
+            wrapped_agents = exempt_repo / "AGENTS.md"
+            wrapped_agents.write_text(
+                wrapped_agents.read_text(encoding="utf-8").replace(
+                    "whenever creating or updating any agent-consumed document",
+                    "whenever creating or updating\n  any agent-consumed document",
+                ),
+                encoding="utf-8",
+            )
+            res_exempt = self._run_repo_audit(exempt_repo)
+            self.assertEqual(res_exempt.returncode, 0, res_exempt.stdout + res_exempt.stderr)
 
 
 if __name__ == "__main__":

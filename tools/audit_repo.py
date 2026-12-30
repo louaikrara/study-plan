@@ -122,6 +122,20 @@ _HISTORICAL_PRESERVATION_RE = re.compile(
 )
 LOCAL_RETIRED_UNDO_RE = re.compile(r'checklist\.py"?\s+undo\b', re.I)
 
+CONTRIBUTOR_AGENT_DOCS: tuple[str, ...] = (
+    "AGENTS.md",
+    "CODING_STANDARDS.md",
+    "docs/agents/domain.md",
+    "docs/agents/issue-tracker.md",
+)
+AGENT_DOC_POLICY_SKILL = "/writing-for-agents"
+AGENT_DOC_POLICY_UPDATE_RE = re.compile(r"\b(?:creating|writing)\s+or\s+updating\b", re.I)
+AGENT_DOC_POLICY_TARGET_RE = re.compile(r"\bany\s+agent-consumed\s+document\b", re.I)
+AGENT_DOC_POLICY_SCOPE_RE = re.compile(
+    r"\b(?:regardless\s+of\s+(?:the\s+)?file\s+extension|any\s+file\s+extension|not\s+only\s+(?:markdown|\.md))\b",
+    re.I,
+)
+
 
 def _local_texts(root: Path, tracked_files: list[Path]) -> Iterator[tuple[str, str]]:
     for path in tracked_files:
@@ -681,6 +695,68 @@ def audit_license_consistency(root: Path, tracked_files: list[Path], errors: lis
                 errors.append(f"{rel}:{lineno}: {label}: {snippet}")
 
 
+def _markdown_units(text: str) -> list[str]:
+    """Split Markdown into paragraph/list-item units so wrapped bullets stay intact."""
+    units: list[str] = []
+    current: list[str] = []
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            if current:
+                units.append(" ".join(current))
+                current = []
+            continue
+        if re.match(r"^(?:[-*+]\s|\d+\.\s|#{1,6}\s)", stripped) and current:
+            units.append(" ".join(current))
+            current = [stripped]
+        else:
+            current.append(stripped)
+    if current:
+        units.append(" ".join(current))
+    return units
+
+
+def audit_contributor_agent_docs(
+    root: Path,
+    tracked_files: list[Path],
+    manifest: dict | None,
+    errors: list[str],
+) -> None:
+    """Require tracked non-packaged contributor steering docs and ongoing /writing-for-agents policy."""
+    tracked_rels = {p.relative_to(root).as_posix() for p in tracked_files}
+    declared = manifest.get("files", {}) if isinstance(manifest, dict) and isinstance(manifest.get("files"), dict) else {}
+    non_pkg = manifest.get("non_packaged", {}) if isinstance(manifest, dict) and isinstance(manifest.get("non_packaged"), dict) else {}
+    non_pkg_exact = non_pkg.get("exact", {}) if isinstance(non_pkg.get("exact"), dict) else {}
+
+    for rel in CONTRIBUTOR_AGENT_DOCS:
+        if rel not in tracked_rels or not (root / rel).is_file():
+            errors.append(f"Missing tracked contributor agent doc: {rel}")
+        if manifest is not None:
+            if rel in declared:
+                errors.append(f"{MANIFEST_NAME}: contributor agent doc must not be packaged in 'files': {rel}")
+            if rel not in non_pkg_exact:
+                errors.append(f"{MANIFEST_NAME}: contributor agent doc must be declared under non_packaged.exact: {rel}")
+
+    agents_path = root / "AGENTS.md"
+    if "AGENTS.md" in tracked_rels and agents_path.is_file():
+        try:
+            agents_text = agents_path.read_text(encoding="utf-8")
+        except UnicodeDecodeError:
+            return  # The general file audit already reports invalid UTF-8.
+        has_policy = any(
+            AGENT_DOC_POLICY_SKILL in unit
+            and AGENT_DOC_POLICY_UPDATE_RE.search(unit)
+            and AGENT_DOC_POLICY_TARGET_RE.search(unit)
+            and AGENT_DOC_POLICY_SCOPE_RE.search(unit)
+            for unit in _markdown_units(agents_text)
+        )
+        if not has_policy:
+            errors.append(
+                "AGENTS.md: must explicitly require /writing-for-agents when creating or updating "
+                "any agent-consumed document regardless of file extension"
+            )
+
+
 def main(argv: list[str] | None = None) -> int:
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
@@ -753,6 +829,7 @@ def main(argv: list[str] | None = None) -> int:
     audit_local_portable_preview_contract(root, tracked_files, errors)
 
     audit_license_consistency(root, tracked_files, errors)
+    audit_contributor_agent_docs(root, tracked_files, manifest, errors)
 
     readme_text = (root / "README.md").read_text(encoding="utf-8") if (root / "README.md").is_file() else ""
     if "npx " in readme_text.lower():
