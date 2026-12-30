@@ -1098,6 +1098,38 @@ class TestValidationAndRelease(unittest.TestCase):
             res_ok = self._run_repo_audit(exempt_repo)
             self.assertEqual(res_ok.returncode, 0, res_ok.stdout + res_ok.stderr)
 
+    def test_install_ps1_pure_ascii_and_no_bom_audit_guard(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+
+            # 1. Clean repo passes pure-ASCII / no-BOM check.
+            clean_repo = base / "ps1-clean"
+            self._copy_tracked_repo(clean_repo)
+            res_clean = self._run_repo_audit(clean_repo)
+            self.assertEqual(res_clean.returncode, 0, res_clean.stdout + res_clean.stderr)
+
+            # 2. Non-ASCII character in install.ps1 fails audit (Windows PowerShell 5.1 mojibake guard).
+            non_ascii_repo = base / "ps1-non-ascii"
+            self._copy_tracked_repo(non_ascii_repo)
+            ps_path = non_ascii_repo / "install.ps1"
+            ps_path.write_text(
+                ps_path.read_text(encoding="utf-8") + "\n# block: \u2588\n",
+                encoding="utf-8",
+            )
+            res_non_ascii = self._run_repo_audit(non_ascii_repo)
+            self.assertNotEqual(res_non_ascii.returncode, 0, "Non-ASCII byte in install.ps1 must fail audit")
+            self.assertIn("install.ps1", res_non_ascii.stderr)
+            self.assertIn("pure ASCII", res_non_ascii.stderr)
+
+            # 3. UTF-8 BOM prefix on install.ps1 fails audit.
+            bom_repo = base / "ps1-bom"
+            self._copy_tracked_repo(bom_repo)
+            bom_ps = bom_repo / "install.ps1"
+            bom_ps.write_bytes(b"\xef\xbb\xbf" + bom_ps.read_bytes())
+            res_bom = self._run_repo_audit(bom_repo)
+            self.assertNotEqual(res_bom.returncode, 0, "UTF-8 BOM in install.ps1 must fail audit")
+            self.assertIn("UTF-8 BOM", res_bom.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

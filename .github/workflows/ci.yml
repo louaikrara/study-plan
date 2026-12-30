@@ -93,3 +93,27 @@ jobs:
           } finally {
             if (Test-Path -LiteralPath $SmokeDir) { Remove-Item -LiteralPath $SmokeDir -Recurse -Force }
           }
+
+      - name: Windows PowerShell 5.1 syntax check and portable ZIP smoke test (Windows)
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+          $Tokens = $null
+          $Errors = $null
+          [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path .\install.ps1).Path, [ref]$Tokens, [ref]$Errors) | Out-Null
+          if ($Errors.Count -gt 0) {
+            throw "Windows PowerShell 5.1 syntax errors in install.ps1: $($Errors | Out-String)"
+          }
+          $Version = (Get-Content -LiteralPath .\VERSION -Raw).Trim()
+          $SmokeDir = Join-Path ([System.IO.Path]::GetTempPath()) ("study-plan-ci-ps51-" + [Guid]::NewGuid().ToString("N"))
+          try {
+            $Target = Join-Path $SmokeDir "Agent Skills\study-plan"
+            & .\install.ps1 -Source "dist\study-plan-v$Version.zip" -Target $Target
+            python -c "import json, pathlib, sys; target = pathlib.Path(sys.argv[1]); m = json.loads(pathlib.Path('distribution-manifest.json').read_text(encoding='utf-8')); exp = {k for k, v in m['files'].items() if v.get('local')} | {'.study-plan-install.json'}; act = {p.relative_to(target).as_posix() for p in target.rglob('*') if p.is_file()}; sys.exit(0 if act == exp else f'Mismatch: missing={sorted(exp-act)} extra={sorted(act-exp)}')" $Target
+            if ($LASTEXITCODE -ne 0) { throw "Installed manifest mismatch on Windows PowerShell 5.1" }
+            & .\install.ps1 -Uninstall -Target $Target
+            if (Test-Path -LiteralPath $Target) { throw "Uninstall left target behind on Windows PowerShell 5.1" }
+          } finally {
+            if (Test-Path -LiteralPath $SmokeDir) { Remove-Item -LiteralPath $SmokeDir -Recurse -Force }
+          }

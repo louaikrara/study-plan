@@ -383,7 +383,17 @@ def audit_manifest_and_installers(
     if not ps_path.is_file():
         errors.append("Missing required repository file: install.ps1")
     else:
-        ps_text = ps_path.read_text(encoding="utf-8")
+        ps_bytes = ps_path.read_bytes()
+        if ps_bytes.startswith(b"\xef\xbb\xbf"):
+            errors.append("install.ps1: must not contain a UTF-8 BOM (keep pure ASCII for Windows PowerShell 5.1 compatibility)")
+        non_ascii_idx = next((idx for idx, byte in enumerate(ps_bytes) if byte >= 128), None)
+        if non_ascii_idx is not None:
+            line_no = ps_bytes[:non_ascii_idx].count(b"\n") + 1
+            errors.append(
+                f"install.ps1:{line_no}: must be pure ASCII for Windows PowerShell 5.1 compatibility "
+                f"(found byte 0x{ps_bytes[non_ascii_idx]:02x}; use [char]0x... escapes instead)"
+            )
+        ps_text = ps_bytes.decode("utf-8")
         check_list_parity("install.ps1 $SkillFiles", parse_ps1_skill_files(ps_text), local_expected, errors)
         if f'[string]$Ref = "{tag}"' not in ps_text:
             errors.append(f'install.ps1: expected [string]$Ref = "{tag}"')
