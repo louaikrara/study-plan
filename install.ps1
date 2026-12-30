@@ -222,6 +222,31 @@ function Fail([string]$Message) {
     throw "Error: $Message"
 }
 
+function Format-ErrorMessage($ErrorRecord) {
+    $Raw = ""
+    if ($null -ne $ErrorRecord) {
+        if ($ErrorRecord -is [System.Management.Automation.ErrorRecord] -and $null -ne $ErrorRecord.Exception) {
+            $Raw = [string]$ErrorRecord.Exception.Message
+        } else {
+            $Raw = [string]$ErrorRecord
+        }
+    }
+    $SingleLine = ($Raw -replace '\s+', ' ').Trim().TrimEnd('.')
+    if (-not $SingleLine) {
+        return "unknown error"
+    }
+    return $SingleLine
+}
+
+function Expand-SkillArchive([string]$ArchivePath, [string]$DestinationPath, [string]$Hint) {
+    try {
+        Expand-Archive -LiteralPath $ArchivePath -DestinationPath $DestinationPath -Force -ErrorAction Stop
+    } catch {
+        $Detail = Format-ErrorMessage $_
+        Fail "Failed to extract '$ArchivePath' ($Detail). Check that the archive is intact, or $Hint"
+    }
+}
+
 function Resolve-TargetPath {
     if ($Target -and $SkillsDir) {
         Fail "Use either -Target or -SkillsDir, not both."
@@ -241,13 +266,14 @@ function Resolve-TargetPath {
         "codex"       { return [System.IO.Path]::GetFullPath((Join-Path $HomePath ".codex\skills\$SkillName")) }
         "claude"      { return [System.IO.Path]::GetFullPath((Join-Path $HomePath ".claude\skills\$SkillName")) }
         "antigravity" { return [System.IO.Path]::GetFullPath((Join-Path $HomePath ".gemini\antigravity\skills\$SkillName")) }
-        default       { Fail "Unsupported -Agent preset '$Agent'." }
+        default       { Fail "Unsupported -Agent preset '$Agent'. Choose agents, codex, claude, or antigravity, or pass -Target DIR." }
     }
 }
 
 function Assert-SafeTarget([string]$Dir) {
-    $Trimmed = $Dir.TrimEnd('\', '/')
-    $Root = ([System.IO.Path]::GetPathRoot($Dir)).TrimEnd('\', '/')
+    $Trimmed = if ($null -ne $Dir) { $Dir.TrimEnd('\', '/') } else { "" }
+    $RawRoot = if ($Trimmed) { [System.IO.Path]::GetPathRoot($Dir) } else { $null }
+    $Root = if ($null -ne $RawRoot) { $RawRoot.TrimEnd('\', '/') } else { "" }
     if (-not $Trimmed -or $Trimmed -eq $Root) {
         Fail "Refusing unsafe target path: '$Dir'"
     }
@@ -326,32 +352,63 @@ function Invoke-DownloadFile([string]$Uri, [string]$OutFile) {
     Invoke-WebRequest @Params | Out-Null
 }
 
-function Find-PythonCommand {
-    $PyLauncher = Get-Command -Name "py" -ErrorAction SilentlyContinue
-    if ($PyLauncher) {
+function Find-PythonInfo {
+    $Candidates = @(
+        @("py", "-3"),
+        @("python"),
+        @("python3")
+    )
+    $VersionCode = "import sys; print('%d.%d.%d' % sys.version_info[:3]); sys.exit(0 if sys.version_info >= (3, 10) else 1)"
+    $OutdatedVersion = ""
+    foreach ($Candidate in $Candidates) {
+        $Exe = $Candidate[0]
+        $Cmd = Get-Command -Name $Exe -ErrorAction SilentlyContinue
+        if (-not $Cmd) {
+            continue
+        }
+        $CandidateArgs = @()
+        if ($Candidate.Count -gt 1) {
+            $CandidateArgs += $Candidate[1..($Candidate.Count - 1)]
+        }
+        $CandidateArgs += @("-c", $VersionCode)
+        $PrevEap = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
         try {
-            & py -3 -c "import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)" 2>$null
-            if ($LASTEXITCODE -eq 0) {
-                return @("py", "-3")
+            $VerOutput = @(& $Exe @CandidateArgs 2>$null)
+            $VerExit = $LASTEXITCODE
+        } catch {
+            $VerOutput = @()
+            $VerExit = 1
+        } finally {
+            $ErrorActionPreference = $PrevEap
+        }
+        $Detected = ""
+        foreach ($Line in $VerOutput) {
+            $Trimmed = ([string]$Line).Trim()
+            if ($Trimmed -match '^\d+\.\d+\.\d+$') {
+                $Detected = $Trimmed
+                break
             }
-        } catch {}
-    }
-    foreach ($Candidate in @("python", "python3")) {
-        $Cmd = Get-Command -Name $Candidate -ErrorAction SilentlyContinue
-        if ($Cmd) {
-            try {
-                & $Candidate -c "import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)" 2>$null
-                if ($LASTEXITCODE -eq 0) {
-                    return @($Candidate)
-                }
-            } catch {}
+        }
+        if ($VerExit -eq 0 -and $Detected) {
+            return [PSCustomObject]@{
+                Command         = $Candidate
+                OutdatedVersion = ""
+            }
+        }
+        if ($Detected -and -not $OutdatedVersion) {
+            $OutdatedVersion = $Detected
         }
     }
-    return @()
+    return [PSCustomObject]@{
+        Command         = @()
+        OutdatedVersion = $OutdatedVersion
+    }
 }
 
-$TargetDir = (Resolve-TargetPath).TrimEnd('\', '/')
-Assert-SafeTarget $TargetDir
+$ResolvedTarget = Resolve-TargetPath
+Assert-SafeTarget $ResolvedTarget
+$TargetDir = $ResolvedTarget.TrimEnd('\', '/')
 
 $ParentDir = Split-Path -Path $TargetDir -Parent
 $TargetBase = Split-Path -Path $TargetDir -Leaf
@@ -368,7 +425,7 @@ if ($Uninstall) {
         Fail "Target '$TargetDir' is not a regular directory; refusing to remove."
     }
     if (-not (Test-StudyPlanInstall $TargetDir)) {
-        Fail "Refusing to uninstall '$TargetDir': it does not appear to be a study-plan installation."
+        Fail "Refusing to uninstall '$TargetDir': it does not appear to be a study-plan installation. Check -Target or remove the directory manually if intended."
     }
     $UninstallBackup = Invoke-Backup -SourceDir $TargetDir -BackupRoot $BackupRoot -BaseName $TargetBase -Label "uninstall" -Stamp $Timestamp
     if ($UninstallBackup) {
@@ -382,6 +439,8 @@ if ($Uninstall) {
 $SavedLocalProgressPreference = $ProgressPreference
 $SavedGlobalProgressPreference = $global:ProgressPreference
 $TempDir = ""
+$BackupPath = $null
+$InstallSucceeded = $false
 
 try {
     # Set both local and global scopes: compiled cmdlets read caller scope, while script modules
@@ -397,19 +456,19 @@ try {
     New-Item -ItemType Directory -Path $TempDir -Force | Out-Null
     $PayloadSource = ""
     if ($Source) {
-        Write-ProgressStep -Percent 20 -Label "Locating source..."
+        Write-ProgressStep -Percent 20 -Label "Locating local source..."
         $FullSource = [System.IO.Path]::GetFullPath($Source)
         if (Test-Path -LiteralPath $FullSource -PathType Container) {
             $PayloadSource = Find-SkillRoot $FullSource
             if (-not $PayloadSource) {
                 Fail "Source directory '$FullSource' does not contain a valid study-plan skill (missing SKILL.md)."
             }
-            Write-ProgressStep -Percent 60 -Label "Staging files..."
+            Write-ProgressStep -Percent 60 -Label "Extracting & staging..."
         } elseif (Test-Path -LiteralPath $FullSource -PathType Leaf) {
             if ($FullSource.ToLowerInvariant().EndsWith(".zip")) {
                 Write-ProgressStep -Percent 60 -Label "Extracting & staging..."
                 $ExtractDir = Join-Path $TempDir "extracted"
-                Expand-Archive -LiteralPath $FullSource -DestinationPath $ExtractDir -Force
+                Expand-SkillArchive -ArchivePath $FullSource -DestinationPath $ExtractDir -Hint "extract it manually and re-run with -Source <extracted-dir>."
                 $PayloadSource = Find-SkillRoot $ExtractDir
                 if (-not $PayloadSource) {
                     Fail "Archive '$FullSource' does not contain a valid study-plan skill."
@@ -428,13 +487,27 @@ try {
             $ZipUrl = "https://github.com/$RepoOwner/$RepoName/releases/download/$Ref/$ZipName"
             $SumsUrl = "https://github.com/$RepoOwner/$RepoName/releases/download/$Ref/SHA256SUMS.txt"
             $ZipPath = Join-Path $TempDir $ZipName
+            $ZipDownloaded = $false
             Write-ProgressStep -Percent 20 -Label "Downloading release archive..."
             try {
                 Invoke-DownloadFile -Uri $ZipUrl -OutFile $ZipPath
+                $ZipDownloaded = $true
+            } catch {
+                if (Test-Path -LiteralPath $ZipPath) {
+                    Remove-Item -LiteralPath $ZipPath -Force -ErrorAction SilentlyContinue
+                }
+                Write-WarnLine "Release ZIP unavailable at $ZipUrl; falling back to source tag archive."
+            }
+            if ($ZipDownloaded) {
                 if (-not $SkipChecksum) {
                     Write-ProgressStep -Percent 40 -Label "Verifying SHA-256..."
                     $SumsPath = Join-Path $TempDir "SHA256SUMS.txt"
-                    Invoke-DownloadFile -Uri $SumsUrl -OutFile $SumsPath
+                    try {
+                        Invoke-DownloadFile -Uri $SumsUrl -OutFile $SumsPath
+                    } catch {
+                        $Detail = Format-ErrorMessage $_
+                        Fail "Failed to download SHA256SUMS.txt from $SumsUrl ($Detail). Check your network connection and -Ref '$Ref', or pass -SkipChecksum only if you accept unverified downloads."
+                    }
                     $Expected = ""
                     foreach ($Line in (Get-Content -LiteralPath $SumsPath -Encoding UTF8)) {
                         if ($Line -match '^([0-9a-fA-F]{64})\s+\*?(.+)$') {
@@ -445,21 +518,21 @@ try {
                         }
                     }
                     if (-not $Expected) {
-                        Fail "Could not find checksum entry for $ZipName in SHA256SUMS.txt"
+                        Fail "Checksum entry for $ZipName is missing from SHA256SUMS.txt. Verify -Ref '$Ref' or retry later, or pass -SkipChecksum only if you accept unverified downloads."
                     }
-                    $Actual = (Get-FileHash -LiteralPath $ZipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+                    try {
+                        $Actual = (Get-FileHash -LiteralPath $ZipPath -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
+                    } catch {
+                        $Detail = Format-ErrorMessage $_
+                        Fail "Failed to compute SHA-256 checksum for $ZipName ($Detail). Retry the download or check file permissions."
+                    }
                     if ($Actual -ne $Expected) {
-                        Fail "SHA-256 mismatch for $ZipName (expected $Expected, got $Actual)"
+                        Fail "SHA-256 checksum mismatch for $ZipName (expected $Expected, got $Actual). The download may be corrupted or tampered with; retry or download a verified release manually."
                     }
                 }
                 Write-ProgressStep -Percent 60 -Label "Extracting & staging..."
-                Expand-Archive -LiteralPath $ZipPath -DestinationPath $ExtractDir -Force
+                Expand-SkillArchive -ArchivePath $ZipPath -DestinationPath $ExtractDir -Hint "re-download the archive or extract it manually and re-run with -Source <extracted-dir>."
                 $Downloaded = $true
-            } catch {
-                if (Test-Path -LiteralPath $ZipPath) {
-                    throw
-                }
-                Write-WarnLine "Release ZIP not available at $ZipUrl; falling back to GitHub source archive."
             }
         }
 
@@ -471,9 +544,14 @@ try {
             }
             $ZipPath = Join-Path $TempDir "source.zip"
             Write-ProgressStep -Percent 20 -Label "Downloading source archive..."
-            Invoke-DownloadFile -Uri $ZipUrl -OutFile $ZipPath
+            try {
+                Invoke-DownloadFile -Uri $ZipUrl -OutFile $ZipPath
+            } catch {
+                $Detail = Format-ErrorMessage $_
+                Fail "Failed to download archive from $ZipUrl ($Detail). Check your network connection and -Ref '$Ref', or download the release ZIP manually and re-run with -Source <path-to-zip>."
+            }
             Write-ProgressStep -Percent 60 -Label "Extracting & staging..."
-            Expand-Archive -LiteralPath $ZipPath -DestinationPath $ExtractDir -Force
+            Expand-SkillArchive -ArchivePath $ZipPath -DestinationPath $ExtractDir -Hint "download the release ZIP manually and re-run with -Source <path-to-zip>."
         }
 
         $PayloadSource = Find-SkillRoot $ExtractDir
@@ -510,7 +588,8 @@ try {
     [System.IO.File]::WriteAllText((Join-Path $StageDir ".study-plan-install.json"), $ManifestJson, $Utf8NoBom)
 
     Write-ProgressStep -Percent 80 -Label "Checking Python 3.10+..."
-    $PyCmd = @(Find-PythonCommand)
+    $PyInfo = Find-PythonInfo
+    $PyCmd = @($PyInfo.Command)
     if ($PyCmd.Count -gt 0) {
         $PyExe = $PyCmd[0]
         $PyArgs = @()
@@ -519,30 +598,50 @@ try {
         }
         $PyHelpers = @($SkillFiles | Where-Object { $_ -like '*.py' } | ForEach-Object { Join-Path $StageDir ($_ -replace '/', '\') })
         if ($PyHelpers.Count -gt 0) {
-            $CheckCode = "import pathlib, sys; [compile(pathlib.Path(p).read_bytes(), p, 'exec') for p in sys.argv[1:]]"
-            $PyArgs += @("-c", $CheckCode) + $PyHelpers
+            $CheckScript = @'
+import os, pathlib, sys, warnings
+stage_dir = sys.argv[1]
+for path in sys.argv[2:]:
+    rel = os.path.relpath(path, stage_dir).replace(os.sep, "/")
+    try:
+        src = pathlib.Path(path).read_bytes()
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            compile(src, rel, "exec")
+    except SyntaxError as exc:
+        loc = " (line {0})".format(exc.lineno) if exc.lineno else ""
+        msg = exc.msg or str(exc)
+        print("Syntax error in {0}{1}: {2}".format(rel, loc, msg))
+        sys.exit(1)
+    except Exception as exc:
+        print("Failed to validate {0}: {1}".format(rel, exc))
+        sys.exit(1)
+'@
+            $PyArgs += @("-", $StageDir) + $PyHelpers
             $PrevEap = $ErrorActionPreference
             $ErrorActionPreference = "Continue"
             try {
-                $PyOutput = @(& $PyExe @PyArgs 2>&1)
+                $PyOutput = @($CheckScript | & $PyExe @PyArgs 2>&1)
                 $PyExit = $LASTEXITCODE
             } finally {
                 $ErrorActionPreference = $PrevEap
             }
             if ($PyExit -ne 0) {
-                Close-ProgressLine
-                foreach ($ErrItem in $PyOutput) {
-                    [Console]::Error.WriteLine($ErrItem.ToString())
+                $ErrText = (($PyOutput | ForEach-Object { $_.ToString() }) -join " ") -replace '\s+', ' '
+                $ErrText = $ErrText.Trim().TrimEnd('.')
+                if (-not $ErrText) {
+                    $ErrText = "unknown error"
                 }
-                Fail "Python syntax verification failed for staged helper scripts."
+                Fail "Helper syntax check failed: $ErrText. No existing installation was modified; retry with a valid release or check your source files."
             }
         }
+    } elseif ($PyInfo.OutdatedVersion) {
+        Write-WarnLine "Found Python $($PyInfo.OutdatedVersion), but Python 3.10+ is required for local helper scripts."
     } else {
-        Write-WarnLine "Python 3.10+ not found on PATH. Install Python 3.10+ to run the local helper scripts."
+        Write-WarnLine "Python 3.10+ not found. Install Python 3.10+ to run local helper scripts."
     }
 
     Write-ProgressStep -Percent 90 -Label "Installing..."
-    $BackupPath = $null
     if (Test-Path -LiteralPath $TargetDir) {
         $Item = Get-Item -LiteralPath $TargetDir -Force
         if (-not $Item.PSIsContainer -or ($Item.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) {
@@ -557,14 +656,18 @@ try {
 
     New-Item -ItemType Directory -Path $ParentDir -Force | Out-Null
     Copy-Item -LiteralPath $StageDir -Destination $TargetDir -Recurse -Force
+    $InstallSucceeded = $true
 
-    Write-ProgressStep -Percent 100 -Label "Done (v$InstalledVersion)"
+    Write-ProgressStep -Percent 100 -Label "Installed v$InstalledVersion"
     Write-OutputLine 'Done! Open your subject folder in your agent and run: $study-plan'
     if ($BackupPath) {
         Write-OutputLine "Backup saved to: $BackupPath"
     }
 } finally {
     Close-ProgressLine
+    if (-not $InstallSucceeded -and $BackupPath) {
+        [Console]::Error.WriteLine("Backup saved to: $BackupPath")
+    }
     $ProgressPreference = $SavedLocalProgressPreference
     $global:ProgressPreference = $SavedGlobalProgressPreference
     if ($null -ne $script:SavedOutputEncoding) {

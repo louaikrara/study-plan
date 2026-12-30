@@ -1100,6 +1100,12 @@ class TestPowerShellInstaller(unittest.TestCase):
 
             r2 = self._run_ps(ps, xdg, "-Source", str(bad_src), "-Target", str(target), "-BackupDir", str(backup_dir))
             self.assertNotEqual(r2.returncode, 0, "Installer must reject syntax error in scripts/updates.py")
+            self.assertIn("Error:", r2.stderr)
+            self.assertIn("scripts/updates.py", r2.stderr)
+            self.assertIn("line 1", r2.stderr)
+            self.assertIn("Syntax error", r2.stderr)
+            self.assertIn("No existing installation was modified", r2.stderr)
+            self.assertNotIn("Traceback", r2.stderr)
             self.assertEqual((target / "scripts" / "updates.py").read_bytes(), good_updates_bytes)
 
     def test_piped_progress_header_completion_backup_and_uninstall(self) -> None:
@@ -1268,13 +1274,13 @@ class TestPowerShellInstaller(unittest.TestCase):
             import re
             clean_out = re.sub(r"\x1b\[[0-9;]*m", "", out)
             self.assertIn(
-                "Locating source...\n",
+                "Locating local source...\n",
                 clean_out,
                 f"Active progress line was not terminated with newline before error: {out!r}",
             )
             self.assertIn("Source path does not exist", clean_out)
 
-            # Python syntax-check failure at 80% also terminates progress bar before Traceback
+            # Python syntax-check failure at 80% terminates progress bar cleanly before actionable error
             bad_src = base / "bad-source"
             for rel in build_release.load_local_files():
                 dst = bad_src / rel
@@ -1290,10 +1296,91 @@ class TestPowerShellInstaller(unittest.TestCase):
             self.assertNotEqual(rc_py, 0, out_py)
             clean_py = re.sub(r"\x1b\[[0-9;]*m", "", out_py)
             self.assertIn(
-                "Checking Python 3.10+...\nTraceback",
+                "Checking Python 3.10+...\n",
                 clean_py,
-                f"Active 80% progress line was not terminated before Python stderr: {out_py!r}",
+                f"Active 80% progress line was not terminated before syntax error: {out_py!r}",
             )
+            self.assertIn("Error: Helper syntax check failed:", clean_py)
+            self.assertIn("scripts/updates.py", clean_py)
+            self.assertIn("line 1", clean_py)
+            self.assertIn("Syntax error", clean_py)
+            self.assertIn("No existing installation was modified", clean_py)
+            self.assertNotIn("Traceback", clean_py)
+
+    def test_python_missing_and_outdated_version_diagnostics(self) -> None:
+        import re
+        import stat
+
+        ps = self._ps_exe()
+        if not ps:
+            self.skipTest("PowerShell not available in this environment")
+
+        install_ps1 = ROOT / "install.ps1"
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            xdg = base / "xdg"
+
+            # 1. Python missing from PATH (piped)
+            empty_bin = base / "empty-bin"
+            empty_bin.mkdir()
+            r_missing = self._run_ps(
+                ps,
+                xdg,
+                "-Source",
+                str(ROOT),
+                "-Target",
+                str(base / "missing" / "study-plan"),
+                env_overrides={"PATH": str(empty_bin)},
+            )
+            self.assertEqual(r_missing.returncode, 0, r_missing.stdout + r_missing.stderr)
+            self.assertIn(
+                "Warning: Python 3.10+ not found. Install Python 3.10+ to run local helper scripts.",
+                r_missing.stderr,
+            )
+
+            # 2. Outdated Python (3.8.10) reports exact major.minor.patch version
+            if os.name == "nt":
+                old_py_bin = base / "old-py-bin"
+                old_py_bin.mkdir()
+                py_stub = old_py_bin / "python.cmd"
+                py_stub.write_text("@echo off\r\necho 3.8.10\r\nexit /b 1\r\n", encoding="utf-8")
+                r_old = self._run_ps(
+                    ps,
+                    xdg,
+                    "-Source",
+                    str(ROOT),
+                    "-Target",
+                    str(base / "outdated" / "study-plan"),
+                    env_overrides={"PATH": str(old_py_bin)},
+                )
+                self.assertEqual(r_old.returncode, 0, r_old.stdout + r_old.stderr)
+                self.assertIn(
+                    "Warning: Found Python 3.8.10, but Python 3.10+ is required for local helper scripts.",
+                    r_old.stderr,
+                )
+            else:
+                old_py_bin = base / "old-py-bin"
+                old_py_bin.mkdir()
+                py_stub = old_py_bin / "python3"
+                py_stub.write_text("#!/bin/sh\necho '3.8.10'\nexit 1\n", encoding="utf-8")
+                py_stub.chmod(py_stub.stat().st_mode | stat.S_IXUSR)
+                cmd_old = (
+                    f"& {self._ps_quote(str(install_ps1))} "
+                    f"-Source {self._ps_quote(str(ROOT))} "
+                    f"-Target {self._ps_quote(str(base / 'outdated' / 'study-plan'))}"
+                )
+                rc_old, out_old = self._run_ps_in_pty(
+                    ps,
+                    xdg,
+                    cmd_old,
+                    env_overrides={"PATH": str(old_py_bin)},
+                )
+                self.assertEqual(rc_old, 0, repr(out_old))
+                clean_old = re.sub(r"\x1b\[[0-9;]*m", "", out_old)
+                self.assertIn(
+                    "Checking Python 3.10+...\nWarning: Found Python 3.8.10, but Python 3.10+ is required for local helper scripts.",
+                    clean_old,
+                )
 
     def test_overlay_suppression_and_remote_and_fallback_checkpoints(self) -> None:
         ps = self._ps_exe()
@@ -1369,7 +1456,7 @@ class TestPowerShellInstaller(unittest.TestCase):
             )
             r2 = self._run_ps_command(ps, xdg, script_fb)
             self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
-            self.assertIn("Release ZIP not available", r2.stderr)
+            self.assertIn("Release ZIP unavailable", r2.stderr)
             self.assertEqual(self._extract_percentages(r2.stdout), [0, 20, 60, 80, 90, 100])
             self.assertNotIn("Verifying SHA-256", r2.stdout)
             self.assertIn("AFTER_PREF=Continue|Continue", r2.stdout)
@@ -1396,10 +1483,588 @@ class TestPowerShellInstaller(unittest.TestCase):
             )
             r3 = self._run_ps_command(ps, xdg, script_bad)
             self.assertEqual(r3.returncode, 0, r3.stdout + r3.stderr)
-            self.assertIn("SHA-256 mismatch", r3.stderr)
+            self.assertIn("SHA-256 checksum mismatch", r3.stderr)
+            self.assertNotIn("-SkipChecksum", r3.stderr)
             self.assertEqual(self._extract_percentages(r3.stdout), [0, 20, 40])
             self.assertIn("AFTER_PREF=Continue|Continue", r3.stdout)
             self.assertFalse(target_bad.exists())
+
+    def test_download_checksum_extract_and_unrecognized_target_diagnostics(self) -> None:
+        import hashlib
+        import re
+
+        ps = self._ps_exe()
+        if not ps:
+            self.skipTest("PowerShell not available in this environment")
+
+        install_ps1 = ROOT / "install.ps1"
+        version = (ROOT / "VERSION").read_text(encoding="utf-8").strip()
+        ref = f"v{version}"
+        zip_name = f"study-plan-{ref}.zip"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            xdg = base / "xdg"
+            backup_dir = base / "backups"
+            artifacts = build_release.build_release(base / "dist")
+            zip_path = artifacts["zip"]
+            actual_sha = hashlib.sha256(zip_path.read_bytes()).hexdigest()
+            wrong_sha = "0" * 64
+            bad_sums = base / "bad-SHA256SUMS.txt"
+            bad_sums.write_text(f"{wrong_sha}  {zip_name}\n", encoding="utf-8")
+            missing_entry_sums = base / "missing-entry-SHA256SUMS.txt"
+            missing_entry_sums.write_text(f"{actual_sha}  other-file.zip\n", encoding="utf-8")
+
+            def web_stub(body: str) -> str:
+                return (
+                    "$ErrorActionPreference = 'Stop'\n"
+                    "function Invoke-WebRequest {\n"
+                    "    param($Uri, $OutFile, [switch]$UseBasicParsing, $ErrorAction)\n"
+                    f"{body}\n"
+                    "}\n"
+                )
+
+            def run_stub(body: str, target: Path) -> subprocess.CompletedProcess[str]:
+                script = (
+                    web_stub(body)
+                    + f"& {self._ps_quote(str(install_ps1))} -Ref {self._ps_quote(ref)} "
+                    f"-Target {self._ps_quote(str(target))} -BackupDir {self._ps_quote(str(backup_dir))}\n"
+                )
+                return self._run_ps_command(ps, xdg, script)
+
+            def unwrap(text: str) -> str:
+                return re.sub(r"\r?\n[ \t]*\|[ \t]*", " ", re.sub(r"\x1b\[[0-9;]*m", "", text))
+
+            # 1. SHA256SUMS.txt download failure -> cause + SHA256SUMS.txt + -Ref + -SkipChecksum
+            r_sums_fail = run_stub(
+                "    if ($Uri -like '*SHA256SUMS.txt') {\n"
+                "        throw 'Response status code does not indicate success: 404 (Not Found).'\n"
+                "    }\n"
+                f"    Copy-Item -LiteralPath {self._ps_quote(str(zip_path))} -Destination $OutFile -Force",
+                base / "sums-fail" / "study-plan",
+            )
+            self.assertNotEqual(r_sums_fail.returncode, 0)
+            sums_fail_err = unwrap(r_sums_fail.stderr)
+            self.assertIn("Failed to download SHA256SUMS.txt from", sums_fail_err)
+            self.assertIn("404", sums_fail_err)
+            self.assertIn("-Ref", sums_fail_err)
+            self.assertIn("-SkipChecksum", sums_fail_err)
+            self.assertNotIn("..", sums_fail_err)
+
+            # 2. Missing checksum entry in SHA256SUMS.txt
+            r_sums_missing = run_stub(
+                "    if ($Uri -like '*SHA256SUMS.txt') {\n"
+                f"        Copy-Item -LiteralPath {self._ps_quote(str(missing_entry_sums))} -Destination $OutFile -Force\n"
+                "    } else {\n"
+                f"        Copy-Item -LiteralPath {self._ps_quote(str(zip_path))} -Destination $OutFile -Force\n"
+                "    }",
+                base / "sums-missing" / "study-plan",
+            )
+            self.assertNotEqual(r_sums_missing.returncode, 0)
+            sums_missing_err = unwrap(r_sums_missing.stderr)
+            self.assertIn(f"Checksum entry for {zip_name} is missing from SHA256SUMS.txt", sums_missing_err)
+            self.assertIn("-Ref", sums_missing_err)
+            self.assertIn("-SkipChecksum", sums_missing_err)
+
+            # 3. Release ZIP unavailable -> single clean warning -> source archive multi-line network error
+            r_dl_fail = run_stub(
+                "    if ($Uri -like '*releases/download/*') {\n"
+                "        throw 'Response status code does not indicate success: 404 (Not Found).'\n"
+                "    }\n"
+                "    throw \"No such host is known.`n(github.com:443).\"",
+                base / "dl-fail" / "study-plan",
+            )
+            self.assertNotEqual(r_dl_fail.returncode, 0)
+            dl_fail_err = unwrap(r_dl_fail.stderr)
+            self.assertIn("Release ZIP unavailable at", dl_fail_err)
+            self.assertIn("falling back to source tag archive.", dl_fail_err)
+            self.assertIn("Failed to download archive from", dl_fail_err)
+            self.assertIn("archive/refs/tags/", dl_fail_err)
+            self.assertIn("No such host is known. (github.com:443)", dl_fail_err)
+            self.assertIn("-Ref", dl_fail_err)
+            self.assertIn("-Source", dl_fail_err)
+            self.assertNotIn("..", dl_fail_err)
+
+            # 4. Partial file written before release ZIP failure still falls back cleanly
+            r_partial_fb = run_stub(
+                "    if ($Uri -like '*releases/download/*') {\n"
+                "        Set-Content -LiteralPath $OutFile -Value 'partial'\n"
+                "        throw 'Connection reset'\n"
+                "    }\n"
+                f"    Copy-Item -LiteralPath {self._ps_quote(str(zip_path))} -Destination $OutFile -Force",
+                base / "partial-fb" / "study-plan",
+            )
+            self.assertEqual(r_partial_fb.returncode, 0, r_partial_fb.stdout + r_partial_fb.stderr)
+            self.assertIn("Release ZIP unavailable at", r_partial_fb.stderr)
+
+            # 5. SHA-256 mismatch (via PTY on POSIX, piped on Windows) -> expected & actual, no -SkipChecksum
+            mm_body = (
+                "    if ($Uri -like '*SHA256SUMS.txt') {\n"
+                f"        Copy-Item -LiteralPath {self._ps_quote(str(bad_sums))} -Destination $OutFile -Force\n"
+                "    } else {\n"
+                f"        Copy-Item -LiteralPath {self._ps_quote(str(zip_path))} -Destination $OutFile -Force\n"
+                "    }"
+            )
+            mm_script = (
+                web_stub(mm_body)
+                + f"& {self._ps_quote(str(install_ps1))} -Ref {self._ps_quote(ref)} "
+                f"-Target {self._ps_quote(str(base / 'sums-mismatch' / 'study-plan'))} -BackupDir {self._ps_quote(str(backup_dir))}\n"
+            )
+            if os.name == "nt":
+                r_mm = self._run_ps_command(ps, xdg, mm_script)
+                self.assertNotEqual(r_mm.returncode, 0)
+                mm_text = unwrap(r_mm.stderr)
+            else:
+                rc_mm, out_mm = self._run_ps_in_pty(ps, xdg, mm_script)
+                self.assertNotEqual(rc_mm, 0, repr(out_mm))
+                clean_mm = re.sub(r"\x1b\[[0-9;]*m", "", out_mm)
+                self.assertRegex(clean_mm, r"Verifying SHA-256\.\.\.[ ]*\n")
+                mm_text = unwrap(clean_mm)
+            self.assertIn("SHA-256 checksum mismatch", mm_text)
+            self.assertIn(wrong_sha, mm_text)
+            self.assertIn(actual_sha, mm_text)
+            self.assertNotIn("-SkipChecksum", mm_text)
+
+            # 6. Corrupt local .zip extraction failure -> names archive + -Source manual hint
+            corrupt_zip = base / "corrupt.zip"
+            corrupt_zip.write_bytes(b"not a zip archive")
+            r_corrupt = self._run_ps(ps, xdg, "-Source", str(corrupt_zip), "-Target", str(base / "corrupt" / "study-plan"))
+            self.assertNotEqual(r_corrupt.returncode, 0)
+            corrupt_err = unwrap(r_corrupt.stderr)
+            self.assertIn("Error: Failed to extract", corrupt_err)
+            self.assertIn("corrupt.zip", corrupt_err)
+            self.assertIn("-Source", corrupt_err)
+            self.assertIn("manually", corrupt_err.lower())
+
+            # 7. Unrecognized existing target on install and uninstall
+            unrelated = base / "unrelated"
+            unrelated.mkdir()
+            (unrelated / "keep.txt").write_text("safe", encoding="utf-8")
+
+            r_install_unrec = self._run_ps(ps, xdg, "-Source", str(ROOT), "-Target", str(unrelated))
+            self.assertNotEqual(r_install_unrec.returncode, 0)
+            install_unrec_err = unwrap(r_install_unrec.stderr)
+            self.assertIn("-Force", install_unrec_err)
+            self.assertIn("-Target", install_unrec_err)
+            self.assertTrue((unrelated / "keep.txt").is_file())
+
+            r_uninstall_unrec = self._run_ps(ps, xdg, "-Uninstall", "-Target", str(unrelated))
+            self.assertNotEqual(r_uninstall_unrec.returncode, 0)
+            uninstall_unrec_err = unwrap(r_uninstall_unrec.stderr)
+            self.assertIn("-Target", uninstall_unrec_err)
+            self.assertIn("manually", uninstall_unrec_err.lower())
+            self.assertTrue((unrelated / "keep.txt").is_file())
+
+            # 8. Failed replacement after backup still reports where the backup was saved
+            fail_target = base / "fail-replace" / "study-plan"
+            fail_backups = base / "fail-replace-backups"
+            r_init = self._run_ps(ps, xdg, "-Source", str(ROOT), "-Target", str(fail_target), "-BackupDir", str(fail_backups))
+            self.assertEqual(r_init.returncode, 0, r_init.stdout + r_init.stderr)
+            fail_copy_script = (
+                "$ErrorActionPreference = 'Stop'\n"
+                "function Copy-Item {\n"
+                "    param([string]$LiteralPath, [string]$Destination, [switch]$Recurse, [switch]$Force)\n"
+                "    if ($Destination -eq " + self._ps_quote(str(fail_target)) + ") {\n"
+                "        throw 'simulated copy failure'\n"
+                "    }\n"
+                "    Microsoft.PowerShell.Management\\Copy-Item @PSBoundParameters\n"
+                "}\n"
+                f"& {self._ps_quote(str(install_ps1))} -Source {self._ps_quote(str(ROOT))} "
+                f"-Target {self._ps_quote(str(fail_target))} -BackupDir {self._ps_quote(str(fail_backups))}\n"
+            )
+            r_fail_rep = self._run_ps_command(ps, xdg, fail_copy_script)
+            self.assertNotEqual(r_fail_rep.returncode, 0)
+            saved_backups = list(fail_backups.iterdir())
+            self.assertEqual(len(saved_backups), 1)
+            self.assertIn(f"Backup saved to: {saved_backups[0]}", r_fail_rep.stderr)
+
+
+class TestCrossPlatformInstallerParity(unittest.TestCase):
+    @staticmethod
+    def _extract_milestones(text: str) -> list[tuple[int, str]]:
+        import re
+
+        milestones: list[tuple[int, str]] = []
+        for line in text.splitlines():
+            m = re.match(r"^(?:\[[#\-]+\]\s+)?(\d{1,3})%\s{2}(.+?)\s*$", line)
+            if m:
+                milestones.append((int(m.group(1)), m.group(2)))
+        return milestones
+
+    @staticmethod
+    def _unwrap_ps_stderr(text: str) -> str:
+        import re
+
+        clean = re.sub(r"\x1b\[[0-9;]*m", "", text)
+        return re.sub(r"\r?\n[ \t]*\|[ \t]*", " ", clean)
+
+    @unittest.skipIf(os.name == "nt" or shutil.which("bash") is None, "Cross-platform parity tests run on POSIX")
+    def test_stage_milestones_console_modes_backup_and_uninstall_parity(self) -> None:
+        ps = TestPowerShellInstaller._ps_exe()
+        if not ps:
+            self.skipTest("PowerShell not available in this environment")
+
+        ps_helper = TestPowerShellInstaller()
+        install_sh = ROOT / "install.sh"
+        install_ps1 = ROOT / "install.ps1"
+        version = (ROOT / "VERSION").read_text(encoding="utf-8").strip()
+        ref = f"v{version}"
+        expected_manifest_files = set(build_release.load_local_files()) | {".study-plan-install.json"}
+        expected_local_milestones = [
+            (0, "Starting..."),
+            (20, "Locating local source..."),
+            (60, "Extracting & staging..."),
+            (80, "Checking Python 3.10+..."),
+            (90, "Installing..."),
+            (100, f"Installed v{version}"),
+        ]
+        expected_remote_milestones = [
+            (0, "Starting..."),
+            (20, "Downloading release archive..."),
+            (40, "Verifying SHA-256..."),
+            (60, "Extracting & staging..."),
+            (80, "Checking Python 3.10+..."),
+            (90, "Installing..."),
+            (100, f"Installed v{version}"),
+        ]
+        done_line = TestPowerShellInstaller._DONE_LINE
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            xdg = base / "xdg"
+
+            # 1. Fresh piped local install -> identical header, milestones, Done!, and installed file list
+            sh_target = base / "sh" / "study-plan"
+            ps_target = base / "ps" / "study-plan"
+            sh_backups = base / "sh-backups"
+            ps_backups = base / "ps-backups"
+
+            r_sh = subprocess.run(
+                ["bash", str(install_sh), "--source", str(ROOT), "--target", str(sh_target), "--backup-dir", str(sh_backups)],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            )
+            r_ps = ps_helper._run_ps(ps, xdg, "-Source", str(ROOT), "-Target", str(ps_target), "-BackupDir", str(ps_backups))
+
+            self.assertEqual(r_sh.returncode, r_ps.returncode)
+            self.assertEqual(r_sh.returncode, 0, r_sh.stderr + r_ps.stderr)
+            self.assertEqual(r_sh.stdout.splitlines()[0], "study-plan installer (local)")
+            self.assertEqual(r_ps.stdout.splitlines()[0], "study-plan installer (local)")
+            self.assertEqual(self._extract_milestones(r_sh.stdout), expected_local_milestones)
+            self.assertEqual(self._extract_milestones(r_ps.stdout), expected_local_milestones)
+            self.assertEqual(r_sh.stdout.splitlines()[-1], done_line)
+            self.assertEqual(r_ps.stdout.splitlines()[-1], done_line)
+            self.assertNotIn("\r", r_sh.stdout)
+            self.assertNotIn("\r", r_ps.stdout)
+            self.assertNotIn("Backup saved to:", r_sh.stdout)
+            self.assertNotIn("Backup saved to:", r_ps.stdout)
+
+            sh_files = {p.relative_to(sh_target).as_posix() for p in sh_target.rglob("*") if p.is_file()}
+            ps_files = {p.relative_to(ps_target).as_posix() for p in ps_target.rglob("*") if p.is_file()}
+            self.assertEqual(sh_files, expected_manifest_files)
+            self.assertEqual(ps_files, expected_manifest_files)
+
+            # 2. Update install -> identical Done! + Backup saved to: trailer
+            r_sh_up = subprocess.run(
+                ["bash", str(install_sh), "--source", str(ROOT), "--target", str(sh_target), "--backup-dir", str(sh_backups)],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            )
+            r_ps_up = ps_helper._run_ps(ps, xdg, "-Source", str(ROOT), "-Target", str(ps_target), "-BackupDir", str(ps_backups))
+            self.assertEqual(r_sh_up.returncode, 0, r_sh_up.stderr)
+            self.assertEqual(r_ps_up.returncode, 0, r_ps_up.stderr)
+            self.assertEqual(r_sh_up.stdout.splitlines()[-2], done_line)
+            self.assertEqual(r_ps_up.stdout.splitlines()[-2], done_line)
+            self.assertTrue(r_sh_up.stdout.splitlines()[-1].startswith("Backup saved to: "))
+            self.assertTrue(r_ps_up.stdout.splitlines()[-1].startswith("Backup saved to: "))
+
+            # 3. Uninstall & idempotent uninstall -> concise identical wording, zero milestones
+            r_sh_un = subprocess.run(
+                ["bash", str(install_sh), "--uninstall", "--target", str(sh_target), "--backup-dir", str(sh_backups)],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            )
+            r_ps_un = ps_helper._run_ps(ps, xdg, "-Uninstall", "-Target", str(ps_target), "-BackupDir", str(ps_backups))
+            self.assertEqual(r_sh_un.returncode, 0, r_sh_un.stderr)
+            self.assertEqual(r_ps_un.returncode, 0, r_ps_un.stderr)
+            self.assertEqual(self._extract_milestones(r_sh_un.stdout), [])
+            self.assertEqual(self._extract_milestones(r_ps_un.stdout), [])
+            self.assertIn("Backup saved to: ", r_sh_un.stdout)
+            self.assertIn("Backup saved to: ", r_ps_un.stdout)
+            self.assertIn(f"Uninstalled study-plan from: {sh_target}", r_sh_un.stdout)
+            self.assertIn(f"Uninstalled study-plan from: {ps_target}", r_ps_un.stdout)
+
+            r_sh_noop = subprocess.run(
+                ["bash", str(install_sh), "--uninstall", "--target", str(sh_target)],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            )
+            r_ps_noop = ps_helper._run_ps(ps, xdg, "-Uninstall", "-Target", str(ps_target))
+            self.assertEqual(r_sh_noop.returncode, 0)
+            self.assertEqual(r_ps_noop.returncode, 0)
+            self.assertIn(f"Nothing to uninstall: '{sh_target}' does not exist.", r_sh_noop.stdout)
+            self.assertIn(f"Nothing to uninstall: '{ps_target}' does not exist.", r_ps_noop.stdout)
+
+            # 4. Remote release ZIP -> identical 6-stage milestones across both installers
+            import shlex
+            import stat
+
+            artifacts = build_release.build_release(base / "dist")
+            zip_path = artifacts["zip"]
+            sums_path = artifacts["checksums"]
+            stub_bin = base / "stub-bin"
+            stub_bin.mkdir()
+            curl_stub = stub_bin / "curl"
+            curl_stub.write_text(
+                "#!/usr/bin/env bash\n"
+                "set -euo pipefail\n"
+                'url=""; out=""\n'
+                'while [ "$#" -gt 0 ]; do\n'
+                '  case "$1" in\n'
+                '    -o) out="$2"; shift 2 ;;\n'
+                '    http://*|https://*) url="$1"; shift ;;\n'
+                '    --retry|--connect-timeout) shift 2 ;;\n'
+                '    *) shift ;;\n'
+                '  esac\n'
+                'done\n'
+                'case "$url" in\n'
+                f'  *.zip) cp {shlex.quote(str(zip_path))} "$out" ;;\n'
+                f'  *SHA256SUMS.txt) cp {shlex.quote(str(sums_path))} "$out" ;;\n'
+                '  *) exit 22 ;;\n'
+                'esac\n',
+                encoding="utf-8",
+            )
+            curl_stub.chmod(curl_stub.stat().st_mode | stat.S_IXUSR)
+            sh_remote_env = dict(os.environ)
+            sh_remote_env["PATH"] = f"{stub_bin}:{sh_remote_env.get('PATH', '')}"
+            r_sh_rem = subprocess.run(
+                ["bash", str(install_sh), "--ref", ref, "--target", str(base / "sh-rem" / "study-plan")],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                env=sh_remote_env,
+            )
+            ps_rem_script = (
+                "$ErrorActionPreference = 'Stop'\n"
+                "function Invoke-WebRequest {\n"
+                "    param($Uri, $OutFile, [switch]$UseBasicParsing, $ErrorAction)\n"
+                "    if ($Uri -like '*SHA256SUMS.txt') {\n"
+                f"        Copy-Item -LiteralPath {ps_helper._ps_quote(str(sums_path))} -Destination $OutFile -Force\n"
+                "    } else {\n"
+                f"        Copy-Item -LiteralPath {ps_helper._ps_quote(str(zip_path))} -Destination $OutFile -Force\n"
+                "    }\n"
+                "}\n"
+                f"& {ps_helper._ps_quote(str(install_ps1))} -Ref {ps_helper._ps_quote(ref)} "
+                f"-Target {ps_helper._ps_quote(str(base / 'ps-rem' / 'study-plan'))}\n"
+            )
+            r_ps_rem = ps_helper._run_ps_command(ps, xdg, ps_rem_script)
+            self.assertEqual(r_sh_rem.returncode, 0, r_sh_rem.stderr)
+            self.assertEqual(r_ps_rem.returncode, 0, r_ps_rem.stderr)
+            self.assertEqual(r_sh_rem.stdout.splitlines()[0], f"study-plan installer ({ref})")
+            self.assertEqual(r_ps_rem.stdout.splitlines()[0], f"study-plan installer ({ref})")
+            self.assertEqual(self._extract_milestones(r_sh_rem.stdout), expected_remote_milestones)
+            self.assertEqual(self._extract_milestones(r_ps_rem.stdout), expected_remote_milestones)
+
+            # 5. Console-mode parity: UTF-8 TTY, ASCII TTY, and NO_COLOR=1
+            sh_utf8_rc, sh_utf8 = TestBashInstaller._run_in_pty(
+                ["bash", str(install_sh), "--source", str(ROOT), "--target", str(base / "sh-utf8" / "study-plan")],
+                TestBashInstaller._utf8_tty_env(),
+            )
+            ps_utf8_rc, ps_utf8 = ps_helper._run_ps_in_pty(
+                ps,
+                xdg,
+                f"& {ps_helper._ps_quote(str(install_ps1))} -Source {ps_helper._ps_quote(str(ROOT))} -Target {ps_helper._ps_quote(str(base / 'ps-utf8' / 'study-plan'))}",
+            )
+            self.assertEqual((sh_utf8_rc, ps_utf8_rc), (0, 0))
+            for out in (sh_utf8, ps_utf8):
+                self.assertIn("\u2588", out)
+                self.assertIn("\u2591", out)
+                self.assertIn("\r", out)
+
+            sh_ascii_rc, sh_ascii = TestBashInstaller._run_in_pty(
+                ["bash", str(install_sh), "--source", str(ROOT), "--target", str(base / "sh-ascii" / "study-plan")],
+                TestBashInstaller._utf8_tty_env({"LC_ALL": "C", "LC_CTYPE": "C", "LANG": "C", "TERM": "xterm"}),
+            )
+            ps_ascii_rc, ps_ascii = ps_helper._run_ps_in_pty(
+                ps,
+                xdg,
+                f"[Console]::OutputEncoding = [System.Text.Encoding]::ASCII; & {ps_helper._ps_quote(str(install_ps1))} -Source {ps_helper._ps_quote(str(ROOT))} -Target {ps_helper._ps_quote(str(base / 'ps-ascii' / 'study-plan'))}",
+            )
+            self.assertEqual((sh_ascii_rc, ps_ascii_rc), (0, 0))
+            for out in (sh_ascii, ps_ascii):
+                self.assertNotIn("\u2588", out)
+                self.assertNotIn("\u2591", out)
+                self.assertIn("[##", out)
+                self.assertIn("\r", out)
+
+            sh_nc_rc, sh_nc = TestBashInstaller._run_in_pty(
+                ["bash", str(install_sh), "--source", str(ROOT), "--target", str(base / "sh-nc" / "study-plan")],
+                TestBashInstaller._utf8_tty_env({"NO_COLOR": "1"}),
+            )
+            ps_nc_rc, ps_nc = ps_helper._run_ps_in_pty(
+                ps,
+                xdg,
+                f"& {ps_helper._ps_quote(str(install_ps1))} -Source {ps_helper._ps_quote(str(ROOT))} -Target {ps_helper._ps_quote(str(base / 'ps-nc' / 'study-plan'))}",
+                env_overrides={"NO_COLOR": "1"},
+            )
+            self.assertEqual((sh_nc_rc, ps_nc_rc), (0, 0))
+            for out in (sh_nc, ps_nc):
+                self.assertNotIn("\u2588", out)
+                self.assertNotIn("\u2591", out)
+                self.assertNotIn("\r", out)
+
+    @unittest.skipIf(os.name == "nt" or shutil.which("bash") is None, "Cross-platform parity tests run on POSIX")
+    def test_diagnostic_phrasing_and_exit_code_parity(self) -> None:
+        import stat
+
+        ps = TestPowerShellInstaller._ps_exe()
+        if not ps:
+            self.skipTest("PowerShell not available in this environment")
+
+        ps_helper = TestPowerShellInstaller()
+        install_sh = ROOT / "install.sh"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            xdg = base / "xdg"
+
+            # 1. Missing Python exact warning wording
+            no_py_bin = TestBashInstaller._make_restricted_bin(
+                base / "no-py-bin",
+                ("bash", "dirname", "basename", "date", "mktemp", "mkdir", "cp", "mv", "rm", "tr", "cat", "grep"),
+            )
+            r_sh_no_py = subprocess.run(
+                ["bash", str(install_sh), "--source", str(ROOT), "--target", str(base / "sh-no-py" / "study-plan")],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                env=TestBashInstaller._utf8_tty_env({"PATH": str(no_py_bin)}),
+            )
+            r_ps_no_py = ps_helper._run_ps(
+                ps,
+                xdg,
+                "-Source",
+                str(ROOT),
+                "-Target",
+                str(base / "ps-no-py" / "study-plan"),
+                env_overrides={"PATH": str(no_py_bin)},
+            )
+            expected_missing_warn = "Warning: Python 3.10+ not found. Install Python 3.10+ to run local helper scripts."
+            self.assertEqual((r_sh_no_py.returncode, r_ps_no_py.returncode), (0, 0))
+            self.assertIn(expected_missing_warn, r_sh_no_py.stderr)
+            self.assertIn(expected_missing_warn, r_ps_no_py.stderr)
+
+            # 2. Outdated Python exact version warning wording
+            old_py_bin = base / "old-py-bin"
+            old_py_bin.mkdir()
+            py_stub = old_py_bin / "python3"
+            py_stub.write_text("#!/bin/sh\necho '3.8.10'\nexit 1\n", encoding="utf-8")
+            py_stub.chmod(py_stub.stat().st_mode | stat.S_IXUSR)
+            r_sh_old = subprocess.run(
+                ["bash", str(install_sh), "--source", str(ROOT), "--target", str(base / "sh-old-py" / "study-plan")],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                env=TestBashInstaller._utf8_tty_env({"PATH": f"{old_py_bin}:{os.environ.get('PATH', '')}"}),
+            )
+            r_ps_old = ps_helper._run_ps(
+                ps,
+                xdg,
+                "-Source",
+                str(ROOT),
+                "-Target",
+                str(base / "ps-old-py" / "study-plan"),
+                env_overrides={"PATH": str(old_py_bin)},
+            )
+            expected_old_warn = "Warning: Found Python 3.8.10, but Python 3.10+ is required for local helper scripts."
+            self.assertEqual((r_sh_old.returncode, r_ps_old.returncode), (0, 0))
+            self.assertIn(expected_old_warn, r_sh_old.stderr)
+            self.assertIn(expected_old_warn, r_ps_old.stderr)
+
+            # 3. Broken helper syntax check parity
+            bad_src = base / "bad-src"
+            for rel in build_release.load_local_files():
+                dst = bad_src / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(ROOT / rel, dst)
+            (bad_src / "scripts" / "updates.py").write_text("def broken(:\n    pass\n", encoding="utf-8")
+            r_sh_syn = subprocess.run(
+                ["bash", str(install_sh), "--source", str(bad_src), "--target", str(base / "sh-syn" / "study-plan")],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            )
+            r_ps_syn = ps_helper._run_ps(ps, xdg, "-Source", str(bad_src), "-Target", str(base / "ps-syn" / "study-plan"))
+            self.assertNotEqual(r_sh_syn.returncode, 0)
+            self.assertNotEqual(r_ps_syn.returncode, 0)
+            sh_syn_err = r_sh_syn.stderr
+            ps_syn_err = self._unwrap_ps_stderr(r_ps_syn.stderr)
+            for phrase in (
+                "Error: Helper syntax check failed:",
+                "Syntax error in scripts/updates.py (line 1):",
+                "No existing installation was modified",
+            ):
+                self.assertIn(phrase, sh_syn_err)
+                self.assertIn(phrase, ps_syn_err)
+            self.assertNotIn("Traceback", sh_syn_err)
+            self.assertNotIn("Traceback", ps_syn_err)
+
+            # 4. Unrecognized target on install & uninstall, missing source, and unsafe root
+            unrelated = base / "unrelated"
+            unrelated.mkdir()
+            (unrelated / "keep.txt").write_text("safe", encoding="utf-8")
+
+            r_sh_unrec_in = subprocess.run(
+                ["bash", str(install_sh), "--source", str(ROOT), "--target", str(unrelated)],
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+            )
+            r_ps_unrec_in = ps_helper._run_ps(ps, xdg, "-Source", str(ROOT), "-Target", str(unrelated))
+            self.assertEqual(r_sh_unrec_in.returncode, r_ps_unrec_in.returncode)
+            self.assertIn("--force", r_sh_unrec_in.stderr)
+            self.assertIn("--target", r_sh_unrec_in.stderr)
+            ps_unrec_in = self._unwrap_ps_stderr(r_ps_unrec_in.stderr)
+            self.assertIn("-Force", ps_unrec_in)
+            self.assertIn("-Target", ps_unrec_in)
+
+            r_sh_unrec_un = subprocess.run(
+                ["bash", str(install_sh), "--uninstall", "--target", str(unrelated)],
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+            )
+            r_ps_unrec_un = ps_helper._run_ps(ps, xdg, "-Uninstall", "-Target", str(unrelated))
+            self.assertEqual(r_sh_unrec_un.returncode, r_ps_unrec_un.returncode)
+            self.assertIn("Check --target or remove the directory manually if intended.", r_sh_unrec_un.stderr)
+            self.assertIn("Check -Target or remove the directory manually if intended.", self._unwrap_ps_stderr(r_ps_unrec_un.stderr))
+
+            missing_src = base / "no-such-source"
+            r_sh_miss = subprocess.run(
+                ["bash", str(install_sh), "--source", str(missing_src), "--target", str(base / "miss-sh")],
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+            )
+            r_ps_miss = ps_helper._run_ps(ps, xdg, "-Source", str(missing_src), "-Target", str(base / "miss-ps"))
+            self.assertEqual(r_sh_miss.returncode, r_ps_miss.returncode)
+            self.assertIn("Source path does not exist:", r_sh_miss.stderr)
+            self.assertIn("Source path does not exist:", self._unwrap_ps_stderr(r_ps_miss.stderr))
+
+            r_sh_root = subprocess.run(
+                ["bash", str(install_sh), "--uninstall", "--target", "/"],
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+            )
+            r_ps_root = ps_helper._run_ps(ps, xdg, "-Uninstall", "-Target", "/")
+            self.assertEqual(r_sh_root.returncode, r_ps_root.returncode)
+            self.assertIn("Refusing unsafe target path:", r_sh_root.stderr)
+            self.assertIn("Refusing unsafe target path:", self._unwrap_ps_stderr(r_ps_root.stderr))
 
 
 if __name__ == "__main__":
