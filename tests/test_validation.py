@@ -1155,86 +1155,128 @@ class TestValidationAndRelease(unittest.TestCase):
                     self.assertIn(f"Missing tracked contributor agent doc: {rel}", res_disk.stderr)
 
             # 3. Removing /writing-for-agents, narrowing scope, or dropping update trigger from AGENTS.md fails audit.
-            policy_mutations = (
+            doc_hdr = "## Documentation standard\n\n"
+            lead = "- **Agent-consumed documents:** "
+            policy_core = (
+                "Apply `/writing-for-agents` when creating or updating "
+                "any agent-consumed document, regardless of file extension"
+            )
+            policy_mutations: tuple[tuple[str, object], ...] = (
                 ("missing-skill", lambda s: s.replace("/writing-for-agents", "style guide")),
                 ("missing-target", lambda s: re.sub(r"any agent-consumed document", "README files", s, flags=re.I)),
                 (
                     "missing-extension-scope",
-                    lambda s: re.sub(
-                        r",?\s*regardless of (?:the )?file extension",
-                        " in Markdown files",
-                        s,
-                        flags=re.I,
-                    ),
+                    lambda s: re.sub(r",?\s*regardless of (?:the )?file extension", " in Markdown files", s, flags=re.I),
                 ),
-                (
-                    "missing-update-verb",
-                    lambda s: re.sub(r"(?:creating|writing) or updating", "reading", s, flags=re.I),
-                ),
+                ("missing-update-verb", lambda s: re.sub(r"(?:creating|writing) or updating", "reading", s, flags=re.I)),
                 (
                     "split-across-unrelated-bullets",
-                    lambda _s: (
-                        "## Documentation standard\n\n"
-                        "- Apply `/writing-for-agents` to docs.\n"
-                        "- Note: this applies to any agent-consumed document, regardless of file extension, when creating or updating.\n"
-                    ),
+                    "- Apply `/writing-for-agents` to docs.\n"
+                    "- Note: this applies to any agent-consumed document, regardless of file extension, when creating or updating.\n",
                 ),
-                (
-                    "negated-policy",
-                    lambda _s: (
-                        "## Documentation standard\n\n"
-                        "- Do NOT apply `/writing-for-agents` when creating or updating "
-                        "any agent-consumed document, regardless of file extension.\n"
-                    ),
-                ),
+                ("negated-policy", f"- Do NOT {policy_core[0].lower()}{policy_core[1:]}.\n"),
                 (
                     "negated-extension-scope",
-                    lambda _s: (
-                        "## Documentation standard\n\n"
-                        "- Apply `/writing-for-agents` when creating or updating "
-                        "any agent-consumed document only in Markdown, not regardless of file extension.\n"
-                    ),
+                    "- Apply `/writing-for-agents` when creating or updating "
+                    "any agent-consumed document only in Markdown, not regardless of file extension.\n",
                 ),
-                (
-                    "html-commented-policy",
-                    lambda _s: (
-                        "## Documentation standard\n\n"
-                        "<!-- Apply `/writing-for-agents` when creating or updating "
-                        "any agent-consumed document, regardless of file extension. -->\n"
-                    ),
-                ),
-                (
-                    "fenced-block-policy",
-                    lambda _s: (
-                        "## Documentation standard\n\n"
-                        "```md\n"
-                        "Apply `/writing-for-agents` when creating or updating "
-                        "any agent-consumed document, regardless of file extension.\n"
-                        "```\n"
-                    ),
-                ),
+                ("html-commented-policy", f"<!-- {policy_core}. -->\n"),
+                ("fenced-block-policy", f"```md\n{policy_core}.\n```\n"),
                 (
                     "negated-then-split-sentence",
-                    lambda _s: (
-                        "## Documentation standard\n\n"
-                        "Never use `/writing-for-agents`.\n"
-                        "Check docs when creating or updating any agent-consumed document regardless of file extension.\n"
-                    ),
+                    "Never use `/writing-for-agents`.\n"
+                    "Check docs when creating or updating any agent-consumed document regardless of file extension.\n",
                 ),
+                ("optionally-apply", f"- Optionally {policy_core[0].lower()}{policy_core[1:]}.\n"),
+                ("skip-policy", f"- Skip {policy_core.removeprefix('Apply ')}.\n"),
+                ("trailing-except-yaml", f"- {policy_core}, except for YAML files.\n"),
+                ("trailing-not-required", f"- {policy_core}, or is not required.\n"),
+                ("skill-suffix-legacy", f"- {policy_core.replace('/writing-for-agents', '/writing-for-agents-legacy')}.\n"),
+                ("fence-indented-2-spaces", f"  ```md\n  {policy_core}.\n  ```\n"),
+                ("fence-indented-3-spaces-tilde", f"   ~~~md\n   {policy_core}.\n   ~~~\n"),
+                ("nested-4-tick-fence", f"````md\n```md\nexample\n```\n{policy_core}.\n````\n"),
+                ("indented-code-block", f"    {policy_core}.\n"),
+                ("indented-code-after-heading", f"## Documentation standard\n    {policy_core}.\n"),
+                ("indented-code-after-bullet-blank", f"- Example:\n\n    {policy_core}.\n"),
+                ("curly-dont-apply", f"- Don\u2019t {policy_core[0].lower()}{policy_core[1:]}.\n"),
+                ("discouraged-policy", f"- {policy_core}, is discouraged.\n"),
+                ("question-policy", f"- Should we {policy_core[0].lower()}{policy_core[1:]}?\n"),
+                ("imperative-question-policy", f"- {policy_core}?\n"),
+                ("exception-inside-example", f"- {policy_core} (including non-Markdown files except YAML).\n"),
+                ("carveout-not-yaml", f"- {policy_core} (including non-Markdown files, not YAML).\n"),
+                ("carveout-markdown-only", f"- {policy_core} (including Markdown only).\n"),
+                ("carveout-omitting-yaml", f"- {policy_core} (including non-Markdown files, omitting YAML).\n"),
+                ("carveout-without-openai-yaml", f"- {policy_core} (such as foo.md without agents/openai.yaml).\n"),
+                ("carveout-skip-yaml", f"- {policy_core} (including non-Markdown files, skip YAML).\n"),
+                ("carveout-outside-agents", f"- {policy_core} (e.g. foo.md, outside agents/).\n"),
+                ("repeated-dots-path", f"- {policy_core} (including agents/openai..yaml).\n"),
+                ("repeated-dots-filename", f"- {policy_core} (e.g. foo..md).\n"),
+                ("unpaired-backtick-path", f"- {policy_core} (including `agents/openai.yaml).\n"),
             )
-            for label, mutate in policy_mutations:
+            expected_policy_err = (
+                "AGENTS.md: must explicitly require /writing-for-agents when creating or updating "
+                "any agent-consumed document regardless of file extension"
+            )
+            for label, spec in policy_mutations:
                 with self.subTest(policy_mutation=label):
                     repo = base / f"policy-{label}"
                     self._copy_tracked_repo(repo)
                     agents_path = repo / "AGENTS.md"
                     original = agents_path.read_text(encoding="utf-8")
-                    mutated = mutate(original)
+                    if callable(spec):
+                        mutated = spec(original)
+                    elif spec.startswith("## "):
+                        mutated = spec
+                    else:
+                        mutated = doc_hdr + spec
                     self.assertNotEqual(mutated, original, f"Mutation {label} did not alter AGENTS.md")
                     agents_path.write_text(mutated, encoding="utf-8")
                     res = self._run_repo_audit(repo)
                     self.assertNotEqual(res.returncode, 0, f"AGENTS.md mutation ({label}) must fail audit")
-                    self.assertIn("AGENTS.md", res.stderr)
-                    self.assertIn("/writing-for-agents", res.stderr)
+                    self.assertIn(expected_policy_err, res.stderr)
+
+            valid_prefix = f"{lead}Apply `/writing-for-agents` whenever creating or updating any agent-consumed document"
+            valid_policies = (
+                ("yaml-before-scope", f"{valid_prefix} (including `agents/openai.yaml`), regardless of file extension.\n"),
+                ("not-only-markdown", f"{valid_prefix} (not only Markdown), regardless of file extension.\n"),
+                (
+                    "yaml-and-not-only-markdown",
+                    f"{valid_prefix} (`agents/openai.yaml`, not only Markdown files), regardless of file extension.\n",
+                ),
+                (
+                    "policy-after-nested-4-tick-fence",
+                    f"````md\n```md\nExample only.\n```\n````\n\n{valid_prefix}, regardless of file extension.\n",
+                ),
+                (
+                    "policy-with-inline-html-comment",
+                    f"{lead}Apply `/writing-for-agents` <!-- policy --> whenever creating or updating "
+                    "any agent-consumed document, regardless of file extension.\n",
+                ),
+                ("eg-yaml-before-scope", f"{valid_prefix} (e.g. agents/openai.yaml), regardless of file extension.\n"),
+                ("comma-eg-yaml-before-scope", f"{valid_prefix}, e.g. agents/openai.yaml, regardless of file extension.\n"),
+                (
+                    "non-markdown-metadata-and-prompts",
+                    f"{valid_prefix} in this repository, regardless of file extension "
+                    "(including non-Markdown metadata such as `agents/openai.yaml` and standalone prompts).\n",
+                ),
+                (
+                    "non-markdown-files-multi-path",
+                    f"{valid_prefix} (including non-Markdown files such as `agents/openai.yaml` and `prompts/review.txt`), "
+                    "regardless of file extension.\n",
+                ),
+                ("hidden-dir-path", f"{valid_prefix} (e.g. `.github/workflows/ci.yml`), regardless of file extension.\n"),
+                (
+                    "indented-code-unclosed-html-comment",
+                    f"    <!-- example opener\n\n{valid_prefix}, regardless of file extension.\n",
+                ),
+            )
+            for label, body in valid_policies:
+                with self.subTest(valid_policy=label):
+                    repo = base / f"valid-policy-{label}"
+                    self._copy_tracked_repo(repo)
+                    (repo / "AGENTS.md").write_text(doc_hdr + body, encoding="utf-8")
+                    res = self._run_repo_audit(repo)
+                    self.assertEqual(res.returncode, 0, f"Valid AGENTS.md ({label}) failed:\n{res.stdout}{res.stderr}")
 
             # 4. Packaging a contributor doc in manifest 'files', dropping it from non_packaged.exact,
             #    or assigning a non-'documentation' category fails audit.
@@ -1288,42 +1330,101 @@ class TestValidationAndRelease(unittest.TestCase):
                     self._rewrite_checksum(bad_dist / "SHA256SUMS.txt", archive_path)
                     res_zip = self._run_repo_audit(baseline, bad_dist)
                     self.assertNotEqual(res_zip.returncode, 0, f"Leaking {leaked_rel} into {zip_key} must fail audit")
-                    self.assertIn(f"study-plan/{leaked_rel}", res_zip.stderr)
+                    self.assertIn(f"unexpected entries: study-plan/{leaked_rel}", res_zip.stderr)
 
-            # 6. Injecting contributor docs into install.sh or install.ps1 (array or direct copy) fails audit.
-            installer_leaks = (
-                ("install.sh", '  "SKILL.md"\n', '  "SKILL.md"\n  "AGENTS.md"\n', "AGENTS.md"),
-                ("install.sh", "\nexit 0\n", '\ncp "$PAYLOAD_SOURCE/AGENTS.md" "$STAGE_DIR/AGENTS.md"\nexit 0\n', "AGENTS.md"),
-                ("install.ps1", '    "SKILL.md",\n', '    "SKILL.md",\n    "CODING_STANDARDS.md",\n', "CODING_STANDARDS.md"),
-                ("install.ps1", "\n", '\nCopy-Item "docs\\agents\\domain.md" "$Dest"\n', "docs/agents/domain.md"),
+            # 6. Injecting contributor docs or docs/agents copies/globs into install.sh or install.ps1 fails audit
+            #    with the specific installer exclusion diagnostic (even when list parity also fails).
+            doc_diag = "contributor agent doc must not be referenced in installer: "
+            dir_diag = "contributor agent doc directory must not be referenced in installer: docs/agents"
+            installer_leaks: tuple[tuple[str, str, str | None, str, str], ...] = (
+                ("sh-array-entry", "install.sh", '  "SKILL.md"\n', '  "SKILL.md"\n  "AGENTS.md"\n', doc_diag + "AGENTS.md"),
+                ("sh-direct-copy", "install.sh", None, '\ncp "$PAYLOAD_SOURCE/AGENTS.md" "$STAGE_DIR/AGENTS.md"\n', doc_diag + "AGENTS.md"),
+                ("sh-docs-agents-dir", "install.sh", None, '\ncp -R "$PAYLOAD_SOURCE/docs/agents" "$STAGE_DIR/docs/agents"\n', dir_diag),
+                ("sh-docs-agents-glob", "install.sh", None, '\ncp "$PAYLOAD_SOURCE"/docs/agents/* "$STAGE_DIR/"\n', dir_diag),
+                ("sh-docs-agents-star", "install.sh", None, '\ncp -R "$PAYLOAD_SOURCE"/docs/agents* "$STAGE_DIR/"\n', dir_diag),
+                ("sh-docs-agents-star-slash", "install.sh", None, '\ncp "$PAYLOAD_SOURCE"/docs/agents*/* "$STAGE_DIR/"\n', dir_diag),
+                ("sh-docs-agents-doublestar", "install.sh", None, '\ncp -R "$PAYLOAD_SOURCE"/docs/agents** "$STAGE_DIR/"\n', dir_diag),
+                ("sh-doc-with-trailing-comment", "install.sh", None, '\ncp "$PAYLOAD_SOURCE/AGENTS.md" "$STAGE_DIR/AGENTS.md" # copy doc\n', doc_diag + "AGENTS.md"),
+                ("sh-quoted-hash-not-comment", "install.sh", None, '\necho "not a comment # AGENTS.md"\n', doc_diag + "AGENTS.md"),
+                ("sh-lowercase-doc", "install.sh", None, '\ncp "$PAYLOAD_SOURCE/agents.md" "$STAGE_DIR/agents.md"\n', doc_diag + "AGENTS.md"),
+                ("ps1-array-entry", "install.ps1", '    "SKILL.md",\n', '    "SKILL.md",\n    "CODING_STANDARDS.md",\n', doc_diag + "CODING_STANDARDS.md"),
+                ("ps1-direct-copy-backslash", "install.ps1", None, '\nCopy-Item "docs\\agents\\domain.md" "$Dest"\n', doc_diag + "docs/agents/domain.md"),
+                ("ps1-windows-upper-backslash", "install.ps1", None, '\nCopy-Item "DOCS\\AGENTS\\ISSUE-TRACKER.MD" "$Dest"\n', doc_diag + "docs/agents/issue-tracker.md"),
+                ("ps1-windows-lowercase", "install.ps1", None, '\nCopy-Item "$Source\\agents.md" "$Dest"\n', doc_diag + "AGENTS.md"),
+                ("ps1-docs-agents-dir", "install.ps1", None, '\nCopy-Item -LiteralPath "$Source\\docs\\agents" -Destination "$Dest" -Recurse\n', dir_diag),
+                ("ps1-docs-agents-glob", "install.ps1", None, '\nCopy-Item "$Source\\docs\\agents\\*" "$Dest" -Recurse\n', dir_diag),
+                ("ps1-docs-agents-star", "install.ps1", None, '\nCopy-Item "$Source\\docs\\agents*" "$Dest" -Recurse\n', dir_diag),
+                ("ps1-docs-agents-star-slash", "install.ps1", None, '\nCopy-Item "$Source\\docs\\agents*\\*" "$Dest" -Recurse\n', dir_diag),
+                ("ps1-docs-agents-doublestar", "install.ps1", None, '\nCopy-Item "$Source\\docs\\agents**" "$Dest" -Recurse\n', dir_diag),
+                ("ps1-unquoted-hash-bareword", "install.ps1", None, '\nCopy-Item foo#bar/AGENTS.md "$Dest"\n', doc_diag + "AGENTS.md"),
+                ("ps1-herestring-hash-leak", "install.ps1", None, '\n$Note = @"\n# AGENTS.md\n"@\n', doc_diag + "AGENTS.md"),
+                ("ps1-single-herestring-hash-leak", "install.ps1", None, "\n$Note = @'\n# AGENTS.md\n'@\n", doc_diag + "AGENTS.md"),
+                (
+                    "ps1-after-block-comment-and-trailing-slash",
+                    "install.ps1",
+                    None,
+                    '\n<#\nnote\n#>\nWrite-Output "ok"; <# skip #> Copy-Item "$Source\\docs\\agents\\" "$Dest" # copy\n',
+                    dir_diag,
+                ),
+                ("ps1-quoted-hash-not-comment", "install.ps1", None, '\nWrite-Output "not a comment # AGENTS.md"\n', doc_diag + "AGENTS.md"),
+                ("ps1-quoted-block-comment-not-comment", "install.ps1", None, '\nWrite-Output "literal <# AGENTS.md"\n', doc_diag + "AGENTS.md"),
             )
-            for idx, (inst_name, needle, replacement, leaked_rel) in enumerate(installer_leaks):
-                with self.subTest(installer_leak=inst_name, case=idx):
-                    inst_repo = base / f"inst-leak-{idx}"
+            for label, inst_name, anchor, replacement, expected_diag in installer_leaks:
+                with self.subTest(installer_leak=label):
+                    inst_repo = base / f"inst-leak-{label}"
                     self._copy_tracked_repo(inst_repo)
                     inst_path = inst_repo / inst_name
                     orig = inst_path.read_text(encoding="utf-8")
-                    if idx == 1 and needle not in orig:
-                        mutated = orig + '\ncp "$PAYLOAD_SOURCE/AGENTS.md" "$STAGE_DIR/AGENTS.md"\n'
-                    elif idx == 3:
-                        mutated = orig + '\nCopy-Item "docs\\agents\\domain.md" "$Dest"\n'
+                    if anchor is None:
+                        mutated = orig + replacement
                     else:
-                        self.assertIn(needle, orig, f"Expected anchor missing from {inst_name}")
-                        mutated = orig.replace(needle, replacement, 1)
+                        self.assertIn(anchor, orig, f"Expected anchor missing from {inst_name} ({label})")
+                        mutated = orig.replace(anchor, replacement, 1)
                     inst_path.write_text(mutated, encoding="utf-8")
                     res_inst = self._run_repo_audit(inst_repo)
-                    self.assertNotEqual(res_inst.returncode, 0, f"Leaking {leaked_rel} into {inst_name} must fail audit")
-                    self.assertIn(leaked_rel, res_inst.stderr)
+                    self.assertNotEqual(res_inst.returncode, 0, f"Installer leak ({label}) must fail audit")
+                    self.assertIn(f"{inst_name}:", res_inst.stderr)
+                    self.assertIn(expected_diag, res_inst.stderr)
+                    if label == "ps1-after-block-comment-and-trailing-slash":
+                        expected_line = len(orig.splitlines()) + 5
+                        self.assertIn(f"{inst_name}:{expected_line}: {expected_diag}", res_inst.stderr)
 
-            # 7. Untracked .scratch/AGENTS.md, installer comments, and wrapped AGENTS.md policy stay exempt/valid.
+            # 7. Untracked .scratch/AGENTS.md, comments/unrelated filenames in both installers, and wrapped AGENTS.md stay exempt.
             exempt_repo = base / "contrib-exempt"
             self._copy_tracked_repo(exempt_repo)
             scratch_agents = exempt_repo / ".scratch" / "AGENTS.md"
             scratch_agents.parent.mkdir(parents=True)
             scratch_agents.write_text("draft without policy\n", encoding="utf-8")
-            inst_comment = exempt_repo / "install.sh"
-            inst_comment.write_text(
-                inst_comment.read_text(encoding="utf-8") + "\n# Note: AGENTS.md is intentionally non-packaged.\n",
+            inst_sh = exempt_repo / "install.sh"
+            inst_sh.write_text(
+                inst_sh.read_text(encoding="utf-8")
+                + "\n# Note: AGENTS.md is intentionally non-packaged.\n"
+                + 'echo ok # Note: AGENTS.md and docs/agents/* are excluded.\n'
+                + 'echo "$PAYLOAD_SOURCE/SUBAGENTS.md"\n'
+                + 'echo "$PAYLOAD_SOURCE/mydocs/agents/note.md" "$PAYLOAD_SOURCE/docs/agents-extra/note.md"\n'
+                + 'echo "$PAYLOAD_SOURCE/docs/agents-extra" "$PAYLOAD_SOURCE/docs/agents?" "$PAYLOAD_SOURCE/docs/agents[1]"\n'
+                + 'echo "$PAYLOAD_SOURCE/docs/agents*?" "$PAYLOAD_SOURCE/docs/agents*[1]" "$PAYLOAD_SOURCE/docs/agents*-extra"\n'
+                + 'echo "$PAYLOAD_SOURCE/docs/agents*.md" "$PAYLOAD_SOURCE/mydocs/agents*" # docs/agents*\n',
+                encoding="utf-8",
+            )
+            inst_ps1 = exempt_repo / "install.ps1"
+            inst_ps1.write_text(
+                inst_ps1.read_text(encoding="utf-8")
+                + "\n# Note: CODING_STANDARDS.md is intentionally non-packaged.\n"
+                + 'Write-Output "ok" # Note: AGENTS.md and docs\\agents\\* are excluded.\n'
+                + 'Write-Output "ok"# AGENTS.md\n'
+                + "Write-Output 'ok'# AGENTS.md\n"
+                + '(Write-Output "ok")# AGENTS.md\n'
+                + 'if ($true) { Write-Output "ok" }# AGENTS.md\n'
+                + "<#\nAGENTS.md\ndocs\\agents\\domain.md\ndocs\\agents\\*\n#>\n"
+                + 'Write-Output "ok" <# AGENTS.md #>\n'
+                + '$SafeDouble = @"\nSUBAGENTS.md\n"@ # AGENTS.md\n'
+                + "$SafeSingle = @'\nSUBAGENTS.md\n'@# AGENTS.md\n"
+                + 'Write-Output "$Source\\SUBAGENTS.md"\n'
+                + 'Write-Output "$Source\\mydocs\\agents\\note.md" "$Source\\docs\\agents-extra\\note.md"\n'
+                + 'Write-Output "$Source\\docs\\agents-extra" "$Source\\docs\\agents?" "$Source\\docs\\agents[1]"\n'
+                + 'Write-Output "$Source\\docs\\agents*?" "$Source\\docs\\agents*[1]" "$Source\\docs\\agents*-extra"\n'
+                + 'Write-Output "$Source\\docs\\agents*.md" "$Source\\mydocs\\agents*" # docs\\agents*\n',
                 encoding="utf-8",
             )
             wrapped_agents = exempt_repo / "AGENTS.md"

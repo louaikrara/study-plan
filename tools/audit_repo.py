@@ -128,13 +128,43 @@ CONTRIBUTOR_AGENT_DOCS: tuple[str, ...] = (
     "docs/agents/domain.md",
     "docs/agents/issue-tracker.md",
 )
-AGENT_DOC_POLICY_SKILL = "/writing-for-agents"
-AGENT_DOC_POLICY_UPDATE_RE = re.compile(r"\bcreating\s+or\s+updating\b", re.I)
-AGENT_DOC_POLICY_TARGET_RE = re.compile(r"\bany\s+agent-consumed\s+document\b", re.I)
-AGENT_DOC_POLICY_SCOPE_RE = re.compile(r"\bregardless\s+of\s+file\s+extension\b", re.I)
-_MARKDOWN_UNIT_START_RE = re.compile(r"^(?:[-*+]\s|\d+\.\s|#{1,6}\s)")
-_HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.S)
-_FENCED_BLOCK_RE = re.compile(r"^(?:```|~~~).*?^(?:```|~~~)[ \t]*$", re.M | re.S)
+_CONTRIBUTOR_DOC_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
+    (rel, re.compile(rf"(?<![A-Za-z0-9_.-]){re.escape(rel)}(?![A-Za-z0-9_.-])", re.I))
+    for rel in CONTRIBUTOR_AGENT_DOCS
+)
+_CONTRIBUTOR_AGENTS_DIR_RE = re.compile(r"(?<![A-Za-z0-9_.-])docs/agents\**(?:/|$|[\s\"'`,);:}])", re.I)
+_POLICY_INTRO = r"(?:including|such\s+as|e\.g\.,?)"
+_POLICY_MARKDOWN = r"(?:`markdown`|markdown)"
+_POLICY_PATH_SEG = r"\.?[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*"
+_POLICY_PATH_TOKEN = (
+    rf"\.?[A-Za-z0-9_-]+(?:(?:\.[A-Za-z0-9_-]+)+(?:/{_POLICY_PATH_SEG})*"
+    rf"|(?:/{_POLICY_PATH_SEG})+)"
+)
+_POLICY_PATH = rf"(?:`{_POLICY_PATH_TOKEN}`|{_POLICY_PATH_TOKEN})"
+_POLICY_ITEM = (
+    rf"(?:not\s+(?:only|just)\s+(?:in\s+)?{_POLICY_MARKDOWN}(?:\s+files)?"
+    rf"|non-{_POLICY_MARKDOWN}\s+(?:files|metadata)(?:\s+(?:such\s+as|e\.g\.,?)\s+{_POLICY_PATH})?"
+    r"|standalone\s+prompts?"
+    rf"|{_POLICY_PATH})"
+)
+_POLICY_EXAMPLE = (
+    rf"\((?:{_POLICY_INTRO}\s+)?{_POLICY_ITEM}"
+    rf"(?:(?:\s*,\s*(?:and\s+)?|\s+and\s+){_POLICY_ITEM})*\)"
+)
+AGENT_DOC_POLICY_RE = re.compile(
+    r"^(?:(?:[-*+]|\d+\.)\s+)?"
+    r"(?:\*\*(?:Agent-consumed documents|Documentation(?: standard)?):\*\*\s+)?"
+    r"(?:always\s+)?apply\s+`?(?-i:/writing-for-agents)`?(?![A-Za-z0-9_/-])"
+    r"\s+when(?:ever)?\s+creating\s+or\s+updating\s+any\s+agent-consumed\s+document"
+    r"(?:\s+in\s+this\s+repository)?"
+    rf"(?:\s+{_POLICY_EXAMPLE}|\s*,\s*e\.g\.,?\s+{_POLICY_PATH})?"
+    r"(?:\s*,\s*|\s+)regardless\s+of\s+(?:the\s+)?file\s+extension"
+    rf"(?:\s+{_POLICY_EXAMPLE})?\.?$",
+    re.I,
+)
+_MARKDOWN_UNIT_START_RE = re.compile(r"^(?:[-*+]\s|\d+\.\s)")
+_MARKDOWN_HEADING_RE = re.compile(r"^#{1,6}(?:\s|$)")
+_FENCE_OPEN_RE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})(.*)$")
 _INSTALLER_NAMES: tuple[str, ...] = ("install.sh", "install.ps1")
 
 
@@ -696,44 +726,155 @@ def audit_license_consistency(root: Path, tracked_files: list[Path], errors: lis
                 errors.append(f"{rel}:{lineno}: {label}: {snippet}")
 
 
+def _strip_html_comments(line: str, in_comment: bool) -> tuple[str, bool, bool]:
+    out: list[str] = []
+    pos = 0
+    had_comment = in_comment
+    while pos < len(line):
+        marker = "-->" if in_comment else "<!--"
+        idx = line.find(marker, pos)
+        if idx == -1:
+            if not in_comment:
+                out.append(line[pos:])
+            break
+        if not in_comment:
+            out.append(line[pos:idx])
+            had_comment = True
+        pos = idx + len(marker)
+        in_comment = not in_comment
+    return "".join(out), in_comment, had_comment
+
+
 def _markdown_units(text: str) -> list[str]:
-    """Strip comments/fences and split Markdown into paragraph or list-item units."""
-    cleaned = _FENCED_BLOCK_RE.sub("", _HTML_COMMENT_RE.sub("", text))
+    """Strip comments, fences, and indented code blocks; return paragraph/list/heading units."""
     units: list[str] = []
     current: list[str] = []
-    for line in cleaned.splitlines():
+    fence_char: str | None = None
+    fence_len = 0
+    in_comment = False
+
+    def flush() -> None:
+        if current:
+            units.append(" ".join(" ".join(current).split()))
+            current.clear()
+
+    for raw_line in text.splitlines():
+        if fence_char is not None:
+            close = raw_line.rstrip(" \t")
+            lead = len(close) - len(close.lstrip(" "))
+            body = close[lead:]
+            if lead <= 3 and len(body) >= fence_len and body == fence_char * len(body):
+                fence_char, fence_len = None, 0
+            continue
+
+        if not in_comment and not current:
+            raw_expanded = raw_line.expandtabs(4)
+            if len(raw_expanded) - len(raw_expanded.lstrip(" ")) >= 4:
+                continue
+
+        line, in_comment, had_comment = _strip_html_comments(raw_line, in_comment)
         stripped = line.strip()
         if not stripped:
-            if current:
-                units.append(" ".join(current))
-                current = []
+            if not had_comment:
+                flush()
             continue
+
+        expanded = line.expandtabs(4)
+        if not current and len(expanded) - len(expanded.lstrip(" ")) >= 4:
+            continue
+
+        fence_match = _FENCE_OPEN_RE.match(line)
+        if fence_match:
+            marker, info = fence_match.group(1), fence_match.group(2)
+            if not (marker[0] == "`" and "`" in info):
+                flush()
+                fence_char, fence_len = marker[0], len(marker)
+                continue
+
+        if _MARKDOWN_HEADING_RE.match(stripped):
+            flush()
+            units.append(stripped)
+            continue
+
         if _MARKDOWN_UNIT_START_RE.match(stripped) and current:
-            units.append(" ".join(current))
-            current = [stripped]
-        else:
-            current.append(stripped)
-    if current:
-        units.append(" ".join(current))
+            flush()
+        current.append(stripped)
+
+    flush()
     return units
 
 
 def _has_affirmative_policy(unit: str) -> bool:
-    for sentence in re.split(r"[.;!]", unit):
-        skill_idx = sentence.find(AGENT_DOC_POLICY_SKILL)
-        if skill_idx == -1:
-            continue
-        if _CLAUSE_NEGATION_RE.search(sentence[:skill_idx]):
-            continue
-        if not (AGENT_DOC_POLICY_UPDATE_RE.search(sentence) and AGENT_DOC_POLICY_TARGET_RE.search(sentence)):
-            continue
-        scope_match = AGENT_DOC_POLICY_SCOPE_RE.search(sentence)
-        if scope_match is None:
-            continue
-        if _CLAUSE_NEGATION_RE.search(sentence[: scope_match.start()]):
-            continue
-        return True
-    return False
+    return AGENT_DOC_POLICY_RE.fullmatch(unit) is not None
+
+
+def _strip_installer_comments(text: str, is_powershell: bool) -> Iterator[tuple[int, str]]:
+    """Strip Bash line comments or PowerShell line/block comments outside quotes and here-strings."""
+    escape = "`" if is_powershell else "\\"
+    quote: str | None = None
+    in_block = False
+    here_quote: str | None = None
+
+    for lineno, raw_line in enumerate(text.splitlines(), start=1):
+        out: list[str] = []
+        i, n = 0, len(raw_line)
+        closed_quote = False
+        if here_quote is not None:
+            if not raw_line.startswith(here_quote + "@"):
+                yield lineno, raw_line
+                continue
+            out.append(raw_line[:2])
+            i, here_quote, closed_quote = 2, None, True
+
+        while i < n:
+            ch = raw_line[i]
+            nxt = raw_line[i + 1 : i + 2]
+            if in_block:
+                end = raw_line.find("#>", i)
+                if end == -1:
+                    break
+                in_block, i = False, end + 2
+                closed_quote = False
+                out.append(" ")
+                continue
+            if quote is not None:
+                if (quote == '"' and ch == escape and i + 1 < n) or (is_powershell and ch == quote and nxt == quote):
+                    out.append(raw_line[i : i + 2])
+                    i += 2
+                    continue
+                if ch == quote:
+                    quote = None
+                    closed_quote = is_powershell
+                out.append(ch)
+                i += 1
+                continue
+            if ch == escape and i + 1 < n:
+                out.append(raw_line[i : i + 2])
+                i += 2
+                closed_quote = False
+                continue
+            if is_powershell and ch == "@" and nxt in ('"', "'") and not raw_line[i + 2 :].strip():
+                out.append(raw_line[i:])
+                here_quote = nxt
+                break
+            if is_powershell and ch == "<" and nxt == "#":
+                in_block, i = True, i + 2
+                closed_quote = False
+                continue
+            if ch == "#" and (
+                i == 0
+                or closed_quote
+                or raw_line[i - 1] in " \t;|&("
+                or (is_powershell and raw_line[i - 1] in "{})")
+            ):
+                break
+            if ch in ('"', "'"):
+                quote = ch
+            closed_quote = False
+            out.append(ch)
+            i += 1
+
+        yield lineno, "".join(out)
 
 
 def audit_contributor_agent_docs(
@@ -772,16 +913,23 @@ def audit_contributor_agent_docs(
             installer_text = installer_path.read_text(encoding="utf-8")
         except UnicodeDecodeError:
             continue
-        for lineno, line in enumerate(installer_text.splitlines(), start=1):
-            stripped = line.lstrip()
-            if not stripped or stripped.startswith("#"):
+        is_powershell = installer_name.endswith(".ps1")
+        for lineno, line in _strip_installer_comments(installer_text, is_powershell=is_powershell):
+            if not line.strip():
                 continue
             normalized = line.replace("\\", "/")
-            for rel in CONTRIBUTOR_AGENT_DOCS:
-                if rel in normalized:
+            matched_agents_dir_doc = False
+            for rel, pattern in _CONTRIBUTOR_DOC_PATTERNS:
+                if pattern.search(normalized):
+                    if rel.startswith("docs/agents/"):
+                        matched_agents_dir_doc = True
                     errors.append(
                         f"{installer_name}:{lineno}: contributor agent doc must not be referenced in installer: {rel}"
                     )
+            if not matched_agents_dir_doc and _CONTRIBUTOR_AGENTS_DIR_RE.search(normalized):
+                errors.append(
+                    f"{installer_name}:{lineno}: contributor agent doc directory must not be referenced in installer: docs/agents"
+                )
 
     agents_path = root / "AGENTS.md"
     if "AGENTS.md" in tracked_rels and agents_path.is_file():
