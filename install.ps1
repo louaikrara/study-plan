@@ -243,7 +243,7 @@ function Expand-SkillArchive([string]$ArchivePath, [string]$DestinationPath, [st
         Expand-Archive -LiteralPath $ArchivePath -DestinationPath $DestinationPath -Force -ErrorAction Stop
     } catch {
         $Detail = Format-ErrorMessage $_
-        Fail "Failed to extract '$ArchivePath' ($Detail). Check that the archive is intact, or $Hint"
+        Fail "Failed to extract '$ArchivePath' ($Detail). $Hint"
     }
 }
 
@@ -468,7 +468,7 @@ try {
             if ($FullSource.ToLowerInvariant().EndsWith(".zip")) {
                 Write-ProgressStep -Percent 60 -Label "Extracting & staging..."
                 $ExtractDir = Join-Path $TempDir "extracted"
-                Expand-SkillArchive -ArchivePath $FullSource -DestinationPath $ExtractDir -Hint "extract it manually and re-run with -Source <extracted-dir>."
+                Expand-SkillArchive -ArchivePath $FullSource -DestinationPath $ExtractDir -Hint "Check that the archive is intact, or extract it manually and re-run with -Source <extracted-dir>."
                 $PayloadSource = Find-SkillRoot $ExtractDir
                 if (-not $PayloadSource) {
                     Fail "Archive '$FullSource' does not contain a valid study-plan skill."
@@ -531,7 +531,7 @@ try {
                     }
                 }
                 Write-ProgressStep -Percent 60 -Label "Extracting & staging..."
-                Expand-SkillArchive -ArchivePath $ZipPath -DestinationPath $ExtractDir -Hint "re-download the archive or extract it manually and re-run with -Source <extracted-dir>."
+                Expand-SkillArchive -ArchivePath $ZipPath -DestinationPath $ExtractDir -Hint "Re-download the archive or extract it manually and re-run with -Source <extracted-dir>."
                 $Downloaded = $true
             }
         }
@@ -551,7 +551,7 @@ try {
                 Fail "Failed to download archive from $ZipUrl ($Detail). Check your network connection and -Ref '$Ref', or download the release ZIP manually and re-run with -Source <path-to-zip>."
             }
             Write-ProgressStep -Percent 60 -Label "Extracting & staging..."
-            Expand-SkillArchive -ArchivePath $ZipPath -DestinationPath $ExtractDir -Hint "download the release ZIP manually and re-run with -Source <path-to-zip>."
+            Expand-SkillArchive -ArchivePath $ZipPath -DestinationPath $ExtractDir -Hint "Check that the archive is intact, or download the release ZIP manually and re-run with -Source <path-to-zip>."
         }
 
         $PayloadSource = Find-SkillRoot $ExtractDir
@@ -611,10 +611,10 @@ for path in sys.argv[2:]:
     except SyntaxError as exc:
         loc = " (line {0})".format(exc.lineno) if exc.lineno else ""
         msg = exc.msg or str(exc)
-        print("Syntax error in {0}{1}: {2}".format(rel, loc, msg))
+        print("Syntax error in {0}{1}: {2}".format(rel, loc, msg), file=sys.stderr)
         sys.exit(1)
     except Exception as exc:
-        print("Failed to validate {0}: {1}".format(rel, exc))
+        print("Failed to validate {0}: {1}".format(rel, exc), file=sys.stderr)
         sys.exit(1)
 '@
             $PyArgs += @("-", $StageDir) + $PyHelpers
@@ -627,11 +627,8 @@ for path in sys.argv[2:]:
                 $ErrorActionPreference = $PrevEap
             }
             if ($PyExit -ne 0) {
-                $ErrText = (($PyOutput | ForEach-Object { $_.ToString() }) -join " ") -replace '\s+', ' '
-                $ErrText = $ErrText.Trim().TrimEnd('.')
-                if (-not $ErrText) {
-                    $ErrText = "unknown error"
-                }
+                $RawErr = ($PyOutput | Where-Object { $null -ne $_ } | ForEach-Object { $_.ToString() }) -join " "
+                $ErrText = Format-ErrorMessage $RawErr
                 Fail "Helper syntax check failed: $ErrText. No existing installation was modified; retry with a valid release or check your source files."
             }
         }

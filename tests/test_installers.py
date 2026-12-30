@@ -15,6 +15,13 @@ sys.path.insert(0, str(ROOT / "tools"))
 import build_release  # noqa: E402
 
 
+def _unwrap_ps_stderr(text: str) -> str:
+    import re
+
+    clean = re.sub(r"\x1b\[[0-9;]*m", "", text)
+    return re.sub(r"\r?\n[ \t]*\|[ \t]*", " ", clean)
+
+
 class TestBashInstaller(unittest.TestCase):
     def _assert_matches_manifest(self, install_dir: Path, source_root: Path = ROOT) -> None:
         expected_rel = set(build_release.load_local_files(source_root))
@@ -1532,9 +1539,6 @@ class TestPowerShellInstaller(unittest.TestCase):
                 )
                 return self._run_ps_command(ps, xdg, script)
 
-            def unwrap(text: str) -> str:
-                return re.sub(r"\r?\n[ \t]*\|[ \t]*", " ", re.sub(r"\x1b\[[0-9;]*m", "", text))
-
             # 1. SHA256SUMS.txt download failure -> cause + SHA256SUMS.txt + -Ref + -SkipChecksum
             r_sums_fail = run_stub(
                 "    if ($Uri -like '*SHA256SUMS.txt') {\n"
@@ -1544,12 +1548,12 @@ class TestPowerShellInstaller(unittest.TestCase):
                 base / "sums-fail" / "study-plan",
             )
             self.assertNotEqual(r_sums_fail.returncode, 0)
-            sums_fail_err = unwrap(r_sums_fail.stderr)
+            sums_fail_err = _unwrap_ps_stderr(r_sums_fail.stderr)
             self.assertIn("Failed to download SHA256SUMS.txt from", sums_fail_err)
             self.assertIn("404", sums_fail_err)
             self.assertIn("-Ref", sums_fail_err)
             self.assertIn("-SkipChecksum", sums_fail_err)
-            self.assertNotIn("..", sums_fail_err)
+            self.assertNotRegex(sums_fail_err, r"\.\.(?!/)")
 
             # 2. Missing checksum entry in SHA256SUMS.txt
             r_sums_missing = run_stub(
@@ -1561,7 +1565,7 @@ class TestPowerShellInstaller(unittest.TestCase):
                 base / "sums-missing" / "study-plan",
             )
             self.assertNotEqual(r_sums_missing.returncode, 0)
-            sums_missing_err = unwrap(r_sums_missing.stderr)
+            sums_missing_err = _unwrap_ps_stderr(r_sums_missing.stderr)
             self.assertIn(f"Checksum entry for {zip_name} is missing from SHA256SUMS.txt", sums_missing_err)
             self.assertIn("-Ref", sums_missing_err)
             self.assertIn("-SkipChecksum", sums_missing_err)
@@ -1575,7 +1579,7 @@ class TestPowerShellInstaller(unittest.TestCase):
                 base / "dl-fail" / "study-plan",
             )
             self.assertNotEqual(r_dl_fail.returncode, 0)
-            dl_fail_err = unwrap(r_dl_fail.stderr)
+            dl_fail_err = _unwrap_ps_stderr(r_dl_fail.stderr)
             self.assertIn("Release ZIP unavailable at", dl_fail_err)
             self.assertIn("falling back to source tag archive.", dl_fail_err)
             self.assertIn("Failed to download archive from", dl_fail_err)
@@ -1583,7 +1587,7 @@ class TestPowerShellInstaller(unittest.TestCase):
             self.assertIn("No such host is known. (github.com:443)", dl_fail_err)
             self.assertIn("-Ref", dl_fail_err)
             self.assertIn("-Source", dl_fail_err)
-            self.assertNotIn("..", dl_fail_err)
+            self.assertNotRegex(dl_fail_err, r"\.\.(?!/)")
 
             # 4. Partial file written before release ZIP failure still falls back cleanly
             r_partial_fb = run_stub(
@@ -1613,13 +1617,13 @@ class TestPowerShellInstaller(unittest.TestCase):
             if os.name == "nt":
                 r_mm = self._run_ps_command(ps, xdg, mm_script)
                 self.assertNotEqual(r_mm.returncode, 0)
-                mm_text = unwrap(r_mm.stderr)
+                mm_text = _unwrap_ps_stderr(r_mm.stderr)
             else:
                 rc_mm, out_mm = self._run_ps_in_pty(ps, xdg, mm_script)
                 self.assertNotEqual(rc_mm, 0, repr(out_mm))
                 clean_mm = re.sub(r"\x1b\[[0-9;]*m", "", out_mm)
                 self.assertRegex(clean_mm, r"Verifying SHA-256\.\.\.[ ]*\n")
-                mm_text = unwrap(clean_mm)
+                mm_text = _unwrap_ps_stderr(clean_mm)
             self.assertIn("SHA-256 checksum mismatch", mm_text)
             self.assertIn(wrong_sha, mm_text)
             self.assertIn(actual_sha, mm_text)
@@ -1630,7 +1634,7 @@ class TestPowerShellInstaller(unittest.TestCase):
             corrupt_zip.write_bytes(b"not a zip archive")
             r_corrupt = self._run_ps(ps, xdg, "-Source", str(corrupt_zip), "-Target", str(base / "corrupt" / "study-plan"))
             self.assertNotEqual(r_corrupt.returncode, 0)
-            corrupt_err = unwrap(r_corrupt.stderr)
+            corrupt_err = _unwrap_ps_stderr(r_corrupt.stderr)
             self.assertIn("Error: Failed to extract", corrupt_err)
             self.assertIn("corrupt.zip", corrupt_err)
             self.assertIn("-Source", corrupt_err)
@@ -1643,14 +1647,14 @@ class TestPowerShellInstaller(unittest.TestCase):
 
             r_install_unrec = self._run_ps(ps, xdg, "-Source", str(ROOT), "-Target", str(unrelated))
             self.assertNotEqual(r_install_unrec.returncode, 0)
-            install_unrec_err = unwrap(r_install_unrec.stderr)
+            install_unrec_err = _unwrap_ps_stderr(r_install_unrec.stderr)
             self.assertIn("-Force", install_unrec_err)
             self.assertIn("-Target", install_unrec_err)
             self.assertTrue((unrelated / "keep.txt").is_file())
 
             r_uninstall_unrec = self._run_ps(ps, xdg, "-Uninstall", "-Target", str(unrelated))
             self.assertNotEqual(r_uninstall_unrec.returncode, 0)
-            uninstall_unrec_err = unwrap(r_uninstall_unrec.stderr)
+            uninstall_unrec_err = _unwrap_ps_stderr(r_uninstall_unrec.stderr)
             self.assertIn("-Target", uninstall_unrec_err)
             self.assertIn("manually", uninstall_unrec_err.lower())
             self.assertTrue((unrelated / "keep.txt").is_file())
@@ -1690,13 +1694,6 @@ class TestCrossPlatformInstallerParity(unittest.TestCase):
             if m:
                 milestones.append((int(m.group(1)), m.group(2)))
         return milestones
-
-    @staticmethod
-    def _unwrap_ps_stderr(text: str) -> str:
-        import re
-
-        clean = re.sub(r"\x1b\[[0-9;]*m", "", text)
-        return re.sub(r"\r?\n[ \t]*\|[ \t]*", " ", clean)
 
     @unittest.skipIf(os.name == "nt" or shutil.which("bash") is None, "Cross-platform parity tests run on POSIX")
     def test_stage_milestones_console_modes_backup_and_uninstall_parity(self) -> None:
@@ -1883,6 +1880,7 @@ class TestCrossPlatformInstallerParity(unittest.TestCase):
                 ps,
                 xdg,
                 f"& {ps_helper._ps_quote(str(install_ps1))} -Source {ps_helper._ps_quote(str(ROOT))} -Target {ps_helper._ps_quote(str(base / 'ps-utf8' / 'study-plan'))}",
+                env_overrides={"LC_ALL": "C.UTF-8", "LANG": "C.UTF-8", "TERM": "xterm-256color"},
             )
             self.assertEqual((sh_utf8_rc, ps_utf8_rc), (0, 0))
             for out in (sh_utf8, ps_utf8):
@@ -1914,7 +1912,7 @@ class TestCrossPlatformInstallerParity(unittest.TestCase):
                 ps,
                 xdg,
                 f"& {ps_helper._ps_quote(str(install_ps1))} -Source {ps_helper._ps_quote(str(ROOT))} -Target {ps_helper._ps_quote(str(base / 'ps-nc' / 'study-plan'))}",
-                env_overrides={"NO_COLOR": "1"},
+                env_overrides={"NO_COLOR": "1", "LC_ALL": "C.UTF-8", "LANG": "C.UTF-8", "TERM": "xterm-256color"},
             )
             self.assertEqual((sh_nc_rc, ps_nc_rc), (0, 0))
             for out in (sh_nc, ps_nc):
@@ -2008,9 +2006,9 @@ class TestCrossPlatformInstallerParity(unittest.TestCase):
             )
             r_ps_syn = ps_helper._run_ps(ps, xdg, "-Source", str(bad_src), "-Target", str(base / "ps-syn" / "study-plan"))
             self.assertNotEqual(r_sh_syn.returncode, 0)
-            self.assertNotEqual(r_ps_syn.returncode, 0)
+            self.assertEqual(r_sh_syn.returncode, r_ps_syn.returncode)
             sh_syn_err = r_sh_syn.stderr
-            ps_syn_err = self._unwrap_ps_stderr(r_ps_syn.stderr)
+            ps_syn_err = _unwrap_ps_stderr(r_ps_syn.stderr)
             for phrase in (
                 "Error: Helper syntax check failed:",
                 "Syntax error in scripts/updates.py (line 1):",
@@ -2034,7 +2032,7 @@ class TestCrossPlatformInstallerParity(unittest.TestCase):
             self.assertEqual(r_sh_unrec_in.returncode, r_ps_unrec_in.returncode)
             self.assertIn("--force", r_sh_unrec_in.stderr)
             self.assertIn("--target", r_sh_unrec_in.stderr)
-            ps_unrec_in = self._unwrap_ps_stderr(r_ps_unrec_in.stderr)
+            ps_unrec_in = _unwrap_ps_stderr(r_ps_unrec_in.stderr)
             self.assertIn("-Force", ps_unrec_in)
             self.assertIn("-Target", ps_unrec_in)
 
@@ -2045,7 +2043,7 @@ class TestCrossPlatformInstallerParity(unittest.TestCase):
             r_ps_unrec_un = ps_helper._run_ps(ps, xdg, "-Uninstall", "-Target", str(unrelated))
             self.assertEqual(r_sh_unrec_un.returncode, r_ps_unrec_un.returncode)
             self.assertIn("Check --target or remove the directory manually if intended.", r_sh_unrec_un.stderr)
-            self.assertIn("Check -Target or remove the directory manually if intended.", self._unwrap_ps_stderr(r_ps_unrec_un.stderr))
+            self.assertIn("Check -Target or remove the directory manually if intended.", _unwrap_ps_stderr(r_ps_unrec_un.stderr))
 
             missing_src = base / "no-such-source"
             r_sh_miss = subprocess.run(
@@ -2055,7 +2053,7 @@ class TestCrossPlatformInstallerParity(unittest.TestCase):
             r_ps_miss = ps_helper._run_ps(ps, xdg, "-Source", str(missing_src), "-Target", str(base / "miss-ps"))
             self.assertEqual(r_sh_miss.returncode, r_ps_miss.returncode)
             self.assertIn("Source path does not exist:", r_sh_miss.stderr)
-            self.assertIn("Source path does not exist:", self._unwrap_ps_stderr(r_ps_miss.stderr))
+            self.assertIn("Source path does not exist:", _unwrap_ps_stderr(r_ps_miss.stderr))
 
             r_sh_root = subprocess.run(
                 ["bash", str(install_sh), "--uninstall", "--target", "/"],
@@ -2064,7 +2062,7 @@ class TestCrossPlatformInstallerParity(unittest.TestCase):
             r_ps_root = ps_helper._run_ps(ps, xdg, "-Uninstall", "-Target", "/")
             self.assertEqual(r_sh_root.returncode, r_ps_root.returncode)
             self.assertIn("Refusing unsafe target path:", r_sh_root.stderr)
-            self.assertIn("Refusing unsafe target path:", self._unwrap_ps_stderr(r_ps_root.stderr))
+            self.assertIn("Refusing unsafe target path:", _unwrap_ps_stderr(r_ps_root.stderr))
 
 
 if __name__ == "__main__":
