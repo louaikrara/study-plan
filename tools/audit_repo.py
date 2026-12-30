@@ -864,8 +864,11 @@ def _strip_installer_comments(text: str, is_powershell: bool) -> Iterator[tuple[
             if ch == "#" and (
                 i == 0
                 or closed_token
-                or raw_line[i - 1] in " \t;|&()"
-                or (is_powershell and raw_line[i - 1] in "{}")
+                or raw_line[i - 1] in " \t;|&("
+                or (is_powershell and raw_line[i - 1] in "{})")
+                # Only a simple standalone subshell is unambiguous. A word
+                # expansion such as $(cmd)#tag can precede an active copy.
+                or (not is_powershell and re.fullmatch(r"\s*\([\w \t.-]+\)", raw_line[:i]))
                 or (is_powershell and raw_line[i - 1] == "]"
                     and re.search(r"(?:^|[\s;(])\$\w+\[\d+\]$", raw_line[:i]))
             ):

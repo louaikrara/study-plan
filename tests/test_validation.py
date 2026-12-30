@@ -1456,7 +1456,7 @@ class TestValidationAndRelease(unittest.TestCase):
             with (repo / "install.ps1").open("a", encoding="utf-8") as ps:
                 ps.write("\n<# note #># AGENTS.md\n$a[0]# AGENTS.md\n")
             with (repo / "install.sh").open("a", encoding="utf-8") as sh:
-                sh.write("\n(echo ok)# AGENTS.md\n")
+                sh.write("\n(echo ok)# AGENTS.md\necho docs//agents-extra| cat\necho docs/agents*.md&& echo ok\n")
             result = self._run_repo_audit(repo)
             self.assertEqual(result.returncode, 0, result.stderr)
 
@@ -1465,7 +1465,18 @@ class TestValidationAndRelease(unittest.TestCase):
             result = self._run_repo_audit(repo)
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("install.ps1", result.stderr)
-            self.assertIn("AGENTS.md", result.stderr)
+            self.assertIn("contributor agent doc must not be referenced in installer: AGENTS.md", result.stderr)
+
+    def test_bash_expansion_hash_keeps_following_copy_visible(self) -> None:
+        for word in ("$(echo ok)", "$((1+1))", "<(true)", ">(true)", r"\)"):
+            with self.subTest(word=word), tempfile.TemporaryDirectory() as tmp:
+                repo = Path(tmp) / "expansion"
+                self._copy_tracked_repo(repo)
+                with (repo / "install.sh").open("a", encoding="utf-8") as sh:
+                    sh.write(f'\necho {word}#tag && cp "$PAYLOAD_SOURCE/AGENTS.md" "$STAGE_DIR/"\n')
+                result = self._run_repo_audit(repo)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("contributor agent doc must not be referenced in installer: AGENTS.md", result.stderr)
 
     def test_readme_desktop_mobile_and_v3_contract(self) -> None:
         readme = (ROOT / "README.md").read_text(encoding="utf-8")
