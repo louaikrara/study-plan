@@ -1,4 +1,4 @@
 interface:
   display_name: "Study Plan"
-  short_description: "Build study plans: courses, TDs, TPs, and optional past exams"
+  short_description: "Study plans from courses, TDs, TPs, and optional past exams"
   default_prompt: "Use $study-plan to build a progressive study plan (Essential — 80/20 and Beyond 80/20 — Road to Excellence) and matching mobile checklist from my courses, TDs, TPs, and optional past exams."
