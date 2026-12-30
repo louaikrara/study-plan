@@ -1323,6 +1323,74 @@ class TestValidationAndRelease(unittest.TestCase):
             res_exempt = self._run_repo_audit(exempt_repo)
             self.assertEqual(res_exempt.returncode, 0, res_exempt.stdout + res_exempt.stderr)
 
+    def test_readme_desktop_mobile_and_v3_contract(self) -> None:
+        readme = (ROOT / "README.md").read_text(encoding="utf-8")
+        lowered = readme.lower()
+
+        # Desktop + mobile layout: no 4-column table, collapsible secondary presets, GFM admonitions.
+        self.assertIsNone(
+            re.search(r"^\|\s*:?-{3,}:?\s*\|\s*:?-{3,}:?\s*\|\s*:?-{3,}:?\s*\|\s*:?-{3,}:?\s*\|", readme, re.M),
+            "README.md must not use a wide 4-column Markdown table",
+        )
+        self.assertIn("<details>", readme)
+        self.assertIn("</details>", readme)
+        self.assertIsNotNone(re.search(r"^>\s*\[!(?:NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]", readme, re.M))
+
+        # No long unwrapped lines inside install shell/powershell fences that force mobile horizontal scroll.
+        for lang, body in extract_fenced_blocks(readme):
+            if lang in {"bash", "sh", "powershell", "pwsh"}:
+                for line in body.splitlines():
+                    self.assertLessEqual(
+                        len(line),
+                        90,
+                        f"README.md {lang} block line exceeds 90 chars ({len(line)}): {line}",
+                    )
+
+        # Required v3 content overview markers.
+        for marker in (
+            "essential (80/20)",
+            "road to excellence",
+            "essential milestone",
+            "zero prior knowledge",
+            "arabic",
+            "english",
+            "french",
+            "verbatim",
+            "bidi",
+            "zed",
+            "okular",
+            "native_pdf.py",
+            "study-plan-pdf://",
+            "doc_prep.py",
+            "five mandatory audits",
+            "semantic digest",
+            "progress bar",
+            "no_color",
+            "contributing.md",
+            "changelog.md",
+        ):
+            self.assertIn(marker, lowered, f"README.md missing expected v3 overview marker: {marker!r}")
+
+        # Zero stale v2 strategy, custom-mix, undo, or domain-term regressions.
+        # (MIT License, stale license, and npx guards are owned by tools/audit_repo.py.)
+        stale_phrases = (
+            "use " + "80/20",
+            "custom " + "mixed-language",
+            "keep " + "french technical terms",
+            "explicit " + "undo",
+            "question " + "family",
+            "question " + "families",
+        )
+        for phrase in stale_phrases:
+            self.assertNotIn(phrase, lowered, f"README.md contains stale phrase: {phrase!r}")
+
+        # Follow /create-readme: link to dedicated metadata files rather than duplicating standalone sections.
+        for heading in ("license", "contributing", "changelog"):
+            self.assertIsNone(
+                re.search(rf"^##\s+{heading}\b", lowered, re.M),
+                f"README.md should link to {heading.upper()} in the footer instead of a standalone ## {heading} section",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
