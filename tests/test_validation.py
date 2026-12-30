@@ -1141,23 +1141,20 @@ class TestValidationAndRelease(unittest.TestCase):
             "semantic digest",
             "progress bar",
             "no_color",
-            "mit license",
-            "license",
             "contributing.md",
             "changelog.md",
         ):
             self.assertIn(marker, lowered, f"README.md missing expected v3 overview marker: {marker!r}")
 
-        # Zero stale v2 strategy, custom-mix, license, undo, or domain-term regressions.
+        # Zero stale v2 strategy, custom-mix, undo, or domain-term regressions.
+        # (MIT License, stale license, and npx guards are owned by tools/audit_repo.py.)
         stale_phrases = (
-            "source" + "-available",
             "use " + "80/20",
             "custom " + "mixed-language",
             "keep " + "french technical terms",
             "explicit " + "undo",
             "question " + "family",
             "question " + "families",
-            "npx ",
         )
         for phrase in stale_phrases:
             self.assertNotIn(phrase, lowered, f"README.md contains stale phrase: {phrase!r}")

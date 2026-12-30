@@ -2,9 +2,9 @@
 
 Turn course notes, TDs, TPs, and optional past papers into one progressive, evidence-backed checklist you can study from first principles to the last exam question.
 
-[![Release](https://img.shields.io/github/v/release/louaikrara/study-plan?label=release)](https://github.com/louaikrara/study-plan/releases/tag/v2.0.0)
+[![Release](https://img.shields.io/github/v/release/louaikrara/study-plan?label=release)](https://github.com/louaikrara/study-plan/releases/latest)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
-[![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue)](docs/architecture.md)
+[![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue)](SKILL.md)
 [![Dependencies: stdlib only](https://img.shields.io/badge/deps-stdlib%20only-green)](distribution-manifest.json)
 
 [Overview](#how-it-works) · [Platforms](#choose-your-platform) · [Install](#quick-install-local-coding-agents) · [Worked Example](examples/synthetic-linear-algebra/README.md) · [Docs](#documentation)
@@ -21,7 +21,7 @@ Instead of asking you to pick between separate study modes, `study-plan` builds 
 
 Every plan also follows three core design choices:
 
-- **Disjoint targeted reading**: prerequisites sit immediately before the tasks that depend on them, with bold inline missing-foundation callouts wherever a source gap appears.
+- **Disjoint targeted reading**: splits non-contiguous passages into separate checkable `read` tasks, places prerequisites immediately before dependent tasks, and adds bold inline missing-foundation callouts wherever a source gap appears.
 - **Standalone Arabic, English, or French**: choose one output language while preserving original source titles and labels **verbatim**, relying on native reader text direction with zero generated Unicode bidi controls.
 - **Evidence-first counting**: repeated subparts and duplicate copies count once per sitting, different assessment types stay separate, and unreadable papers surface explicitly as evidence gaps.
 
@@ -30,15 +30,15 @@ Every plan also follows three core design choices:
 | File | Contents |
 | --- | --- |
 | `POO plan.md` | Desktop checklist with relative local links, page ranges, question locators, and inline-code Unicode math |
-| `POO plan mobile.txt` | Matching 44-character Variant B plain-text copy with plain Unicode formulas and identical task IDs |
+| `POO plan mobile.txt` | Matching grouped 44-character plain-text copy with plain Unicode formulas and identical task IDs |
 | `POO exam patterns.md` | Question types, typical wording, variations, recurrence denominators, and linked evidence (when past papers exist) |
 
 Without past papers, you get the first two files prioritized from your course, TDs, and TPs without fabricated counts or years.
 
 > [!NOTE]
-> Default outputs are 100% portable and target **Zed** Markdown preview with standard relative `#page=N` links and visible filenames. On **Linux with Zed and Okular**, you can optionally opt in to one-click PDF page navigation via `scripts/native_pdf.py` (dedicated `study-plan-pdf://` scheme) and `scripts/checklist.py publish-module --native-pdf` without changing your default `application/pdf` handler or mobile plain-text output.
+> Default outputs are 100% portable and target **Zed** Markdown preview with standard relative `#page=N` links and visible filenames. On **Linux with Zed and Okular** (Windows and macOS are not supported), you can optionally opt in to one-click PDF page navigation via `scripts/native_pdf.py` (`setup` and `register`, plus `relink`, `unregister`, `uninstall`, `status`) using the dedicated `study-plan-pdf://` scheme before running `scripts/checklist.py publish-module --native-pdf` — without changing your default `application/pdf` handler or mobile plain-text output. See [outputs and checks](references/outputs.md).
 
-See the [worked Linear Algebra example](examples/synthetic-linear-algebra/README.md) to inspect real generated outputs.
+See the [worked Linear Algebra example](examples/synthetic-linear-algebra/README.md) to inspect synthetic illustrative outputs.
 
 ### Built-in workflow guarantees
 
@@ -79,9 +79,9 @@ Answer one numbered form to confirm the module name, execution mode, and suggest
 
 ## Quick Install (Local Coding Agents)
 
-Both installers require **no root or administrator privileges**, back up existing installs automatically, verify SHA-256 checksums for release tags, and syntax-check every Python helper listed in [`distribution-manifest.json`](distribution-manifest.json) in staging before updating your target directory.
+Both installers require **no root or administrator privileges**, back up existing installs automatically, verify SHA-256 checksums for release ZIPs (warning if falling back to a source tag archive), and syntax-check every Python helper listed in [`distribution-manifest.json`](distribution-manifest.json) in staging when Python 3.10+ is available.
 
-They feature a unified monotonic **progress bar** (`0% → 100%`) with UTF-8, ASCII, piped, `NO_COLOR`, and `TERM=dumb` fallbacks, PowerShell download/extraction overlay suppression, and actionable diagnostics for Python 3.10+, network, checksum, extraction, and target errors.
+They feature a unified monotonic **progress bar** (`0% → 100%`) with UTF-8, ASCII, piped, `NO_COLOR`, and `TERM=dumb` (Bash) fallbacks, PowerShell download/extraction overlay suppression, and actionable diagnostics for Python 3.10+, network, checksum, extraction, and target errors.
 
 > [!NOTE]
 > Pinned download URLs below match the current repository `VERSION` (`v2.0.0`).
@@ -99,20 +99,36 @@ curl -fsSL \
 <details>
 <summary>Agent presets and custom paths (Linux &amp; macOS)</summary>
 
+OpenAI Codex (`~/.codex/skills/study-plan`):
+
 ```bash
-URL="https://raw.githubusercontent.com/louaikrara/study-plan/v2.0.0/install.sh"
+curl -fsSL \
+  https://raw.githubusercontent.com/louaikrara/study-plan/v2.0.0/install.sh \
+  | bash -s -- --agent codex
+```
 
-# OpenAI Codex (~/.codex/skills/study-plan)
-curl -fsSL "$URL" | bash -s -- --agent codex
+Claude Code (`~/.claude/skills/study-plan`):
 
-# Claude Code (~/.claude/skills/study-plan)
-curl -fsSL "$URL" | bash -s -- --agent claude
+```bash
+curl -fsSL \
+  https://raw.githubusercontent.com/louaikrara/study-plan/v2.0.0/install.sh \
+  | bash -s -- --agent claude
+```
 
-# Antigravity (~/.gemini/antigravity/skills/study-plan)
-curl -fsSL "$URL" | bash -s -- --agent antigravity
+Antigravity (`~/.gemini/antigravity/skills/study-plan`):
 
-# Custom path (spaces supported)
-curl -fsSL "$URL" | bash -s -- --target "$HOME/My Skills/study-plan"
+```bash
+curl -fsSL \
+  https://raw.githubusercontent.com/louaikrara/study-plan/v2.0.0/install.sh \
+  | bash -s -- --agent antigravity
+```
+
+Custom path (spaces supported):
+
+```bash
+curl -fsSL \
+  https://raw.githubusercontent.com/louaikrara/study-plan/v2.0.0/install.sh \
+  | bash -s -- --target "$HOME/My Skills/study-plan"
 ```
 
 </details>
@@ -129,20 +145,36 @@ irm "https://raw.githubusercontent.com/louaikrara/study-plan/v2.0.0/install.ps1"
 <details>
 <summary>Agent presets and custom paths (Windows PowerShell)</summary>
 
+OpenAI Codex (`%USERPROFILE%\.codex\skills\study-plan`):
+
 ```powershell
-$u = "https://raw.githubusercontent.com/louaikrara/study-plan/v2.0.0/install.ps1"
+& ([scriptblock]::Create((
+  irm "https://raw.githubusercontent.com/louaikrara/study-plan/v2.0.0/install.ps1"
+))) -Agent codex
+```
 
-# OpenAI Codex (%USERPROFILE%\.codex\skills\study-plan)
-& ([scriptblock]::Create((irm $u))) -Agent codex
+Claude Code (`%USERPROFILE%\.claude\skills\study-plan`):
 
-# Claude Code (%USERPROFILE%\.claude\skills\study-plan)
-& ([scriptblock]::Create((irm $u))) -Agent claude
+```powershell
+& ([scriptblock]::Create((
+  irm "https://raw.githubusercontent.com/louaikrara/study-plan/v2.0.0/install.ps1"
+))) -Agent claude
+```
 
-# Antigravity (%USERPROFILE%\.gemini\antigravity\skills\study-plan)
-& ([scriptblock]::Create((irm $u))) -Agent antigravity
+Antigravity (`%USERPROFILE%\.gemini\antigravity\skills\study-plan`):
 
-# Custom path (spaces supported)
-& ([scriptblock]::Create((irm $u))) -Target "$env:USERPROFILE\My Skills\study-plan"
+```powershell
+& ([scriptblock]::Create((
+  irm "https://raw.githubusercontent.com/louaikrara/study-plan/v2.0.0/install.ps1"
+))) -Agent antigravity
+```
+
+Custom path (spaces supported):
+
+```powershell
+& ([scriptblock]::Create((
+  irm "https://raw.githubusercontent.com/louaikrara/study-plan/v2.0.0/install.ps1"
+))) -Target "$env:USERPROFILE\My Skills\study-plan"
 ```
 
 </details>
@@ -151,7 +183,7 @@ $u = "https://raw.githubusercontent.com/louaikrara/study-plan/v2.0.0/install.ps1
 <summary>Manual portable ZIP or local clone</summary>
 
 1. Download [`study-plan-v2.0.0.zip`](https://github.com/louaikrara/study-plan/releases/download/v2.0.0/study-plan-v2.0.0.zip) and [`SHA256SUMS.txt`](https://github.com/louaikrara/study-plan/releases/download/v2.0.0/SHA256SUMS.txt) from the [v2.0.0 release](https://github.com/louaikrara/study-plan/releases/tag/v2.0.0).
-2. Verify the checksum with `sha256sum --ignore-missing -c SHA256SUMS.txt` (Linux), `shasum -a 256 study-plan-v2.0.0.zip` (macOS), or `Get-FileHash study-plan-v2.0.0.zip -Algorithm SHA256` (Windows).
+2. Verify automatically on Linux with `sha256sum --ignore-missing -c SHA256SUMS.txt`, or print and compare the hash with `shasum -a 256 study-plan-v2.0.0.zip` (macOS) or `Get-FileHash study-plan-v2.0.0.zip -Algorithm SHA256` (Windows).
 3. Extract `study-plan/` into your skills folder, or install offline from a local checkout or archive:
 
 ```bash
