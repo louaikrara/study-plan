@@ -532,13 +532,13 @@ class TestValidationAndRelease(unittest.TestCase):
         content = (ROOT / "assets" / "STUDY_PLAN_BASIC_CHAT.md").read_text(encoding="utf-8")
         return [body for lang, body in extract_fenced_blocks(content) if lang == "text"]
 
-    def test_browser_cores_carry_v200_directives_within_budget(self) -> None:
+    def test_browser_cores_carry_v300_directives_within_budget(self) -> None:
         _name, _desc, body = parse_web_skill()
         starter, _review, _cont = self._basic_blocks()
         for label, core in (("web skill", body), ("basic starter", starter)):
             self.assertLessEqual(len(core.strip()), 8000, f"{label} core exceeds 8000 chars")
             for token in self._CORE_TOKENS:
-                self.assertIn(token, core, f"{label} core missing v2.0.0 directive token: {token}")
+                self.assertIn(token, core, f"{label} core missing v3.0.0 directive token: {token}")
             lowered = core.lower()
             for token in self._CORE_LOWER:
                 self.assertIn(token, lowered, f"{label} core missing directive: {token}")
