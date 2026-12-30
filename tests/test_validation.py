@@ -1438,6 +1438,35 @@ class TestValidationAndRelease(unittest.TestCase):
             res_exempt = self._run_repo_audit(exempt_repo)
             self.assertEqual(res_exempt.returncode, 0, res_exempt.stdout + res_exempt.stderr)
 
+    def test_contributor_directory_at_shell_boundaries(self) -> None:
+        for path in ("docs/agents*&& echo ok", "docs/agents| cat", "docs//agents"):
+            with self.subTest(path=path), tempfile.TemporaryDirectory() as tmp:
+                repo = Path(tmp) / "directory"
+                self._copy_tracked_repo(repo)
+                with (repo / "install.sh").open("a", encoding="utf-8") as sh:
+                    sh.write(f'\ncp -R -t "$STAGE_DIR" "$PAYLOAD_SOURCE"/{path}\n')
+                result = self._run_repo_audit(repo)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("contributor agent doc directory must not be referenced", result.stderr)
+
+    def test_installer_comment_boundaries(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "comments"
+            self._copy_tracked_repo(repo)
+            with (repo / "install.ps1").open("a", encoding="utf-8") as ps:
+                ps.write("\n<# note #># AGENTS.md\n$a[0]# AGENTS.md\n")
+            with (repo / "install.sh").open("a", encoding="utf-8") as sh:
+                sh.write("\n(echo ok)# AGENTS.md\n")
+            result = self._run_repo_audit(repo)
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+            with (repo / "install.ps1").open("a", encoding="utf-8") as ps:
+                ps.write('Copy-Item foo[0]#AGENTS.md "$Dest"\n')
+            result = self._run_repo_audit(repo)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("install.ps1", result.stderr)
+            self.assertIn("AGENTS.md", result.stderr)
+
     def test_readme_desktop_mobile_and_v3_contract(self) -> None:
         readme = (ROOT / "README.md").read_text(encoding="utf-8")
         lowered = readme.lower()

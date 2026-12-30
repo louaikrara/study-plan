@@ -132,7 +132,7 @@ _CONTRIBUTOR_DOC_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
     (rel, re.compile(rf"(?<![A-Za-z0-9_.-]){re.escape(rel)}(?![A-Za-z0-9_.-])", re.I))
     for rel in CONTRIBUTOR_AGENT_DOCS
 )
-_CONTRIBUTOR_AGENTS_DIR_RE = re.compile(r"(?<![A-Za-z0-9_.-])docs/agents\**(?:/|$|[\s\"'`,);:}])", re.I)
+_CONTRIBUTOR_AGENTS_DIR_RE = re.compile(r"(?<![A-Za-z0-9_.-])docs/agents\**(?:/|$|[\s\"'`,);:}&|])", re.I)
 _POLICY_INTRO = r"(?:including|such\s+as|e\.g\.,?)"
 _POLICY_MARKDOWN = r"(?:`markdown`|markdown)"
 _POLICY_PATH_SEG = r"\.?[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*"
@@ -818,13 +818,13 @@ def _strip_installer_comments(text: str, is_powershell: bool) -> Iterator[tuple[
     for lineno, raw_line in enumerate(text.splitlines(), start=1):
         out: list[str] = []
         i, n = 0, len(raw_line)
-        closed_quote = False
+        closed_token = False
         if here_quote is not None:
             if not raw_line.startswith(here_quote + "@"):
                 yield lineno, raw_line
                 continue
             out.append(raw_line[:2])
-            i, here_quote, closed_quote = 2, None, True
+            i, here_quote, closed_token = 2, None, True
 
         while i < n:
             ch = raw_line[i]
@@ -834,7 +834,7 @@ def _strip_installer_comments(text: str, is_powershell: bool) -> Iterator[tuple[
                 if end == -1:
                     break
                 in_block, i = False, end + 2
-                closed_quote = False
+                closed_token = True
                 out.append(" ")
                 continue
             if quote is not None:
@@ -844,14 +844,14 @@ def _strip_installer_comments(text: str, is_powershell: bool) -> Iterator[tuple[
                     continue
                 if ch == quote:
                     quote = None
-                    closed_quote = is_powershell
+                    closed_token = is_powershell
                 out.append(ch)
                 i += 1
                 continue
             if ch == escape and i + 1 < n:
                 out.append(raw_line[i : i + 2])
                 i += 2
-                closed_quote = False
+                closed_token = False
                 continue
             if is_powershell and ch == "@" and nxt in ('"', "'") and not raw_line[i + 2 :].strip():
                 out.append(raw_line[i:])
@@ -859,18 +859,20 @@ def _strip_installer_comments(text: str, is_powershell: bool) -> Iterator[tuple[
                 break
             if is_powershell and ch == "<" and nxt == "#":
                 in_block, i = True, i + 2
-                closed_quote = False
+                closed_token = False
                 continue
             if ch == "#" and (
                 i == 0
-                or closed_quote
-                or raw_line[i - 1] in " \t;|&("
-                or (is_powershell and raw_line[i - 1] in "{})")
+                or closed_token
+                or raw_line[i - 1] in " \t;|&()"
+                or (is_powershell and raw_line[i - 1] in "{}")
+                or (is_powershell and raw_line[i - 1] == "]"
+                    and re.search(r"(?:^|[\s;(])\$\w+\[\d+\]$", raw_line[:i]))
             ):
                 break
             if ch in ('"', "'"):
                 quote = ch
-            closed_quote = False
+            closed_token = False
             out.append(ch)
             i += 1
 
@@ -917,7 +919,7 @@ def audit_contributor_agent_docs(
         for lineno, line in _strip_installer_comments(installer_text, is_powershell=is_powershell):
             if not line.strip():
                 continue
-            normalized = line.replace("\\", "/")
+            normalized = re.sub(r"/+", "/", line.replace("\\", "/"))
             matched_agents_dir_doc = False
             for rel, pattern in _CONTRIBUTOR_DOC_PATTERNS:
                 if pattern.search(normalized):
