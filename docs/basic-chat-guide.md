@@ -11,7 +11,7 @@ Use `study-plan` in any text-only chatbot with no skills, projects, file uploads
 5. Paste the **Review** block into a separate fresh chat to run the **five mandatory audits** (Evidence, Foundations, Minimality, Coverage, Progression) and log cited proof in private `STUDY_REVIEW.md`.
 6. Save `<Module> plan.md` (inline-code Unicode math, zero generated Unicode bidi controls), `<Module> plan mobile.txt` (44-char plain-text copy with matching IDs), and `<Module> exam patterns.md` (only when past papers exist). Checking and unchecking are 100% manual in your saved files; bring back edited copies to update progress. To resume later, paste the **Continuation** block alongside private `STUDY_HANDOFF.md`.
 
-If file features are missing, use the [text-only fallback](../assets/STUDY_PLAN_BASIC_CHAT.md). Note that live Zed Markdown preview verification cannot run inside a browser chat and is disclosed as unverified.
+This guide is the text-only fallback when file features are missing; start from the [Starter block](../assets/STUDY_PLAN_BASIC_CHAT.md#starter). Note that live Zed Markdown preview verification cannot run inside a browser chat and is disclosed as unverified.
 
 ## Live Verification Rubric
 

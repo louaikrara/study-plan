@@ -9,7 +9,7 @@ Re-running `install.sh` or `install.ps1` against an existing `study-plan` instal
 1. Downloads (and SHA-256 verifies for release tags) the requested version into a temporary staging directory.
 2. Verifies all required skill files exist before touching the destination directory.
 3. Saves a full timestamped backup of the previous installation under `<parent>/.study-plan-backups/` (unless `--no-backup` / `-NoBackup` is passed).
-4. Syntax-checks every Python helper listed in the installer payload (all 19 helpers from [`distribution-manifest.json`](../distribution-manifest.json)) in staging before replacing the target directory, without leaving `__pycache__` clutter.
+4. When Python 3.10+ is available, syntax-checks every Python helper listed in the installer payload (all 19 helpers from [`distribution-manifest.json`](../distribution-manifest.json)) in staging before replacing the target directory, without leaving `__pycache__` clutter; otherwise it prints a warning and continues.
 
 ### Update to a Specific Tag or `main`
 

@@ -14,7 +14,7 @@ Follow [`../SKILL.md`](../SKILL.md#core-rules) for `--root`, Python 3.10+ stdlib
 Run `python3 "$S/scripts/doc_prep.py" prepare --root "$ROOT"` after inventory. Detect optional Poppler tools (including `pdfinfo`) and installed PDF libraries, check searchable, scanned/handwritten, and diagram-heavy classifications (using `--overrides` for corrections), disclose missing tools, and fall back to host-native reading where possible.
 
 - Extract text once per SHA-256 with explicit page boundaries under `.exam-prep/prep/<sha256>/`; analyze duplicate content once and retain aliases.
-- Split PDFs above 20 pages by default (`doc_prep.py --split-threshold`).
+- Split PDFs above 20 pages by default (`doc_prep.py prepare --split-threshold <N>`).
 - Use small page renders for triage and higher-resolution crops for ambiguous detail; record unreadable pages, formulas, and diagrams as evidence gaps rather than discarding them silently.
 - Supply workers only their assigned ranges via `doc_prep.py read-cache` plus relevant scan or diagram renders alongside text. Preserve originals and text caches (disposable render retention follows [`../SKILL.md`](../SKILL.md#core-rules)).
 - Then run `python3 "$S/scripts/queue_manager.py" plan --prep-manifest "$ROOT/.exam-prep/prep/manifest.json" --root "$ROOT"` with approved assignments and limits (add `--no-exams` for course-only runs).
